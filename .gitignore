@@ -1,0 +1,12 @@
+# Local persona & user overrides (never commit)
+*.local.md
+USER_STYLE.local.md
+
+# Runtime & secrets
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+node_modules/
+dist/
