@@ -1,346 +1,245 @@
 # Engineering & Documentation Conventions (`narin`)
 
-> **Status & Provenance:** Authoritative Sub-Phase 2 conventions specification derived from [`./AGENTS.md`](./AGENTS.md), [`./CONCEPT.md`](./CONCEPT.md), [`./LICENSE`](./LICENSE), [`./ARCHITECTURE.md`](./ARCHITECTURE.md), [`./docs/research/RESEARCH_NOTES.md`](./docs/research/RESEARCH_NOTES.md), [`./docs/research/RED_TEAM_REPORT.md`](./docs/research/RED_TEAM_REPORT.md), and [`./docs/research/DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) (`AD-1`..`AD-9`, `FORK-1`..`FORK-5` Recommended Defaults).
-> **Scope Note (`FORK-5`):** All conventions below govern the primary **TypeScript on Node.js 24 LTS** stack. If `FORK-5` triggers (`<= 384 MB` micro-VPS or Docker-on-512MB), the Go fallback preserves identical vertical-slice boundaries, SQLite PRAGMAs, 14 canonical tables, 9 task states, trust boundaries, and `FORK-1`..`FORK-4` port contracts using Go idioms.
+> **Status & Provenance:** Authoritative coding, validation, vertical-slice, SQLite, markdown, and documentation governance conventions derived from [`./AGENTS.md`](./AGENTS.md), [`./CONCEPT.md`](./CONCEPT.md), [`./LICENSE`](./LICENSE), [`./ARCHITECTURE.md`](./ARCHITECTURE.md), [`./docs/research/README.md`](./docs/research/README.md), [`./docs/research/rounds/r1-r2/RESEARCH_NOTES.md`](./docs/research/rounds/r1-r2/RESEARCH_NOTES.md), [`./docs/research/rounds/r1-r2/r1-red-team-report.md`](./docs/research/rounds/r1-r2/r1-red-team-report.md), [`./docs/research/rounds/r1-r2/r2-red-team-report.md`](./docs/research/rounds/r1-r2/r2-red-team-report.md), [`./docs/research/DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md), [`./docs/adr/README.md`](./docs/adr/README.md), [`./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md`](./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md), [`./docs/rfcs/README.md`](./docs/rfcs/README.md), [`./docs/blueprints/README.md`](./docs/blueprints/README.md), [`./docs/catalogs/README.md`](./docs/catalogs/README.md), [`./docs/ops/README.md`](./docs/ops/README.md), and [`./docs/roadmap/README.md`](./docs/roadmap/README.md).
+> **Scope Note (`FORK-5`):** Rules below govern **TypeScript on Node.js 24 LTS**. If `FORK-5` triggers (`<= 384 MB` micro-VPS or Docker-on-512MB), Go preserves identical slice boundaries, SQLite PRAGMAs, 14 tables, 9 task states, trust boundaries, and shared ports.
 
 ---
 
 ## 1. Runtime & TypeScript Conventions
 
 ### 1.1 Node.js 24 LTS Execution Modes & Memory Flags
-
-- **Runtime Floor:** `node >= 24.0.0` (verified on `node v24.15.0`).
-- **Mandatory V8 Heap Guard (Node 24 CLI Constraint):**
-  - On Node.js `v24.15.0`, `--optimize-for-size` is disallowed inside `NODE_OPTIONS` (fatal startup exit code `9`). This explicitly amends M1's initial `NODE_OPTIONS` string in [`./docs/research/RESEARCH_NOTES.md`](./docs/research/RESEARCH_NOTES.md) so `package.json` scripts and `systemd` `ExecStart` never place `--optimize-for-size` inside `NODE_OPTIONS`.
-  - When `NODE_OPTIONS` is set, restrict it strictly to `NODE_OPTIONS="--max-old-space-size=128"`, and pass `--optimize-for-size` exclusively as a direct `node` CLI flag alongside `--max-old-space-size=128`:
-    ```text
-    node --max-old-space-size=128 --optimize-for-size dist/app/daemon.js
-    ```
-- **Execution Modes:**
-
-  | Mode | Command | Mechanism | Output |
-  |---|---|---|---|
-  | **Development** | `node --max-old-space-size=128 --optimize-for-size --watch src/app/daemon.ts` (or `node --max-old-space-size=128 --optimize-for-size src/app/daemon.ts`) | Node 24 native `.ts` type stripping | Zero transpile daemon overhead |
-  | **Test Suite** | `node --max-old-space-size=128 --optimize-for-size --test` | Node 24 native `.ts` type stripping + `node:test` | Runs `src/**/*.test.ts` directly |
-  | **CI Typecheck** | `tsc --noEmit` | Full TypeScript compiler check (`tsconfig.json`) | Zero emit; enforces strict flags |
-  | **Production Build** | `tsc -p tsconfig.build.json` | Clean ESM JavaScript emit (`src/` -> `dist/`) | Compiled `dist/**/*.js` |
-  | **Production Daemon** | `node --max-old-space-size=128 --optimize-for-size dist/app/daemon.js` | Native ESM execution under `systemd` | Zero runtime type-stripping cost |
+- **Runtime Floor:** `node >= 24.0.0` (verified `v24.15.0`).
+- **V8 Heap Guard (Node 24 CLI Constraint):** `--optimize-for-size` is disallowed inside `NODE_OPTIONS` on Node `v24.15.0` (exit code `9`), amending [`RESEARCH_NOTES.md`](./docs/research/rounds/r1-r2/RESEARCH_NOTES.md#22-selected-runtime--deployment-architecture). Restrict `NODE_OPTIONS` to `NODE_OPTIONS="--max-old-space-size=128"` if set, and pass `--optimize-for-size` directly on the `node` CLI:
+  - **Dev:** `node --max-old-space-size=128 --optimize-for-size --watch src/app/daemon.ts`
+  - **Test:** `node --max-old-space-size=128 --optimize-for-size --test` (`src/**/*.test.ts` via `node:test`)
+  - **Typecheck / Build:** `tsc --noEmit` (`tsconfig.json`) / `tsc -p tsconfig.build.json` (`src/` -> `dist/`)
+  - **Prod:** `node --max-old-space-size=128 --optimize-for-size dist/app/daemon.js`
 
 ### 1.2 Strict ESM & Import Path Rules
-
-- `package.json` MUST specify `"type": "module"` and `"engines": { "node": ">=24.0.0" }`.
-- **Relative Imports in `src/`:** Every relative import MUST include the explicit **`.ts`** extension (e.g., `import { openDb } from "./db.ts";`, `import type { Clock } from "../../shared/index.ts";`).
-  - Native Node 24 `.ts` execution resolves `./dep.ts` directly, and TypeScript's `"rewriteRelativeImportExtensions": true` rewrites `./dep.ts` to `./dep.js` in `dist/` during `tsc -p tsconfig.build.json`.
-  - **Banned:** Extensionless relative imports (`./dep`), implicit directory imports (`../shared` instead of `../shared/index.ts`), and `.js` relative specifiers inside `.ts` source files (`./dep.js`).
-- **Node Built-Ins:** Always import built-in modules via the explicit `node:` specifier (`node:sqlite`, `node:http`, `node:fs`, `node:path`, `node:crypto`, `node:child_process`, `node:test`, `node:assert/strict`, `node:events`, `node:stream`, `node:os`).
-- **CommonJS Ban:** `require()`, `module.exports`, `__dirname`, and `__filename` are prohibited in `src/` (use `import.meta.dirname` and `import.meta.filename`).
+- `package.json` sets `"type": "module"` and `"engines": { "node": ">=24.0.0" }`.
+- **Relative Imports in `src/`:** Always include explicit **`.ts`** (`import { openDb } from "./db.ts";`), rewritten to `.js` via `"rewriteRelativeImportExtensions": true`. Extensionless imports (`./dep`), directory imports (`../shared`), and `.js` specifiers in `.ts` files are banned.
+- **Built-Ins & CommonJS Ban:** Use `node:` specifiers (`node:sqlite`, `node:http`, `node:fs`, `node:path`, `node:crypto`, `node:child_process`, `node:test`, `node:assert/strict`, `node:os`). `require()`, `module.exports`, `__dirname`, `__filename` are banned (`import.meta.dirname` / `import.meta.filename`).
 
 ### 1.3 `tsconfig.json` & `tsconfig.build.json` Standards
-
-- **`tsconfig.json` (Base & CI Typecheck):**
-  ```json
-  {
-    "compilerOptions": {
-      "target": "es2024",
-      "module": "nodenext",
-      "moduleResolution": "nodenext",
-      "rootDir": "src",
-      "outDir": "dist",
-      "strict": true,
-      "noUncheckedIndexedAccess": true,
-      "noImplicitOverride": true,
-      "noFallthroughCasesInSwitch": true,
-      "forceConsistentCasingInFileNames": true,
-      "verbatimModuleSyntax": true,
-      "erasableSyntaxOnly": true,
-      "rewriteRelativeImportExtensions": true,
-      "isolatedModules": true,
-      "skipLibCheck": true
-    },
-    "include": ["src/**/*.ts"]
-  }
-  ```
-  - Use `"rewriteRelativeImportExtensions": true` rather than `"allowImportingTsExtensions": true` (`TS5096` blocks emit under `allowImportingTsExtensions`).
-- **`tsconfig.build.json` (Production Emit):**
-  ```json
-  {
-    "extends": "./tsconfig.json",
-    "compilerOptions": {
-      "sourceMap": false,
-      "declaration": false
-    },
-    "exclude": ["src/**/*.test.ts"]
-  }
-  ```
+- **`tsconfig.json`:** `target: "es2024"`, `module: "nodenext"`, `moduleResolution: "nodenext"`, `rootDir: "src"`, `outDir: "dist"`, `strict: true`, `noUncheckedIndexedAccess: true`, `noImplicitOverride: true`, `noFallthroughCasesInSwitch: true`, `forceConsistentCasingInFileNames: true`, `verbatimModuleSyntax: true`, `erasableSyntaxOnly: true`, `rewriteRelativeImportExtensions: true`, `isolatedModules: true`, `skipLibCheck: true`, `include: ["src/**/*.ts"]` (never `allowImportingTsExtensions`, which blocks emit under `TS5096`).
+- **`tsconfig.build.json`:** `extends: "./tsconfig.json"`, `sourceMap: false`, `declaration: false`, `exclude: ["src/**/*.test.ts"]`.
 
 ### 1.4 Banned TypeScript Constructs
-
-Enforced by `"erasableSyntaxOnly": true` and `"verbatimModuleSyntax": true`:
-
-1. **`enum`** -> Use `as const` objects with derived union types (e.g., `TaskStatus` covering the 9 canonical states: `QUEUED`, `RUNNING`, `SLEEPING_QUOTA`, `RECONCILING`, `CRASHED_UNKNOWN`, `QUARANTINED_MANUAL`, `VETO_BLOCKING`, `COMPLETED`, `FAILED`) or `z.enum([...])`.
-2. **`namespace`** (runtime or declaration-merged) -> Use ES modules.
-3. **Constructor parameter properties** (`constructor(private readonly db: DatabaseSync) {}`) -> Declare fields explicitly on the class and assign in the constructor body.
-4. **Experimental / legacy decorators** (`@decorator`) and `export =` / `import x = require(...)`.
-5. **Ambiguous type imports** -> All type-only imports/exports MUST use `import type` / `export type` or inline `type` modifiers (`import { DbSession, type WriteTx } from "./db.ts";`).
+1. **`enum`** -> `as const` objects + union types (`TaskStatus` 9 states: `QUEUED`, `RUNNING`, `SLEEPING_QUOTA`, `RECONCILING`, `CRASHED_UNKNOWN`, `QUARANTINED_MANUAL`, `VETO_BLOCKING`, `COMPLETED`, `FAILED`) or `z.enum([...])`.
+2. **`namespace`** -> ES modules; **Constructor parameter properties** -> explicit fields.
+3. **Decorators** (`@decorator`), `export =`, `import x = require(...)`, and **ambiguous type imports** (use `import type` / `export type`).
 
 ---
 
 ## 2. Validation Conventions (`Zod v4`)
 
 ### 2.1 Locked Library & Import Standard
-
-- **Dependency:** `"zod": "^4.0.0"` (`AD-1`, [`./docs/research/RESEARCH_NOTES.md` §4](./docs/research/RESEARCH_NOTES.md)).
-- **Canonical Import:**
-  ```ts
-  import { z } from "zod/v4";
-  ```
+- **Dependency:** `"zod": "^4.0.0"` (`AD-1`, [`RESEARCH_NOTES.md` §4](./docs/research/rounds/r1-r2/RESEARCH_NOTES.md#4-validation-library-evaluation-zod-vs-alternatives)); **Canonical Import:** `import { z } from "zod/v4";`
 - **Explicitly Banned:**
-  - `zod@^3` (`Zod v3`) — high `tsc` type-instantiation overhead, heap churn, and `_parse` peer incompatibility with MCP SDK v2.
+  - `zod@^3` (`Zod v3`) — high `tsc` instantiation cost, heap churn, MCP SDK v2 `_parse` mismatch.
   - `zod-to-json-schema` — obsolete external package.
-  - `zod/v4-mini` (`zod/mini`) as primary schema API — functional wrappers risk tree-shaking stripping `.describe()` / `.meta()` metadata.
+  - `zod/v4-mini` (`zod/mini`) as primary API — functional wrappers risk stripping `.describe()` / `.meta()`.
 
 ### 2.2 JSON Schema & Standard Schema Interop
-
-- **Native JSON Schema Generation:** Use `z.toJSONSchema(schema)` for `@modelcontextprotocol/server` v2 tool `inputSchema` / `outputSchema` registration and config/frontmatter schema export.
-- **Metadata Discipline:** Attach `.describe("...")` on MCP tool fields and `.meta({ id, title })` on top-level exported contract schemas.
-- **Single Source of Truth:** Derive static TypeScript types exclusively via `export type X = z.infer<typeof XSchema>;`. Duplicate manual interfaces that can drift from Zod schemas are prohibited.
+Use `z.toJSONSchema(schema)` for `@modelcontextprotocol/server` v2 tool `inputSchema`/`outputSchema` and config export. Attach `.describe("...")` and `.meta({ id, title })`. Derive types exclusively via `export type X = z.infer<typeof XSchema>;`.
 
 ### 2.3 Trust Boundary Parsing Rules
-
-- **No Unchecked `.parse()` on Untrusted Input:** Call `.safeParse()` (or `.decode()` for encoded inputs) at every external boundary and map failures to typed `ValidationError` responses without crashing the daemon.
-- **No Blind Casts:** `JSON.parse(...) as T` and `yaml.parse(...) as T` are prohibited across `src/`.
-- **Mandatory Trust Boundaries:**
-  1. **Inbound MCP (`/mcp`) & HTTP Liaison API:** Validate request bodies/params with `.safeParse()`, rejecting invalid payloads with JSON-RPC `-32602` or HTTP `400`.
-  2. **Outbound Workstation Bridge (`/bridge/ws`):** Validate every incoming and outgoing WebSocket control frame (`JOB_DISPATCH`, `DELIVERED`, `EXEC_STARTED`, `HEARTBEAT`, `JOB_RESULT`, `QUOTA_EXHAUSTED`, `PAUSED_SLEEP`, `QUERY_JOB`).
-  3. **YAML Frontmatter & Config Files (`agents/*.md`, `playbooks/*.md`, `memory/**/*.md`, `principles.md`, `narin.config.yaml`):** Parse with `yaml` (`ISC`), validate with `Zod v4` `.safeParse()`. On failure, retain `agents_registry.last_good_json` (or last-known-good `daemon_meta` snapshot) and emit a `CRITICAL` alert.
-  4. **LLM Structured Outputs (Router, `escalate_turn`, Council JSON-diff, Auditor):** Parse JSON and validate via `.safeParse()`. On failure, consume `llm_turn_count` budget, log `WARN_DEGRADED` or deterministic fallback, never coerce `any`.
-  5. **Outbound Channel Payloads (Discord / HTTP / CLI):** Enforce payload caps, `idempotency_key` format, and secret redaction prior to dispatch.
+Call `.safeParse()` (never `.parse()`) on all external inputs, mapping errors to `ValidationError`. `JSON.parse(...) as T` and `yaml.parse(...) as T` are banned. **7 Mandatory Boundaries:** (1) Inbound `/mcp` & HTTP API (`-32602`/`400`); (2) `/bridge/ws` control frames; (3) YAML frontmatter & `narin.yaml` via `yaml` (`ISC`) + `.safeParse()` (retaining `last_good_json` / `daemon_meta` on failure); (4) LLM structured outputs (Router, `escalate_turn`, Council, Auditor); (5) Outbound channels (`idempotency_key`, redaction); (6) `ToolPackPort` external outputs (`tainted_context = true` + escaped `</untrusted_external_content>`); (7) Setup wizard (`NarinConfigSchema.superRefine` rejecting `0.0.0.0`) & `DashboardUiPort` queries.
 
 ---
 
 ## 3. Vertical-Slice Module Organization (`M2 -> M3` Contract)
 
-Every slice directory under `src/slices/` maps **1:1** to [`./ARCHITECTURE.md`](./ARCHITECTURE.md) and `docs/roadmap/v1/01..06-*.md`.
+Every slice under `src/slices/` maps **1:1** to [`./ARCHITECTURE.md`](./ARCHITECTURE.md), [`./docs/roadmap/v1.0.0/README.md`](./docs/roadmap/v1.0.0/README.md), and [`./docs/roadmap/v1.1.0/README.md`](./docs/roadmap/v1.1.0/README.md).
 
 ### 3.1 Concrete Directory & File Tree
-
 ```text
 src/
-├── shared/                              # Pure cross-cutting primitives (0 SQL DDL, 0 domain logic)
-│   ├── clock.ts                         # Clock interface, SystemClock, TestClock contract
-│   ├── config.ts                        # Env/runtime constants & Zod v4 config schema
-│   ├── errors.ts                        # Typed NarinError hierarchy
-│   ├── logger.ts                        # Structured JSON logger w/ secret redaction
-│   ├── ports.ts                         # FORK-1..FORK-4 ports (WorkerBridgePort, WorkstationExecutorAdapter, etc.)
-│   ├── sqlite.ts                        # Narrow WriteTx / ReadTx / DbSession port types
-│   ├── types.ts                         # Canonical 9 TaskStatus constants & branded IDs
-│   └── index.ts                         # ONLY public barrel imported by slices & app
-│
+├── shared/ # Pure cross-cutting primitives (0 SQL DDL, 0 domain logic)
+│   ├── clock.ts # Clock, SystemClock, TestClock
+│   ├── config.ts # Constants & Zod v4 NarinConfigSchema
+│   ├── errors.ts # Typed NarinError hierarchy
+│   ├── logger.ts # Secret-redacting JSON logger
+│   ├── ports.ts # WorkerBridge, ToolPack, HostOps, Dashboard, SlotLock ports
+│   ├── sqlite.ts # WriteTx / ReadTx / DbSession interfaces
+│   ├── types.ts # 9 TaskStatus constants & branded IDs
+│   └── index.ts # Sole public barrel for slices & app
 ├── slices/
-│   ├── 01-runtime-and-storage/          # Roadmap: 01-runtime-and-storage.md
-│   │   ├── db.ts                        # Single DatabaseSync connection, PRAGMAs, BEGIN IMMEDIATE serializer
-│   │   ├── migrations.ts                # Forward-only DDL for the 14 canonical SQLite tables
-│   │   ├── wal-watchdog.ts              # wal_checkpoint(PASSIVE/RESTART) & >32 MiB busy watchdog
-│   │   ├── evidence-store.ts            # /var/lib/narin/evidence 512B 3-line header, 14d+256MB FIFO, <10% statfs
-│   │   ├── cgroup-telemetry.ts          # cgroup v2 memory.events & 10s heartbeat_liveness
-│   │   ├── repositories.ts              # Core CRUD repos (projects, tasks, executions, accounts, daemon_meta)
-│   │   └── index.ts                     # Public Slice 01 contract
-│   │
-│   ├── 02-guardrails-and-recovery/      # Roadmap: 02-guardrails-and-recovery.md
-│   │   ├── child-runner.ts              # Streaming spawn(), max_concurrent_local_scripts=1, 15s timeout, 2 MiB cap
-│   │   ├── loop-breaker.ts              # (source_channel, dedup_fingerprint, project_id) + task_id + global cap
-│   │   ├── budget-breaker.ts            # Pre-call worst-case token reservation & reconciliation
-│   │   ├── outbox.ts                    # Transactional outbox idempotency_key (exec_id:step)
-│   │   ├── boot-recovery.ts             # Sync boot gate: CRASHED_UNKNOWN / RECONCILING -> QUARANTINED_MANUAL
-│   │   ├── shutdown.ts                  # SIGTERM/SIGINT CLEAN_SHUTDOWN marker & graceful drain
-│   │   └── index.ts                     # Public Slice 02 contract
-│   │
-│   ├── 03-governance-and-memory/        # Roadmap: 03-governance-and-memory.md
-│   │   ├── frontmatter-schemas.ts       # Zod v4 schemas for agents, playbooks, memory, principles
-│   │   ├── git-sync.ts                  # One-way Git .md -> SQLite sync, clean-Git gate, disabled marking
-│   │   ├── principles.ts                # Core Rules reader + proposed_precedents staging/approval
-│   │   ├── memory-store.ts              # Temp-file+rename .md write + atomic memory_files/memory_fts + micro-batch
-│   │   ├── memory-search.ts             # FTS5 BM25 + tag-filtered search service
-│   │   ├── doc-reader.ts                # fs.realpathSync() root-jailed doc reader
-│   │   └── index.ts                     # Public Slice 03 contract
-│   │
-│   ├── 04-llm-gateway-and-council/      # Roadmap: 04-llm-gateway-and-council.md
-│   │   ├── llm-client.ts                # Abort-safe external LLM HTTP client + pre-reserved budget hook
-│   │   ├── tool-registry.ts             # Capability compiler (read-only lock on fast Liaison turns)
-│   │   ├── hybrid-router.ts             # Deterministic 0-token router + Project Gatekeeper
-│   │   ├── turn-runner.ts               # Single-turn agent execution + Evidence Gate
-│   │   ├── escalation.ts                # escalate_turn (already_escalated + persistent escalation_count<=1)
-│   │   ├── council-debate.ts            # Conflict-only 2-round JSON-diff debate (council_debates)
-│   │   ├── auditor.ts                   # Exception-only Auditor + 10% sampling + VETO_BLOCKING/WARN_DEGRADED
-│   │   └── index.ts                     # Public Slice 04 contract
-│   │
-│   ├── 05-mcp-hub-and-quota-pool/       # Roadmap: 05-mcp-hub-and-quota-pool.md
-│   │   ├── auth.ts                      # timingSafeEqual scoped Bearer tokens (read_only / append_only / bridge)
-│   │   ├── inbound-mcp.ts               # @modelcontextprotocol/server /mcp Streamable HTTP + /memory/external/ cap
-│   │   ├── outbound-bridge.ts           # Outbound TLS WS / Pull-Queue, 15s ping/pong, session_epoch, 5s/15s lease
-│   │   ├── quota-pool.ts                # relative retry_after_ms, backoff, LIMIT 1 SLEEPING_QUOTA wakeup
-│   │   ├── runner-client.ts             # Workstation runner logic (agy -p, worktree, idempotency, sleep detect)
-│   │   └── index.ts                     # Public Slice 05 contract
-│   │
-│   └── 06-channels-scheduler-hardening/ # Roadmap: 06-channels-scheduler-hardening.md
-│       ├── discord-adapter.ts           # Cache-trimmed oceanic.js or ws + discord-api-types + /about
-│       ├── http-api.ts                  # Minimal authenticated HTTP Liaison API + GET /source
-│       ├── cli-adapter.ts               # Local CLI command handler (/status, /run, /approve, /quota)
-│       ├── scheduler.ts                 # croner + schedules next_run_at 0-token probes, WAL & evidence GC ticks
-│       ├── ops-shim.ts                  # narin-ops allowlisted host control shim client
-│       └── index.ts                     # Public Slice 06 contract
-│
-└── app/                                 # Thin composition roots (process wiring & signals only)
-    ├── daemon.ts                        # VPS Control Plane systemd entrypoint
-    ├── cli.ts                           # Operator CLI entrypoint
-    └── runner.ts                        # Workstation local-runner entrypoint
+│   ├── 01-runtime-and-storage/ # Slice 01: runtime & storage
+│   │   ├── db.ts # Single DatabaseSync, PRAGMAs, BEGIN IMMEDIATE
+│   │   ├── migrations.ts # Forward-only DDL (14 canonical tables)
+│   │   ├── wal-watchdog.ts # wal_checkpoint & >32 MiB busy watchdog
+│   │   ├── evidence-store.ts # /var/lib/narin/evidence 512B header, 14d/256MB, <10% statfs
+│   │   ├── cgroup-telemetry.ts # cgroup v2 memory.events & 10s heartbeat_liveness
+│   │   ├── repositories.ts # Core CRUD repos (projects..daemon_meta)
+│   │   └── index.ts # Public Slice 01 barrel
+│   ├── 02-guardrails-and-recovery/ # Slice 02: guardrails, outbox & recovery
+│   │   ├── child-runner.ts # Streaming spawn(), ExecutionSlotLockPort (1x/15s, 2 MiB)
+│   │   ├── loop-breaker.ts # Channel+fingerprint+project, task_id & global caps
+│   │   ├── budget-breaker.ts # Pre-call token reservation & reconciliation
+│   │   ├── outbox.ts # Transactional outbox idempotency_key (exec_id:step)
+│   │   ├── boot-recovery.ts # Sync boot gate (CRASHED_UNKNOWN / RECONCILING)
+│   │   ├── shutdown.ts # SIGTERM/SIGINT CLEAN_SHUTDOWN & drain
+│   │   └── index.ts # Public Slice 02 barrel
+│   ├── 03-governance-and-memory/ # Slice 03: governance & crash-safe memory
+│   │   ├── frontmatter-schemas.ts # Zod v4 schemas (agents, playbooks, memory, principles)
+│   │   ├── git-sync.ts # One-way Git .md -> SQLite, clean-Git gate, disabled mark
+│   │   ├── principles.ts # Core Rules + proposed_precedents gate
+│   │   ├── memory-store.ts # Atomic .md write + memory_files/memory_fts + micro-batch
+│   │   ├── memory-search.ts # FTS5 BM25 + tag-filtered search
+│   │   ├── doc-reader.ts # fs.realpathSync() root-jailed doc reader
+│   │   └── index.ts # Public Slice 03 barrel
+│   ├── 04-llm-gateway-and-council/ # Slice 04: router, gateway & council
+│   │   ├── llm-client.ts # Abort-safe LLM client + budget reservation hook
+│   │   ├── tool-registry.ts # Capability compiler (FAST_LIAISON_ALLOWED_TOOLS & taint)
+│   │   ├── hybrid-router.ts # Deterministic 0-token router + Project Gatekeeper
+│   │   ├── turn-runner.ts # Single-turn execution + taint + Evidence Gate
+│   │   ├── escalation.ts # escalate_turn (memory + persistent count<=1)
+│   │   ├── council-debate.ts # Conflict-only 2-round JSON-diff debate
+│   │   ├── auditor.ts # Exception-only Auditor, 10% sample, VETO_BLOCKING
+│   │   └── index.ts # Public Slice 04 barrel
+│   ├── 05-mcp-hub-and-quota-pool/ # Slice 05: dual-role MCP, bridge & quota (8 files)
+│   │   ├── bridge-schemas.ts # Zod v4 bridge frame schemas (zod/v4 only)
+│   │   ├── auth.ts # timingSafeEqual scoped Bearer tokens & 30 rpm cap
+│   │   ├── inbound-mcp.ts # Streamable HTTP /mcp + /memory/external/ 16 KB cap
+│   │   ├── outbound-bridge.ts # Outbound TLS WS /bridge/ws, session_epoch, 5s/15s lease
+│   │   ├── quota-pool.ts # Relative retry_after_ms, backoff, LIMIT 1 wakeup
+│   │   ├── runner-client.ts # Workstation agy -p, worktree, ledger, sleep detect
+│   │   ├── workstation.ts # Zero-VPS-import barrel for src/app/runner.ts
+│   │   └── index.ts # Public Slice 05 VPS barrel
+│   ├── 06-channels-scheduler-hardening/ # Slice 06: channels, cron & ops shim
+│   │   ├── discord-adapter.ts # Cache-trimmed oceanic.js / ws + /about
+│   │   ├── http-api.ts # HTTP Liaison API + GET /source + DashboardUiPort mount
+│   │   ├── cli-adapter.ts # Local CLI commands (/status../about)
+│   │   ├── scheduler.ts # croner + next_run_at 0-token probes & GC ticks
+│   │   ├── ops-shim.ts # HostOpsShimPort client (6 cmds; narin.service ban)
+│   │   └── index.ts # Public Slice 06 barrel
+│   └── 07-optional-packs-setup-ui/ # Slice 07: lazy optional packs, UI & setup
+│       ├── web-pack.ts # SearchProviderPort + web_fetch (512 KB HTML, SSRF)
+│       ├── github-pack.ts # GitHubPort (RS256 App JWT, PAT, opt-in bot_account)
+│       ├── ops-deploy-pack.ts # stage/promote/rollback, verify_release, staging_smoke
+│       ├── dashboard-ui.ts # DashboardUiPort (<=150 KB static, i18n, read-only SSE)
+│       ├── setup-wizard.ts # @clack/prompts + Zod v4 wizard (shared/yaml/clack only)
+│       ├── setup.ts # Zero-DB barrel for src/app/cli.ts
+│       └── index.ts # Lazy-load registry for daemon.ts
+└── app/ # Thin composition roots
+    ├── daemon.ts # systemd daemon (+ lazy await import(".../07-.../index.ts"))
+    ├── cli.ts # Operator CLI (+ lazy await import(".../07-.../setup.ts"))
+    └── runner.ts # Workstation CLI (shared + 05/workstation.ts ONLY)
 ```
 
 ### 3.2 Strict Cross-Slice Dependency DAG Rules
+1. **Acyclic Downward-Only DAG:** `src/shared/` imports only `node:*` and `zod/v4`. `src/slices/0N-*/` imports only `src/shared/index.ts` and strictly lower `0M-*/index.ts` (`M < N`). `daemon.ts` lazy-loads `07/index.ts`; `cli.ts` lazy-loads `07/setup.ts`; `runner.ts` imports only `shared/index.ts` and `05/workstation.ts` (never `05/index.ts`).
+2. **Zero Horizontal, Upward, Deep, or Circular Imports:** Deep internal imports across slices are banned; upward calls use injected ports (`src/shared/ports.ts`).
+3. **Single SQLite Ownership (`M1 Invariant #5`):** Only `01/db.ts` (plus isolated workstation ledger or `*.test.ts` temp fixtures) calls `new DatabaseSync(...)`; Slices `02..07` use Slice `01` repos and `withWriteTx`/`withReadTx`.
+4. **Fork Port Isolation (`FORK-1`..`FORK-9`):** [`02a-shared-ports.md` §2](./docs/blueprints/v1.0.0/02a-shared-ports.md#2-srcsharedportsts-typescript-interfaces-fork-1fork-9--runtime-ports) isolates `WorkerBridgePort`, `WorkstationExecutorAdapter`, `AccountCredentialProvider`, `ChannelAdapterRegistry`, `PrecedentGovernancePort`, `SearchProviderPort`, `HostOpsShimPort`, `GitHubPort`, `DashboardUiPort`, and `ExecutionSlotLockPort`.
 
-1. **Acyclic Downward-Only DAG:**
-   - `src/shared/` -> imports ONLY `node:*` and `zod/v4`. Zero imports from `src/slices/*` or `src/app/*`.
-   - `src/slices/0N-*/` -> imports ONLY `src/shared/index.ts` and the public `index.ts` of strictly lower-numbered slices (`0M-*/index.ts` where `M < N`).
-   - `src/app/*.ts` -> imports `src/shared/index.ts` and `src/slices/01..06/index.ts`.
-   - `src/app/runner.ts` runs on the developer workstation (never opening VPS `state.db`), importing ONLY `src/shared/index.ts` and bridge/runner exports from `src/slices/05-mcp-hub-and-quota-pool/index.ts`.
-2. **Zero Horizontal or Upward Imports:** No slice may import from a higher-numbered slice (`M > N`). Lower slices communicate upward solely via injected callbacks/port interfaces wired in `src/app/daemon.ts` or SQLite polling.
-3. **Zero Deep Internal Imports:** Importing `../01-runtime-and-storage/db.ts` from outside `01-runtime-and-storage` is strictly prohibited. Only `../01-runtime-and-storage/index.ts` is public API.
-4. **Zero Circular Dependencies:** Both inter-slice and intra-slice module graphs MUST remain strictly acyclic.
-5. **Single SQLite Ownership Rule (`M1 Invariant #5`):**
-   - `src/slices/01-runtime-and-storage/` exclusively owns `new DatabaseSync(...)`, PRAGMA setup, `migrations.ts`, the `BEGIN IMMEDIATE` write serializer, and `wal-watchdog.ts`.
-   - Instantiating `new DatabaseSync(...)` elsewhere in `src/` (outside `01-runtime-and-storage/db.ts`, an isolated workstation `runner-client` ledger if configured, or `*.test.ts` temp fixtures) is prohibited.
-   - Slices `02..06` perform all VPS database operations exclusively via Slice `01` repositories and `DbSession.withWriteTx()` / `DbSession.withReadTx()`.
-6. **Configurable Fork Port Isolation (`FORK-1`..`FORK-5`):**
-   - `src/shared/ports.ts` isolates unresolved architectural forks behind typed interfaces so downstream M3/M4 specs proceed on Recommended Defaults without coupling core logic: `WorkerBridgePort` (`FORK-1`), `WorkstationExecutorAdapter` and `AccountCredentialProvider` (`FORK-2`), `ChannelAdapterRegistry` (`FORK-3`), and `PrecedentGovernancePort` (`FORK-4`), while keeping DDL, JSON schemas, and state transitions runtime-neutral (`FORK-5`).
+### 3.3 Round 2 Optional Pack, Security & Isolation Rules (`AD-10`–`AD-14`)
+1. **`ToolPackPort` Lazy Loading & `fast` Lock:** Static imports of `07/*` in `01`–`06` or `daemon.ts` are banned (`await import(...)` only -> `0 MB` idle). `04/tool-registry.ts` strips all packs from `FAST_LIAISON_ALLOWED_TOOLS` ([`02d`](./docs/blueprints/v1.0.0/02d-optional-pack-contracts.md)).
+2. **`tainted_context` & `pull_request_target` Ban:** Monotonic `tainted_context = true` wraps external inputs in escaped `<untrusted_external_content>` and blocks `mutating && !allowedWhenTainted` tools until `verify_release`/`staging_smoke` or `/approve` ([`04d`](./docs/blueprints/v1.0.0/04d-taint-and-prod-deploy.md), [`04e`](./docs/blueprints/v1.0.0/04e-github-external-pr-gate.md)); fork `pull_request_target` is banned.
+3. **`packs.web` Caps, `ExecutionSlotLockPort` & SSRF:** `web_fetch` enforces `1 MB` body / **`512 KB` HTML cap**, `10s` timeout, `redirect: "manual"` (3 hops), DNS CIDR rejection + IP pinning, sharing `ExecutionSlotLockPort` with `02/child-runner.ts`.
+4. **`narin-ops` Allowlist:** 6 commands (`status`, `logs --tail <1..200>`, `restart`, `stage-deploy`, `promote-prod`, `rollback-prod`) via `shell: false`; `narin.service` autonomous mutation is banned ([`03c` §2](./docs/blueprints/v1.0.0/03c-systemd-and-narin-ops.md#2-narin-ops-host-operations-shim-allowlist-policy-6-subcommands), [`PROD_VPS_AND_GITHUB_SECURITY.md`](./docs/ops/PROD_VPS_AND_GITHUB_SECURITY.md)).
 
 ---
 
 ## 4. SQLite & I/O Conventions
 
 ### 4.1 Connection & Transaction Discipline (`node:sqlite`, `M1 Invariant #5`)
-
-- **Single Serialized Connection:** Open **1** `DatabaseSync` handle in `01-runtime-and-storage/db.ts` on the single Node.js event-loop thread (or 1 serialized writer + max 1 short-lived synchronous reader whose `withReadTx()` helper **never** spans an `await`).
-- **Canonical 14 Tables:** `projects`, `tasks`, `executions`, `outbox_effects`, `accounts`, `agents_registry`, `proposed_precedents`, `memory_files`, `memory_fts`, `council_debates`, `loop_breaker_windows`, `budget_buckets`, `schedules`, `daemon_meta`.
-- **Mandatory PRAGMA Baseline (executed immediately on open):**
+- **Single Connection & 14 Canonical Tables:** 1 `DatabaseSync` in `01/db.ts` owning `projects`, `tasks`, `executions`, `outbox_effects`, `accounts`, `agents_registry`, `proposed_precedents`, `memory_files`, `memory_fts`, `council_debates`, `loop_breaker_windows`, `budget_buckets`, `schedules`, `daemon_meta` ([`01-database-schema.md`](./docs/blueprints/v1.0.0/01-database-schema.md)).
+- **Mandatory Startup PRAGMAs:**
   ```sql
-  PRAGMA journal_mode = WAL;
-  PRAGMA synchronous = FULL;
-  PRAGMA busy_timeout = 5000;
-  PRAGMA cache_size = -2000;
-  PRAGMA temp_store = FILE;
-  PRAGMA mmap_size = 0;
-  PRAGMA journal_size_limit = 16777216;
-  PRAGMA foreign_keys = ON;
+  PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;
+  PRAGMA cache_size = -2000; PRAGMA temp_store = FILE; PRAGMA mmap_size = 0;
+  PRAGMA journal_size_limit = 16777216; PRAGMA foreign_keys = ON;
   ```
-- **Write Transactions (`BEGIN IMMEDIATE` Only):**
-  - Every mutating transaction MUST run inside `withWriteTx()` using `BEGIN IMMEDIATE ... COMMIT`.
-  - Multi-statement `DEFERRED` (`BEGIN`) transactions that read and subsequently upgrade to writes are prohibited (they bypass `busy_timeout` and raise immediate `SQLITE_BUSY` / `ERR_SQLITE_ERROR`).
-  - All callbacks passed to `withWriteTx()` and `withReadTx()` MUST be 100% synchronous (`await` inside a transaction callback is banned).
-- **WAL Checkpoint Watchdog:**
-  - Periodic `PRAGMA wal_checkpoint(PASSIVE)` (and `RESTART` / `TRUNCATE` when idle).
-  - If `state.db-wal` exceeds `32 MiB` (`33_554_432` bytes) and `busy === 1`, force-recycle any auxiliary read handle and emit a `CRITICAL` alert to Auditor/Liaison.
+- **Synchronous `BEGIN IMMEDIATE` Only:** All writes use `withWriteTx()` (`BEGIN IMMEDIATE ... COMMIT`); upgrading `DEFERRED` txs and `await` inside `withWriteTx`/`withReadTx` are banned. Watchdog runs `wal_checkpoint(PASSIVE)` (`RESTART`/`TRUNCATE` when idle; alerts if `-wal > 32 MiB` and `busy === 1`).
 
 ### 4.2 FTS5 & `/memory` Sync Rules (`M1 Invariant #4`)
-
-- **Zero SQL Triggers on FTS5:** `CREATE TRIGGER` statements syncing `memory_files` -> `memory_fts` are prohibited (`6.35x` autocommit write penalty).
-- **Crash-Safe Write Order:**
-  1. Write `/memory/<subdir>/<file>.md` to a sibling temp file (`<file>.md.tmp.<uuid>`), call `fs.fsyncSync(fd)` and `fs.closeSync(fd)`, and atomically `fs.renameSync(tmpPath, targetPath)`.
-  2. Immediately update `memory_files` (with SHA-256 `fts_indexed_hash`) and `memory_fts` inside a **single `BEGIN IMMEDIATE` transaction**.
-- **Startup / Re-Sync Micro-Batches:** Batch FTS5 reconciliation ONLY on startup or manual re-sync, bounded by **both `<= 25` files AND `<= 512 KB` raw text per `BEGIN IMMEDIATE` transaction**, yielding via `setImmediate` between batches.
+- **Zero SQL Triggers:** `CREATE TRIGGER` on `memory_files` -> `memory_fts` is banned (`6.35x` penalty).
+- **Crash-Safe Order:** Temp file + `fsyncSync` + `closeSync` + `renameSync` before single `BEGIN IMMEDIATE` commit updating `memory_files` (`fts_indexed_hash`) + `memory_fts`. Startup micro-batches cap at **both `<= 25` files AND `<= 512 KB` raw text**, yielding via `setImmediate` ([`04b` §2](./docs/blueprints/v1.0.0/04b-evidence-and-memory-sync.md#2-crash-safe-memory-writer--micro-batch-fts5-indexer-03memory-storets)).
 
 ### 4.3 Streaming Child Process & Evidence I/O (`M1 Invariants #1 & #5`)
-
-- **Banned APIs:** `child_process.exec()`, `child_process.execSync()` on unbounded output, and `chunks.push(chunk)` in-memory stdout/stderr accumulation arrays are **strictly banned**.
-- **Mandatory Streaming Runner (`02-guardrails-and-recovery/child-runner.ts`):**
-  - Spawn strictly with `child_process.spawn(cmd, args, { shell: false, stdio: ["ignore", "pipe", "pipe"] })` against allowlisted commands.
-  - Serialize execution via **`max_concurrent_local_scripts = 1`** async mutex so worst-case burst stays below `MemoryMax=256M` (`185 + 8 + 40 = 233 MB`).
-  - Enforce wall-clock **`timeout_ms = 15_000`** and strict total file cap **`MAX_EVIDENCE_BYTES = 2 * 1024 * 1024`** (`2_097_152` bytes). Reserve the `46`-byte truncation marker (`"\n[TRUNCATED: MAX_EVIDENCE_BYTES 2MB EXCEEDED]\n"`) inside the `2_096_640`-byte body budget (`2_096_594` max streamed body bytes + `46`-byte marker = `2_097_152` total file bytes). On cap breach, write only up to `2_096_594` body bytes, append the `46`-byte marker, and terminate (`SIGTERM` -> `2_000 ms` -> `SIGKILL`).
-- **Disk Evidence Store (`01-runtime-and-storage/evidence-store.ts`):**
-  - Root directory: **`/var/lib/narin/evidence`** (never `/tmp/evidence`).
-  - Global retention: **14-day TTL AND 256 MB global FIFO cap**, plus `< 10%` free disk `statfs` emergency guard halting non-critical writes and emitting `CRITICAL`.
-- **Unified Fixed 512-Byte Offset-0 3-Line Evidence Header Strategy:**
-  - Zero `2 MB` RAM buffering; body streams sequentially starting at byte offset **`512`**.
-  - Open FD strictly with `O_CREAT | O_RDWR | O_TRUNC` (mode `0o640`); **`O_APPEND` is strictly banned** because POSIX/Linux `O_APPEND` overrides positional `pwrite` at offset `0`. Write an exact **`512`-byte** header block at offset `0`:
-    - **Bytes `0..23` (`24` bytes):** `"exit_code: PENDING     \n"` (`"exit_code: "` [11B] + `"PENDING".padEnd(12, " ")` [7B + 5 spaces = 12B] + `"\n"` [1B]).
-    - **Bytes `24..63` (`40` bytes):** `"timestamp: <ISO-8601 UTC padded>\n"` (`"timestamp: "` [11B] + 28-char space-padded ISO-8601 UTC timestamp + `"\n"` [1B]).
-    - **Bytes `64..511` (`448` bytes):** `"command: <sanitized single-line>\n"` (`"command: "` [9B] + `\r`/`\n`-stripped command truncated to `<= 438` UTF-8 bytes at a valid UTF-8 code-point boundary via `Buffer`-based byte slicing—never naive `String.prototype.slice(0, 438)`—and padded with ASCII spaces to exact `438` bytes + `"\n"` [1B]).
-  - Stream child `stdout`/`stderr` starting at byte offset `512` (`2_096_640` maximum body budget within `MAX_EVIDENCE_BYTES = 2 * 1024 * 1024`, capping raw streamed output at `2_096_594` bytes so the `46`-byte truncation marker never exceeds `2_097_152` total bytes).
-  - On child exit, format exact `64`-byte `patchBuf` (24-byte final `exit_code` line + 40-byte completion `timestamp` line) and overwrite bytes `0..63` in-place via positional `fs.writeSync(fd, patchBuf, 0, 64, 0)`, followed by `fs.fsyncSync(fd)` and `fs.closeSync(fd)`.
+- **Banned APIs:** `child_process.exec()`, `execSync()` on unbounded output, and `chunks.push()` RAM buffering are banned.
+- **Streaming Runner (`02/child-runner.ts`):** `spawn(cmd, args, { shell: false, stdio: ["ignore", "pipe", "pipe"] })`, `max_concurrent_local_scripts = 1` (`ExecutionSlotLockPort`), `timeout_ms = 15_000`, `MAX_EVIDENCE_BYTES = 2 * 1024 * 1024` (`2_096_594` body + `46`-byte truncation marker = `2_097_152` bytes; `SIGTERM` -> `2_000 ms` -> `SIGKILL`).
+- **Disk Evidence Store (`01/evidence-store.ts`):** `/var/lib/narin/evidence` (never `/tmp/evidence`), **14-day TTL AND 256 MB FIFO cap**, `< 10%` `statfs` guard. Open FDs with `O_CREAT | O_RDWR | O_TRUNC` (`O_APPEND` banned); stream body at offset `512` and patch bytes `0..63` via `fs.writeSync(fd, patchBuf, 0, 64, 0)` + `fsyncSync`. Byte-offset layout lives in [`04b` §1](./docs/blueprints/v1.0.0/04b-evidence-and-memory-sync.md#1-streaming-512-byte-offset-0-evidence-writer--reaper-01evidence-storets).
 
 ---
 
 ## 5. Discord, Host Hardening & Memory Conventions
 
-### 5.1 Discord Client Constraints (`FORK-3` Default)
-
-- **Explicitly Banned:** Unconfigured `discord.js` (unbounded guild/member/channel/message Map caches expand 80–200+ MB over 24/7 operation).
-- **Allowed Clients:**
-  - **Primary:** Cache-trimmed `oceanic.js` with minimal Gateway Intents and `collectionLimits` set to `0` across messages, members, users, presences, threads, emojis, stickers, and voice states.
-  - **Alternative:** Minimal `ws` + `discord-api-types` Gateway v10 + REST client with zero entity cache.
-- **Channel Discipline:** Coalesce `SLEEPING_QUOTA` `INFO` alerts (max 1 per exhaustion episode) and expose `/about` with the AGPL-3.0 §13 Corresponding Source link.
+### 5.1 Discord Client Constraints (`FORK-3` Approved)
+Unconfigured `discord.js` is banned (`80–200+ MB` bloat). Use cache-trimmed `oceanic.js` (`collectionLimits = 0`) or `ws` + `discord-api-types`; coalesce `SLEEPING_QUOTA` `INFO` alerts and expose `/about` with the AGPL-3.0 §13 source URL.
 
 ### 5.2 Heap, `systemd` & Cgroup v2 Discipline (`M1 Invariant #3`)
-
-- **Process Flags:** Pass `--max-old-space-size=128 --optimize-for-size` directly on the `node` CLI (`ExecStart=/usr/bin/node --max-old-space-size=128 --optimize-for-size dist/app/daemon.js`). When `NODE_OPTIONS` is configured, restrict it strictly to `NODE_OPTIONS="--max-old-space-size=128"` (never include `--optimize-for-size`, which causes Node 24 exit code `9`).
-- **`systemd` Unit Limits (`narin.service`):**
-  - `User=narin`, `DynamicUser=no`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `ProtectKernelLogs=yes`, **`StateDirectory=narin`**, **`ReadWritePaths=/var/lib/narin`**, `MemoryHigh=200M`, `MemoryMax=256M`.
-- **Unprivileged OOM Telemetry (No `dmesg`):**
-  - Inspect Linux cgroup v2 `memory.events` (`oom`, `oom_kill`), `systemd` `Result=oom-kill`, 10s `/var/lib/narin/heartbeat_liveness`, and `/var/lib/narin/CLEAN_SHUTDOWN` (`SIGTERM`/`SIGINT` marker).
-  - Invoking `dmesg` from the daemon is banned (`EPERM` under `ProtectKernelLogs=yes` / `dmesg_restrict=1`).
+`ExecStart=/usr/bin/node --max-old-space-size=128 --optimize-for-size dist/app/daemon.js` (`NODE_OPTIONS` excludes `--optimize-for-size`). `narin.service` sets `User=narin`, `DynamicUser=no`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `ProtectKernelLogs=yes`, `StateDirectory=narin`, `ReadWritePaths=/var/lib/narin`, `MemoryHigh=200M`, `MemoryMax=256M` ([`03c` §1](./docs/blueprints/v1.0.0/03c-systemd-and-narin-ops.md#1-systemd-unit-narinservice--node-24-v8-flag-split)). Inspect cgroup v2 `memory.events`, `Result=oom-kill`, `heartbeat_liveness`, and `CLEAN_SHUTDOWN` (`dmesg` banned).
 
 ---
 
 ## 6. Markdown, Frontmatter & Documentation Standards
 
 ### 6.1 Repository Prose, Naming & Links
-
-- **Language:** **100% pure technical English** across all repository files, specs, frontmatter, and memory logs. Zero conversational filler, zero casual pronouns, zero non-English prose.
-- **Filenames:**
-  - Root governance/spec documents: `UPPER_SNAKE_CASE.md` (`AGENTS.md`, `CONCEPT.md`, `ARCHITECTURE.md`, `CONVENTIONS.md`, `TASK_BOARD.md`).
-  - Subdirectory specs, roadmaps, blueprints, agents, playbooks: `kebab-case.md` (e.g., `01-runtime-and-storage.md`).
-  - Memory logs: `YYYY-MM-DD-<kebab-slug>.md` (and `/memory/external/<id>.md` for inbound MCP appends).
-- **Link Integrity:** Use relative Markdown links (`./file.md`, `../folder/file.md`) **only** for files currently committed/existing in the repository. Uncreated future deliverables (roadmap/blueprint/source paths prior to creation) MUST be formatted as inline code rather than unresolved Markdown hyperlinks.
+- **Language & EN/VI Boundary (`AD-15`):** Specs (`AGENTS.md`, `CONCEPT.md`, `ARCHITECTURE.md`, `CONVENTIONS.md`, `TASK_BOARD.md`, `docs/**`), `src/**`, frontmatter, and `/memory/**` MUST be **100% pure technical English** (zero non-ASCII diacritics, casual filler, or ambiguous shorthand; use `CLI wizard` / `terminal wizard`). Bilingual `en`/`vi` guides and UI strings isolate under `guides/{en,vi}/` and `assets/{dashboard,setup}/i18n/{en,vi}.json`.
+- **Filenames (`ADR-0024`):**
+  - Root specs & grandfathered Round 1–2 single-file dossiers (`DECISION_FORKS.md`, `RESEARCH_NOTES.md`, `MCP_AND_SKILLS_CATALOG.md`, `PROD_VPS_AND_GITHUB_SECURITY.md`): `UPPER_SNAKE_CASE.md`.
+  - ADRs: `ADR-NNNN-kebab-title.md`; RFCs: `RFC-XXXX-kebab-title.md`; hubs: `README.md`; memory logs: `YYYY-MM-DD-<kebab-slug>.md` (`/memory/external/<id>.md`).
+  - Newly created or post-split subdirectory specs, roadmaps, blueprints, runbooks, catalogs, agents, playbooks: `kebab-case.md`.
+- **Link Integrity:** Hyperlink only committed files; format uncreated paths as inline code.
 
 ### 6.2 YAML Frontmatter & Governance Rules
-
-All frontmatter is parsed with `yaml` (`ISC`) and validated with `Zod v4`:
-
-- **`/agents/<id>.md`:** `id`, `name`, `role` (`liaison | dispatcher | auditor | worker`), `default_tier` (`fast | medium | heavy`), `allowed_tools` (`string[]`), `triggers` (`string[]`), `enabled` (`boolean`), `version` (`number`).
-- **`/playbooks/<id>.md`:** `id`, `title`, `domain`, `severity`, `triggers` (`string[]`), `required_evidence` (`boolean`), `version` (`number`).
-- **`/memory/**/*.md`:** `id`, `timestamp` (ISO-8601 UTC), `tags` (`project:*`, `topic:*`, `severity:*`), `source` (`council | local_script | mcp_external | human`), `project_id` (`string`), `evidence_path` (`string`, optional).
-- **`principles.md` & `Rolling Precedents` (`FORK-4` Default):**
-  - Partitioned strictly into `## Core Rules` (~20–30 lines, human-only) and `## Rolling Precedents` (~70-line cap).
-  - Autonomous runtime writes to `principles.md` are banned. Candidate precedents stage in SQLite `proposed_precedents` and apply to `principles.md` solely via human `/approve`.
-- **Static Clean-Git Check Scope (`M1 Invariant #4`):** Pre-sync clean-Git checks inspect tracked `/agents`, `/playbooks`, and `principles.md` (aborting on `.git/index.lock` or `<<<<<<<`/`=======`/`>>>>>>>` markers) while explicitly excluding runtime `/memory/external/`, `/var/lib/narin/evidence/`, and `state.db*`.
+Parsed with `yaml` (`ISC`) + `Zod v4` ([`03a`](./docs/blueprints/v1.0.0/03a-frontmatter-and-governance.md)):
+- **`/agents/<id>.md`:** `id`, `name`, `role` (`liaison | dispatcher | auditor | worker`), `default_tier`, `allowed_tools`, `triggers`, `enabled`, `version`.
+- **`/playbooks/<id>.md`:** `id`, `title`, `domain`, `severity`, `triggers`, `required_evidence`, `version`.
+- **`/memory/**/*.md`:** `id`, `timestamp` (ISO-8601 UTC), `tags` (`project:*`/`topic:*`/`severity:*`), `source` (`council | local_script | mcp_external | human`), `project_id`, `evidence_path` (optional).
+- **`principles.md`:** `## Core Rules` (human-only) + `## Rolling Precedents` (70-line cap; staged in `proposed_precedents`, written via `/approve`). Clean-Git checks inspect `/agents`, `/playbooks`, `principles.md`, excluding `/memory/external/`, `/var/lib/narin/evidence/`, `state.db*`.
 
 ### 6.3 Evidence Pointer Contract
-
-- Task results and incident reports MUST reference disk `evidence_path` (e.g., `/var/lib/narin/evidence/exec_01J...log`), never embedding unbounded raw logs in Markdown or SQLite.
-- Runtime Completion Gate verifies canonical path containment, `bytes > 0`, and a valid 512-byte offset-0 3-line header (integer `exit_code`, valid ISO-8601 `timestamp`, non-empty `command`) before transitioning any task to `COMPLETED`.
+Reference `/var/lib/narin/evidence/<exec_id>.log` pointers (never unbounded raw logs). Completion Gate verifies `realpathSync()` containment, `bytes > 0`, and valid 512-byte offset-0 header before `COMPLETED`.
 
 ---
 
 ## 7. Testing & Verification Conventions
 
 ### 7.1 Built-In Runner & Zero-Build Execution
-
-- **Runner & Assertions:** Use `node:test` (`describe`, `it`, `test`, `beforeEach`, `afterEach`) and `node:assert/strict`.
-- **Command:** `node --max-old-space-size=128 --optimize-for-size --test` (executes `src/**/*.test.ts` directly via Node 24 native `.ts` type stripping under the production V8 memory guard).
-- **Placement:** Co-locate unit tests alongside source files (`src/slices/01-runtime-and-storage/db.test.ts`), excluded from production JS emit via `tsconfig.build.json`.
+Use `node:test` + `node:assert/strict` with co-located `*.test.ts` (excluded in `tsconfig.build.json`) via `node --max-old-space-size=128 --optimize-for-size --test`.
 
 ### 7.2 Isolation & Zero-Leakage Discipline
+Allocate per-test temp dirs via `fs.mkdtempSync(path.join(os.tmpdir(), "narin-test-"))` and remove in `afterEach`/`finally`; open test SQLite DBs in temp dirs with production PRAGMAs; keep `git status --porcelain` clean.
 
-- **Temp Directories:** Allocate an isolated directory per test via `fs.mkdtempSync(path.join(os.tmpdir(), "narin-test-"))` and remove it unconditionally in `afterEach` / `finally` (`fs.rmSync(dir, { recursive: true, force: true })`).
-- **Database Isolation:** Open test SQLite instances inside the isolated temp directory using the identical production PRAGMA baseline. Tests MUST NEVER touch `/var/lib/narin/state.db` or write `.db*` artifacts into the repository workspace.
-- **Zero Leftovers:** Local and CI verification fail if `git status --porcelain` shows untracked test artifacts or temporary directories persist after test completion.
+### 7.3 Deterministic Mocking & Slice Verification Matrix
+Inject `Clock`, LLM transport, Discord, workstation bridge, and `narin-ops` via `src/shared/ports.ts` (no live network or host `systemd` mutations). Adversarial suites live in each slice's `#verification` section:
 
-### 7.3 Deterministic Mocking & Required Adversarial Test Cases
+| Slice | Adversarial Verification Spec | Core Areas Covered |
+|---|---|---|
+| **01** | [`01-runtime-and-storage.md`](./docs/roadmap/v1.0.0/01-runtime-and-storage.md#verification) | 8 PRAGMAs, `BEGIN IMMEDIATE`, 14 tables/0 triggers, WAL watchdog, 512B `pwrite`/reaper/`statfs`, cgroup v2 OOM |
+| **02** | [`02-guardrails-and-recovery.md`](./docs/roadmap/v1.0.0/02-guardrails-and-recovery.md#verification) | `child-runner` 1x/15s/`2 MiB`, Loop/Budget Breakers, Outbox ACK/suppress, Boot Gate `reconcile_deadline_ms` |
+| **03** | [`03-governance-and-memory.md`](./docs/roadmap/v1.0.0/03-governance-and-memory.md#verification) | Clean-Git/`last_good_json`, `disabled` agent mark, `FORK-4` precedents, atomic `.md`+FTS5 `<=25`/`<=512 KB`, `DocReader` |
+| **04** | [`04-llm-gateway-and-council.md`](./docs/roadmap/v1.0.0/04-llm-gateway-and-council.md#verification) | `fast` lock, Project Gatekeeper, `escalate_turn` (`1`/`4`), Evidence Gate, 2-rd Council, scoped Vetoes, 10% sampler |
+| **05** | [`05-mcp-hub-and-quota-pool.md`](./docs/roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md#verification) | `read_docs` `realpathSync`, `append_logs` `16 KB`/`30 rpm`, `session_epoch`, backoff, `LIMIT 1` wakeup, `runner.ts` barrel |
+| **06** | [`06-channels-scheduler-hardening.md`](./docs/roadmap/v1.0.0/06-channels-scheduler-hardening.md#verification) | Discord `collectionLimits=0`, `/source` & `/about`, 0-token probes, 6-cmd `narin-ops` & `narin.service` block, Daemon E2E |
+| **07** | [`07-optional-packs-setup-ui.md`](./docs/roadmap/v1.0.0/07-optional-packs-setup-ui.md#verification) | Lazy import (`0 MB` idle), `tainted_context`, SSRF/`512 KB` RSS probe, `github`+`R2-9`, `FORK-6` rollback, `setup`/`ui.dashboard` |
 
-- **Port Injection:** Inject `Clock`, LLM HTTP client, Discord gateway/REST adapter, workstation WebSocket bridge, and `narin-ops` shim via explicit interfaces (`src/shared/ports.ts`). Live external network calls and live host `systemd` mutations are prohibited inside `node --test` suites.
-- **Mandatory Concurrency & Failure-Mode Suites per Slice:**
-  - **Slice 01 (`01-runtime-and-storage`):** `BEGIN IMMEDIATE` serialization, `WAL` + `synchronous = FULL`, `wal_checkpoint` watchdog under a simulated stalled reader, 512-byte offset-0 3-line header `pwrite` (`fs.writeSync(fd, patchBuf, 0, 64, 0)`) + `fsyncSync`, 14d/256 MB FIFO reaper, and `< 10%` `statfs` guard.
-  - **Slice 02 (`02-guardrails-and-recovery`):** Streaming `child-runner.ts` (`max_concurrent_local_scripts = 1`, `15_000 ms` timeout, `2 MiB` truncation in `O(1)` RAM), `(source_channel, dedup_fingerprint, project_id)` Loop Breaker evasion resistance, pre-call Budget reservation + abort reconciliation, boot recovery `RUNNING` -> `CRASHED_UNKNOWN` / `RECONCILING` -> `reconcile_deadline_ms` expiry -> `QUARANTINED_MANUAL` (`recovery_attempts <= 1`).
-  - **Slice 03 (`03-governance-and-memory`):** Dirty-Git `.git/index.lock` / `<<<<<<<` rejection with `/memory/external/` excluded + `last_good_json` retention, `disabled` agent marking on deleted `.md`, atomic `.md` temp-file+`renameSync` before `memory_files` + `memory_fts` commit, startup micro-batch cap (`<= 25` files, `<= 512 KB`).
-  - **Slice 04 (`04-llm-gateway-and-council`):** `fast` Liaison read-only tool lock enforcement, `escalation_count` (`max_escalations = 1`, `max_llm_turns_per_task = 4`), conflict-only 2-round JSON-diff debate, `VETO_BLOCKING` vs `WARN_DEGRADED` scoping, 10% Auditor sampling.
-  - **Slice 05 (`05-mcp-hub-and-quota-pool`):** `fs.realpathSync()` traversal rejection (`../../.env`, symlinks), `append_logs` `16 KB` / `30 rpm` cap, `session_epoch` bridge fencing, relative `retry_after_ms` + `5m->15m->60m->4h` backoff, `LIMIT 1` `SLEEPING_QUOTA` wakeup serialization.
-  - **Slice 06 (`06-channels-scheduler-hardening`):** Cache-trimmed Discord intent/cache-limit assertions, `GET /source` & `/about` AGPL-3.0 §13 compliance, `croner` 0-token probe scheduling, `narin-ops` allowlist enforcement.
+---
+
+## 8. Documentation Scalability, Size Budgets & Split Thresholds
+
+Aligned 1:1 with [`ADR-0024`](./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md) and [`ADR-0020`](./docs/adr/ADR-0020-scalable-docs-and-i18n-boundary.md):
+
+### 8.1 Hard Size & Line Budgets
+- **Global `docs/**/*.md` Ceiling:** Every file under `docs/` MUST remain **`<= 46,080` bytes** (`45 KiB` single-read cap).
+- **Root Documents:** `ARCHITECTURE.md` `<= 32,768` B (`<= 280` NE lines); `CONVENTIONS.md` `<= 28,672` B (`<= 280` NE lines); `TASK_BOARD.md` `<= 15,360` B (`<= 120` NE target, `200` NE hard cap).
+- **Per-Folder Hubs (`docs/<area>/README.md`):** `<= 100` NE lines (`<= 80` NE for `roadmap/`, `roadmap/v1.0.0/`, `rfcs/`, `catalogs/`, `ops/`; `<= 60` NE for `roadmap/v1.1.0/`, `blueprints/v1.1.0/`, `research/rounds/r1-r2/`). Hubs hold navigation/indexes/Reading Matrices only—never exclusive normative invariants.
+- **Versioned Blueprints (`docs/blueprints/v1.0.0/*.md`):** `<= 550` lines and `<= 28,672` B each (`01-database-schema.md` kept atomic for DDL); slice consumption routes via [`docs/blueprints/README.md` §2](./docs/blueprints/README.md#2-v100-slice-0107-reading-matrix) (`2–4` files/slice).
+
+### 8.2 Versioned Blueprints, Research Freeze & RFC Lifecycle
+- `docs/blueprints/` separates frozen `v1.0.0/` from reserved additive/Pass-2 DDL `v1.1.0/`; opening new version dirs requires an accepted RFC + ADR.
+- `docs/research/rounds/<round>/` freezes completed rounds (`r1-r2/` immutable, `< 40,960` B); [`DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) remains the sole live ledger (`AD-1..N`, `FORK-1..N`).
+- [`docs/rfcs/README.md`](./docs/rfcs/README.md) stages multi-slice `v1.1+` / `v2` proposals as `RFC-XXXX-kebab-title.md` (`Draft -> Red-Teamed -> Accepted [ADR-NNNN] / Rejected -> Archived`).
+
+### 8.3 Deterministic `docs/catalogs/` & `docs/ops/` Split Thresholds & Locked Taxonomy
+Keep `MCP_AND_SKILLS_CATALOG.md` (`16.3 KB`) and `PROD_VPS_AND_GITHUB_SECURITY.md` (`18.0 KB`) unified until **ANY** trigger fires:
+- **Size/Line Trigger (Both):** `> 400` NE lines OR `> 28,672` bytes (`28 KB`) — post-split child files `<= 350` lines and `<= 25 KB`.
+- **Catalog Breadth (`docs/catalogs/`):** `>= 25` evaluated candidates OR `>= 12` comparison rows in one category OR `>= 2` divergent review cadences.
+- **Ops Breadth (`docs/ops/`):** `>= 3` distinct runbooks (`>= 120` lines each) OR `>= 2` cloud providers beyond OCI.
+- **Locked Post-Split `kebab-case.md` Targets** (per §6.1):
+  - `docs/catalogs/` ([`README.md`](./docs/catalogs/README.md)): `mcp-web-and-search.md`, `mcp-github-and-vcs.md`, `mcp-vps-ops-and-testing.md`, `agent-skills.md`.
+  - `docs/ops/` ([`README.md`](./docs/ops/README.md)): `vps-security-baseline.md` (plus `cloud-oci.md` / `cloud-<provider>.md`), `deploy-and-rollback-runbook.md`, `github-and-taint-security.md`, `incident-and-secret-rotation.md`.

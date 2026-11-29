@@ -1,0 +1,407 @@
+# Blueprint 04d — `ToolPackPort` Taint Guard, Staging-to-Prod Gate & `30s` Auto-Rollback
+
+> **Provenance:** Split from legacy `Blueprint 04` (§8, §9, §10) into frozen `v1.0.0` baseline ([`./README.md`](./README.md)). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../roadmap/v1.0.0/07-optional-packs-setup-ui.md`](../../roadmap/v1.0.0/07-optional-packs-setup-ui.md), [`../../adr/ADR-0021-prod-promotion-gate.md`](../../adr/ADR-0021-prod-promotion-gate.md), [`./01-database-schema.md`](./01-database-schema.md), [`./02a-shared-ports.md`](./02a-shared-ports.md), and [`./02d-optional-pack-contracts.md`](./02d-optional-pack-contracts.md). References shared outbox helpers (`stageExecutionAndOutbox`, `recordOutboxAck`) from [`./04a-boot-recovery-outbox-breakers.md`](./04a-boot-recovery-outbox-breakers.md); exports `TurnSecurityContext` referenced by [`./04e-github-external-pr-gate.md`](./04e-github-external-pr-gate.md).
+
+---
+
+## 1. `ToolPackPort` Lazy Gating & `tainted_context` Runtime Guard (`AD-10`, `AD-13`)
+
+Optional modules under `07-optional-packs-setup-ui` remain unloaded (`0 MB` idle RSS) unless `isModuleEnabled` evaluates `true` in `narin.yaml`. All `ToolPackPort` tools are stripped on `fast` Liaison turns (`FAST_LIAISON_ALLOWED_TOOLS`), external content is escaped inside `<untrusted_external_content>`, and `tainted_context === true` blocks mutating tools with `!allowedWhenTainted`.
+
+```ts
+export const FAST_LIAISON_ALLOWED_TOOLS = [
+  "search_memory",
+  "get_status",
+  "propose_dispatch"
+] as const;
+
+export type OptionalModuleKey = "packs.web" | "packs.github" | "packs.ops_deploy" | "ui.dashboard";
+
+export type ModuleFlagConfig = {
+  readonly packs: {
+    readonly web: { readonly enabled: boolean };
+    readonly github: { readonly enabled: boolean };
+    readonly ops_deploy: { readonly enabled: boolean };
+  };
+  readonly ui: {
+    readonly dashboard: { readonly enabled: boolean };
+  };
+};
+
+export type RuntimeToolDescriptor = {
+  readonly name: string;
+  readonly mutating: boolean;
+  readonly allowedWhenTainted: boolean;
+};
+
+export type TurnSecurityContext = {
+  readonly tier: "fast" | "medium" | "heavy";
+  readonly sourceChannel: "cli" | "discord" | "http" | "cron" | "mcp" | "recovery";
+  readonly isScheduledCron: boolean;
+  tainted_context: boolean;
+  verifiedReleaseGatePassed: boolean;
+  humanApproved: boolean;
+  readonly userIntentProvenance: {
+    readonly channel: "cli" | "discord" | "http";
+    readonly senderId: string;
+    readonly receivedAtMs: number;
+  } | null;
+};
+
+export function isModuleEnabled(config: ModuleFlagConfig, moduleKey: OptionalModuleKey): boolean {
+  if (moduleKey === "packs.web") {
+    return config.packs.web.enabled;
+  }
+  if (moduleKey === "packs.github") {
+    return config.packs.github.enabled;
+  }
+  if (moduleKey === "packs.ops_deploy") {
+    return config.packs.ops_deploy.enabled;
+  }
+  return config.ui.dashboard.enabled;
+}
+
+export async function registerEnabledToolPacks<TPack>(
+  config: ModuleFlagConfig,
+  loaders: ReadonlyArray<{ readonly key: "packs.web" | "packs.github" | "packs.ops_deploy"; readonly load: () => Promise<TPack> }>
+): Promise<TPack[]> {
+  const activePacks: TPack[] = [];
+  for (const entry of loaders) {
+    if (isModuleEnabled(config, entry.key)) {
+      activePacks.push(await entry.load());
+    }
+  }
+  return activePacks;
+}
+
+export function latchTaintedContext(turnState: TurnSecurityContext, source: string): void {
+  if (source.length > 0) {
+    turnState.tainted_context = true;
+  }
+}
+
+export function wrapUntrustedExternalContent(source: string, rawContent: string): string {
+  const safeSource = source.replaceAll("\"", "'").replaceAll("<", "").replaceAll(">", "");
+  const openTagRegex = new RegExp("<untrusted_external_content", "gi");
+  const closeTagRegex = new RegExp("</untrusted_external_content", "gi");
+  const escapedBody = rawContent
+    .replace(openTagRegex, "&lt;untrusted_external_content")
+    .replace(closeTagRegex, "&lt;/untrusted_external_content");
+  return `<untrusted_external_content source="${safeSource}" tainted="true">\n${escapedBody}\n</untrusted_external_content>`;
+}
+
+export function compileAuthorizedToolNames(
+  tier: "fast" | "medium" | "heavy",
+  registeredTools: readonly RuntimeToolDescriptor[],
+  turnState: TurnSecurityContext
+): string[] {
+  if (tier === "fast") {
+    const fastSet = new Set<string>(FAST_LIAISON_ALLOWED_TOOLS);
+    return registeredTools.filter((tool) => fastSet.has(tool.name)).map((tool) => tool.name);
+  }
+  return registeredTools
+    .filter((tool) => {
+      if (!turnState.tainted_context) {
+        return true;
+      }
+      if (!tool.mutating || tool.allowedWhenTainted) {
+        return true;
+      }
+      return turnState.verifiedReleaseGatePassed || turnState.humanApproved;
+    })
+    .map((tool) => tool.name);
+}
+
+export function assertToolExecutionAllowed(
+  turnState: TurnSecurityContext,
+  descriptor: RuntimeToolDescriptor
+): void {
+  if (turnState.tier === "fast") {
+    const fastSet = new Set<string>(FAST_LIAISON_ALLOWED_TOOLS);
+    if (!fastSet.has(descriptor.name)) {
+      throw new Error(`SecurityError: tool "${descriptor.name}" is excluded from fast Liaison turns`);
+    }
+  }
+  if (turnState.tainted_context && descriptor.mutating && !descriptor.allowedWhenTainted) {
+    if (!turnState.verifiedReleaseGatePassed && !turnState.humanApproved) {
+      throw new Error(`SecurityError: TAINTED_CONTEXT_BLOCKED for mutating tool "${descriptor.name}"`);
+    }
+  }
+}
+```
+
+---
+
+## 2. Staging-to-Prod Promotion Gate (`FORK-6` `/approve deploy <id>`)
+
+Under User-Approved `FORK-6` Option (A) ([`../../adr/ADR-0021-prod-promotion-gate.md`](../../adr/ADR-0021-prod-promotion-gate.md)), staging deploys and smoke checks run autonomously, while production promotion enters `outbox_effects` as `'AWAITING_APPROVAL'` for `/approve deploy <outbox_id>` unless the target app is explicitly listed in `autoPromotePatchApps` on an untainted turn.
+
+```ts
+import type { DatabaseSync } from "node:sqlite";
+
+export type StageCandidateInput = {
+  readonly execId: string;
+  readonly outboxId: string;
+  readonly taskId: string;
+  readonly agentId: string;
+  readonly appId: string;
+  readonly artifactSha256: string;
+  readonly evidencePath: string;
+  readonly isPatchRelease: boolean;
+  readonly autoPromotePatchApps: readonly string[];
+  readonly taintedContext: boolean;
+  readonly nowMs: number;
+};
+
+export function stageCandidateRelease(
+  db: DatabaseSync,
+  hostOps: {
+    stageDeploy: (appId: string, sha: string) => { readonly exitCode: number; readonly smokePassed: boolean; readonly stagedPath: string };
+  },
+  verifyEvidenceFn: (evidencePath: string) => { readonly exitCode: number },
+  input: StageCandidateInput
+): { readonly status: "AWAITING_APPROVAL" | "PENDING"; readonly outboxId: string; readonly stagedPath: string } {
+  if (input.appId === "narin" || input.appId === "narin.service") {
+    throw new Error("VetoError: autonomous deployment of narin.service is prohibited");
+  }
+
+  const stageResult = hostOps.stageDeploy(input.appId, input.artifactSha256);
+  if (stageResult.exitCode !== 0 || !stageResult.smokePassed) {
+    throw new Error(`StagingError: stage-deploy or staging_smoke failed for ${input.appId}`);
+  }
+
+  const verified = verifyEvidenceFn(input.evidencePath);
+  if (verified.exitCode !== 0) {
+    throw new Error(`VerificationError: verify_release non-zero exit_code ${verified.exitCode}`);
+  }
+
+  const autoEligible =
+    input.isPatchRelease &&
+    !input.taintedContext &&
+    input.autoPromotePatchApps.includes(input.appId);
+  const initialStatus = autoEligible ? "PENDING" : "AWAITING_APPROVAL";
+  const payloadJson = JSON.stringify({
+    action: "promote-prod",
+    app_id: input.appId,
+    artifact_sha256: input.artifactSha256,
+    evidence_path: input.evidencePath
+  });
+
+  stageExecutionAndOutbox(db, {
+    execId: input.execId,
+    outboxId: input.outboxId,
+    taskId: input.taskId,
+    agentId: input.agentId,
+    accountId: null,
+    executionKind: "local_script",
+    step: 1,
+    effectKind: "narin_ops_action",
+    targetChannel: "narin-ops",
+    payloadJson,
+    status: initialStatus,
+    nowMs: input.nowMs
+  });
+
+  return { status: initialStatus, outboxId: input.outboxId, stagedPath: stageResult.stagedPath };
+}
+
+export function approveOutboxEffect(
+  db: DatabaseSync,
+  outboxId: string,
+  expectedKind: "narin_ops_action" | "github_external_pr",
+  decidedBy: string,
+  nowMs: number
+): { readonly approved: boolean; readonly outboxId: string } {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const row = db.prepare(
+      "SELECT exec_id, payload_json, status, external_ack_at FROM outbox_effects WHERE outbox_id = ? AND effect_kind = ?"
+    ).get(outboxId, expectedKind) as
+      | { exec_id: string; payload_json: string; status: string; external_ack_at: number | null }
+      | undefined;
+
+    if (!row || row.status !== "AWAITING_APPROVAL" || row.external_ack_at !== null) {
+      db.exec("COMMIT");
+      return { approved: false, outboxId };
+    }
+
+    const updatedPayload = JSON.stringify({
+      ...JSON.parse(row.payload_json) as Record<string, unknown>,
+      approved_by: decidedBy,
+      approved_at_ms: nowMs
+    });
+
+    const result = db.prepare(
+      "UPDATE outbox_effects SET status = 'PENDING', payload_json = ?, updated_at = ? " +
+      "WHERE outbox_id = ? AND status = 'AWAITING_APPROVAL' AND external_ack_at IS NULL AND effect_kind = ?"
+    ).run(updatedPayload, nowMs, outboxId, expectedKind);
+
+    if (Number(result.changes) === 1) {
+      db.prepare(
+        "UPDATE executions SET status = 'COMPLETED', finished_at = COALESCE(finished_at, ?) " +
+        "WHERE exec_id = ? AND status = 'RUNNING'"
+      ).run(nowMs, row.exec_id);
+    }
+
+    db.exec("COMMIT");
+    return { approved: Number(result.changes) === 1, outboxId };
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+export function rejectOutboxEffect(
+  db: DatabaseSync,
+  outboxId: string,
+  expectedKind: "narin_ops_action" | "github_external_pr",
+  nowMs: number
+): boolean {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const row = db.prepare(
+      "SELECT exec_id, task_id FROM outbox_effects " +
+      "WHERE outbox_id = ? AND status = 'AWAITING_APPROVAL' AND external_ack_at IS NULL AND effect_kind = ?"
+    ).get(outboxId, expectedKind) as { exec_id: string; task_id: string } | undefined;
+
+    if (!row) {
+      db.exec("COMMIT");
+      return false;
+    }
+
+    const res = db.prepare(
+      "UPDATE outbox_effects SET status = 'REJECTED', updated_at = ? " +
+      "WHERE outbox_id = ? AND status = 'AWAITING_APPROVAL' AND external_ack_at IS NULL AND effect_kind = ?"
+    ).run(nowMs, outboxId, expectedKind);
+
+    if (Number(res.changes) === 1) {
+      db.prepare(
+        "UPDATE executions SET status = 'FAILED', error_code = 'OUTBOX_REJECTED', finished_at = COALESCE(finished_at, ?) " +
+        "WHERE exec_id = ? AND status = 'RUNNING'"
+      ).run(nowMs, row.exec_id);
+      db.prepare(
+        "UPDATE tasks SET status = 'FAILED', status_reason = 'OUTBOX_REJECTED', updated_at = ? " +
+        "WHERE task_id = ? AND status = 'RUNNING'"
+      ).run(nowMs, row.task_id);
+    }
+
+    db.exec("COMMIT");
+    return Number(res.changes) === 1;
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+```
+
+---
+
+## 3. `30s` Health-Probe Auto-Rollback & Symlink Swap Recovery
+
+Production promotion executes outside SQLite locks, probes application health over `30_000 ms`, immediately calls `rollbackProd` (`current -> previous`) on probe failure unless `promoteProd` already returned `ROLLED_BACK`, finalizes the linked `executions` row (`COMPLETED` or `FAILED` with `finished_at`), and records either `ACKED` or `FAILED` in `outbox_effects`.
+
+```ts
+import type { DatabaseSync } from "node:sqlite";
+
+export async function promoteProdWithAutoRollback(
+  db: DatabaseSync,
+  hostOps: {
+    promoteProd: (appId: string, sha: string, probeSeconds: number) => Promise<{
+      readonly exitCode: number;
+      readonly outcome: string;
+      readonly activeSha256?: string | null;
+    }>;
+    rollbackProd: (appId: string) => Promise<{ readonly exitCode: number; readonly activeSha256: string | null }>;
+  },
+  outboxRow: {
+    readonly outbox_id: string;
+    readonly idempotency_key: string;
+    readonly payload_json: string;
+    readonly status: string;
+    readonly external_ack_at: number | null;
+  },
+  probeHealthFn: (appId: string) => Promise<boolean>,
+  sleepFn: (ms: number) => Promise<void>,
+  nowFn: () => number,
+  probeWindowMs = 30_000
+): Promise<{ readonly outcome: "PROMOTED" | "ROLLED_BACK"; readonly outboxId: string }> {
+  if (outboxRow.external_ack_at !== null || outboxRow.status !== "PENDING") {
+    throw new Error(`IdempotencyError: outbox ${outboxRow.outbox_id} is not dispatchable`);
+  }
+
+  const parsed = JSON.parse(outboxRow.payload_json) as { readonly app_id: string; readonly artifact_sha256: string };
+  if (parsed.app_id === "narin" || parsed.app_id === "narin.service") {
+    throw new Error("VetoError: narin.service cannot be promoted autonomously");
+  }
+
+  const promoteRes = await hostOps.promoteProd(parsed.app_id, parsed.artifact_sha256, Math.floor(probeWindowMs / 1000));
+  let healthy = promoteRes.exitCode === 0 && promoteRes.outcome === "PROMOTED";
+
+  if (healthy) {
+    const deadlineMs = nowFn() + probeWindowMs;
+    while (nowFn() < deadlineMs) {
+      const ok = await probeHealthFn(parsed.app_id).catch(() => false);
+      if (!ok) {
+        healthy = false;
+        break;
+      }
+      await sleepFn(1000);
+    }
+  }
+
+  if (!healthy) {
+    let activeSha256: string | null = promoteRes.activeSha256 ?? null;
+    if (promoteRes.outcome !== "ROLLED_BACK") {
+      const rollbackRes = await hostOps.rollbackProd(parsed.app_id);
+      activeSha256 = rollbackRes.activeSha256;
+    }
+    const failedAtMs = nowFn();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const linked = db.prepare(
+        "SELECT exec_id, task_id FROM outbox_effects WHERE outbox_id = ?"
+      ).get(outboxRow.outbox_id) as { exec_id: string; task_id: string } | undefined;
+
+      db.prepare(
+        "UPDATE outbox_effects SET status = 'FAILED', remote_ref = ?, updated_at = ? WHERE outbox_id = ? AND external_ack_at IS NULL"
+      ).run(`ROLLED_BACK:${activeSha256 ?? "none"}`, failedAtMs, outboxRow.outbox_id);
+
+      if (linked) {
+        db.prepare(
+          "UPDATE executions SET status = 'FAILED', error_code = 'PROD_ROLLBACK', finished_at = ? WHERE exec_id = ?"
+        ).run(failedAtMs, linked.exec_id);
+        db.prepare(
+          "UPDATE tasks SET status = 'FAILED', status_reason = 'PROD_ROLLBACK', updated_at = ? WHERE task_id = ? AND status = 'RUNNING'"
+        ).run(failedAtMs, linked.task_id);
+      }
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+    return { outcome: "ROLLED_BACK", outboxId: outboxRow.outbox_id };
+  }
+
+  const promotedAtMs = nowFn();
+  recordOutboxAck(db, outboxRow.idempotency_key, `PROMOTED:${parsed.artifact_sha256}`, promotedAtMs);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const linked = db.prepare(
+      "SELECT exec_id, task_id FROM outbox_effects WHERE outbox_id = ?"
+    ).get(outboxRow.outbox_id) as { exec_id: string; task_id: string } | undefined;
+    if (linked) {
+      db.prepare(
+        "UPDATE executions SET status = 'COMPLETED', finished_at = ? WHERE exec_id = ?"
+      ).run(promotedAtMs, linked.exec_id);
+      db.prepare(
+        "UPDATE tasks SET status = 'COMPLETED', completed_at = ?, updated_at = ? WHERE task_id = ? AND status = 'RUNNING'"
+      ).run(promotedAtMs, promotedAtMs, linked.task_id);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return { outcome: "PROMOTED", outboxId: outboxRow.outbox_id };
+}
+```

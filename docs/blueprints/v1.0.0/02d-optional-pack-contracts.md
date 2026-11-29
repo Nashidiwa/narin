@@ -1,0 +1,285 @@
+# Blueprint 02d — Optional `ToolPackPort` `Zod v4` & JSON Schema Contracts
+
+> **Provenance:** Split from legacy `Blueprint 02` (§7) into frozen `v1.0.0` baseline ([`./README.md`](./README.md)). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../roadmap/v1.0.0/07-optional-packs-setup-ui.md`](../../roadmap/v1.0.0/07-optional-packs-setup-ui.md), [`../../adr/ADR-0021-prod-promotion-gate.md`](../../adr/ADR-0021-prod-promotion-gate.md), [`../../adr/ADR-0022-github-identity-and-bot-account.md`](../../adr/ADR-0022-github-identity-and-bot-account.md), [`../../research/DECISION_FORKS.md`](../../research/DECISION_FORKS.md), [`./02a-shared-ports.md`](./02a-shared-ports.md), [`./04d-taint-and-prod-deploy.md`](./04d-taint-and-prod-deploy.md), and [`./04e-github-external-pr-gate.md`](./04e-github-external-pr-gate.md).
+
+---
+
+## 1. Optional `ToolPackPort` `Zod v4` & JSON Schema Contracts (`07-optional-packs-setup-ui`)
+
+All optional pack tools below are lazy-loaded only when enabled in `narin.yaml`, excluded from `fast` Liaison turns (`FAST_LIAISON_ALLOWED_TOOLS`), validated via `.safeParse()`, and guarded by `tainted_context` (`AD-13`) plus `R2-9` external PR gates (`ADR-0022`).
+
+### 1.1 `Zod v4` Tool Contract Definitions (`packs.web`, `packs.github`, `packs.ops_deploy`)
+
+```ts
+import { z } from "zod/v4";
+
+const SERVICE_OR_APP_PATTERN = new RegExp("^[a-z0-9][a-z0-9_.-]{0,63}$");
+const SHA256_HEX_PATTERN = new RegExp("^[a-f0-9]{64}$");
+const GITHUB_OWNER_REPO_PATTERN = new RegExp("^[A-Za-z0-9_.-]{1,100}$");
+const EVIDENCE_PATH_PATTERN = new RegExp("^/var/lib/narin/evidence/[a-zA-Z0-9._-]+\\.log$");
+
+// --- packs.web ---
+export const WebSearchInputSchema = z.object({
+  query: z.string().min(1).max(400).describe("Web search query string"),
+  provider: z.enum(["tavily", "exa", "brave", "remote_searxng"]).optional().describe("Optional SearchProviderPort override"),
+  max_results: z.int().min(1).max(10).default(5).describe("Maximum search hits returned")
+}).meta({ id: "WebSearchInput", title: "web_search Input" });
+
+export const WebSearchOutputSchema = z.object({
+  provider: z.enum(["tavily", "exa", "brave", "remote_searxng"]),
+  tainted: z.literal(true),
+  results: z.array(z.object({
+    title: z.string(),
+    url: z.url(),
+    snippet: z.string()
+  }))
+}).meta({ id: "WebSearchOutput", title: "web_search Output" });
+
+export const WebFetchInputSchema = z.object({
+  url: z.url().describe("Public https/http URL validated via DNS pre-resolution and IP pinning"),
+  max_html_bytes: z.int().min(1024).max(524_288).default(524_288).describe("Hard HTML cap before DOM readability parse")
+}).meta({ id: "WebFetchInput", title: "web_fetch Input" });
+
+export const WebFetchOutputSchema = z.object({
+  final_url: z.url(),
+  status: z.int().min(100).max(599),
+  content_markdown: z.string(),
+  truncated: z.boolean(),
+  tainted: z.literal(true)
+}).meta({ id: "WebFetchOutput", title: "web_fetch Output" });
+
+// --- packs.github (App RS256 primary + opt-in bot_account external fork/PR) ---
+export const GitHubSearchReposInputSchema = z.object({
+  query: z.string().min(1).max(256).describe("GitHub repository search query"),
+  limit: z.int().min(1).max(20).default(5).describe("Maximum repository results")
+}).meta({ id: "GitHubSearchReposInput", title: "github_search_repos Input" });
+
+export const GitHubSearchReposOutputSchema = z.object({
+  tainted: z.literal(true),
+  items: z.array(z.object({
+    full_name: z.string(),
+    html_url: z.url(),
+    description: z.string().nullable(),
+    stars: z.int().min(0)
+  }))
+}).meta({ id: "GitHubSearchReposOutput", title: "github_search_repos Output" });
+
+export const GitHubReadThreadInputSchema = z.object({
+  owner: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Repository owner"),
+  repo: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Repository name"),
+  number: z.int().min(1).describe("Issue or pull request number")
+}).meta({ id: "GitHubReadThreadInput", title: "github_read_thread Input" });
+
+export const GitHubReadThreadOutputSchema = z.object({
+  tainted: z.literal(true),
+  kind: z.enum(["issue", "pull_request"]),
+  title: z.string(),
+  body: z.string(),
+  author: z.string(),
+  comments: z.array(z.object({
+    author: z.string(),
+    body: z.string()
+  }))
+}).meta({ id: "GitHubReadThreadOutput", title: "github_read_thread Output" });
+
+export const GitHubCreatePrInputSchema = z.object({
+  owner: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Installed repository owner"),
+  repo: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Installed repository name"),
+  base_branch: z.string().min(1).max(128).describe("Protected target branch"),
+  head_branch: z.string().min(1).max(128).describe("Feature source branch"),
+  title: z.string().min(1).max(200).describe("Pull request title"),
+  body: z.string().min(1).max(16_384).describe("Pull request summary body")
+}).meta({ id: "GitHubCreatePrInput", title: "github_create_pr Input" });
+
+export const GitHubCreatePrOutputSchema = z.object({
+  pr_number: z.int().min(1),
+  html_url: z.url()
+}).meta({ id: "GitHubCreatePrOutput", title: "github_create_pr Output" });
+
+export const GitHubProposeExternalForkPrInputSchema = z.object({
+  upstream_owner: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Third-party upstream repository owner"),
+  upstream_repo: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Third-party upstream repository name"),
+  base_branch: z.string().min(1).max(128).describe("Target upstream branch"),
+  head_branch: z.string().min(1).max(128).describe("Bot fork feature branch name"),
+  title: z.string().min(1).max(200).describe("Proposed external PR title"),
+  body: z.string().min(1).max(16_384).describe("Proposed external PR description"),
+  unified_diff: z.string().min(1).max(65_536).describe("Bounded unified diff scanned for secrets and forbidden paths")
+}).meta({ id: "GitHubProposeExternalForkPrInput", title: "github_propose_external_fork_pr Input" });
+
+export const GitHubProposeExternalForkPrOutputSchema = z.object({
+  outbox_id: z.string().min(1),
+  status: z.literal("AWAITING_APPROVAL"),
+  diff_bytes: z.int().min(1).max(65_536),
+  secret_scan_passed: z.literal(true),
+  approval_command: z.string().min(1)
+}).meta({ id: "GitHubProposeExternalForkPrOutput", title: "github_propose_external_fork_pr Output" });
+
+export const GitHubMergePrInputSchema = z.object({
+  owner: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Installed repository owner"),
+  repo: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Installed repository name"),
+  pr_number: z.int().min(1).describe("Pull request number"),
+  merge_method: z.enum(["squash", "merge", "rebase"]).default("squash").describe("Merge strategy")
+}).meta({ id: "GitHubMergePrInput", title: "github_merge_pr Input" });
+
+export const GitHubMergePrOutputSchema = z.object({
+  merged: z.boolean(),
+  sha: z.string().regex(SHA256_HEX_PATTERN).or(z.string().min(7).max(64))
+}).meta({ id: "GitHubMergePrOutput", title: "github_merge_pr Output" });
+
+// --- packs.ops_deploy ---
+export const OpsStatusInputSchema = z.object({
+  service_name: z.string().regex(SERVICE_OR_APP_PATTERN).describe("Allowlisted systemd unit name")
+}).meta({ id: "OpsStatusInput", title: "ops_status Input" });
+
+export const OpsStatusOutputSchema = z.object({
+  service_name: z.string(),
+  active_state: z.string(),
+  sub_state: z.string(),
+  result: z.string(),
+  main_pid: z.int().min(0),
+  current_sha256: z.string().nullable()
+}).meta({ id: "OpsStatusOutput", title: "ops_status Output" });
+
+export const OpsLogsInputSchema = z.object({
+  service_name: z.string().regex(SERVICE_OR_APP_PATTERN).describe("Allowlisted systemd unit name"),
+  tail: z.int().min(1).max(200).default(100).describe("Bounded journalctl line count (1..200)")
+}).meta({ id: "OpsLogsInput", title: "ops_logs Input" });
+
+export const OpsLogsOutputSchema = z.object({
+  service_name: z.string(),
+  lines: z.array(z.string())
+}).meta({ id: "OpsLogsOutput", title: "ops_logs Output" });
+
+export const OpsStageDeployInputSchema = z.object({
+  app_id: z.string().regex(SERVICE_OR_APP_PATTERN).refine((v) => v !== "narin.service" && v !== "narin", "narin.service cannot be autonomously deployed").describe("Allowlisted managed application ID"),
+  artifact_sha256: z.string().regex(SHA256_HEX_PATTERN).describe("Immutable SHA-256 release digest")
+}).meta({ id: "OpsStageDeployInput", title: "ops_stage_deploy Input" });
+
+export const OpsStageDeployOutputSchema = z.object({
+  app_id: z.string(),
+  artifact_sha256: z.string().regex(SHA256_HEX_PATTERN),
+  staged_path: z.string(),
+  smoke_passed: z.boolean(),
+  outbox_id: z.string().nullable(),
+  promotion_status: z.enum(["AWAITING_APPROVAL", "PENDING", "BLOCKED"])
+}).meta({ id: "OpsStageDeployOutput", title: "ops_stage_deploy Output" });
+
+export const OpsPromoteProdInputSchema = z.object({
+  app_id: z.string().regex(SERVICE_OR_APP_PATTERN).refine((v) => v !== "narin.service" && v !== "narin", "narin.service cannot be autonomously promoted").describe("Allowlisted managed application ID"),
+  artifact_sha256: z.string().regex(SHA256_HEX_PATTERN).describe("Staged SHA-256 release digest"),
+  outbox_id: z.string().min(1).describe("Approved outbox_effects identifier")
+}).meta({ id: "OpsPromoteProdInput", title: "ops_promote_prod Input" });
+
+export const OpsPromoteProdOutputSchema = z.object({
+  app_id: z.string(),
+  artifact_sha256: z.string().regex(SHA256_HEX_PATTERN),
+  outcome: z.enum(["PROMOTED", "ROLLED_BACK", "FAILED"]),
+  probe_seconds: z.int().min(1).max(120)
+}).meta({ id: "OpsPromoteProdOutput", title: "ops_promote_prod Output" });
+
+export const OpsRollbackProdInputSchema = z.object({
+  app_id: z.string().regex(SERVICE_OR_APP_PATTERN).refine((v) => v !== "narin.service" && v !== "narin", "narin.service cannot be autonomously rolled back").describe("Allowlisted managed application ID")
+}).meta({ id: "OpsRollbackProdInput", title: "ops_rollback_prod Input" });
+
+export const OpsRollbackProdOutputSchema = z.object({
+  app_id: z.string(),
+  active_sha256: z.string().nullable(),
+  rolled_back: z.boolean()
+}).meta({ id: "OpsRollbackProdOutput", title: "ops_rollback_prod Output" });
+
+export const VerifyReleaseInputSchema = z.object({
+  app_id: z.string().regex(SERVICE_OR_APP_PATTERN).describe("Allowlisted managed application ID"),
+  evidence_path: z.string().regex(EVIDENCE_PATH_PATTERN).describe("512-byte offset-0 evidence log path")
+}).meta({ id: "VerifyReleaseInput", title: "verify_release Input" });
+
+export const VerifyReleaseOutputSchema = z.object({
+  app_id: z.string(),
+  evidence_path: z.string().regex(EVIDENCE_PATH_PATTERN),
+  exit_code: z.literal(0),
+  verified: z.literal(true)
+}).meta({ id: "VerifyReleaseOutput", title: "verify_release Output" });
+```
+
+### 1.2 Representative JSON Schemas (`z.toJSONSchema()` Validated)
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "WebSearchInput",
+  "title": "web_search Input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["query"],
+  "properties": {
+    "query": { "type": "string", "minLength": 1, "maxLength": 400 },
+    "provider": { "type": "string", "enum": ["tavily", "exa", "brave", "remote_searxng"] },
+    "max_results": { "type": "integer", "minimum": 1, "maximum": 10, "default": 5 }
+  }
+}
+```
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "WebFetchInput",
+  "title": "web_fetch Input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["url"],
+  "properties": {
+    "url": { "type": "string", "format": "uri" },
+    "max_html_bytes": { "type": "integer", "minimum": 1024, "maximum": 524288, "default": 524288 }
+  }
+}
+```
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "GitHubProposeExternalForkPrInput",
+  "title": "github_propose_external_fork_pr Input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["upstream_owner", "upstream_repo", "base_branch", "head_branch", "title", "body", "unified_diff"],
+  "properties": {
+    "upstream_owner": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,100}$" },
+    "upstream_repo": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,100}$" },
+    "base_branch": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "head_branch": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "body": { "type": "string", "minLength": 1, "maxLength": 16384 },
+    "unified_diff": { "type": "string", "minLength": 1, "maxLength": 65536 }
+  }
+}
+```
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "OpsPromoteProdInput",
+  "title": "ops_promote_prod Input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["app_id", "artifact_sha256", "outbox_id"],
+  "properties": {
+    "app_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$" },
+    "artifact_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "outbox_id": { "type": "string", "minLength": 1 }
+  }
+}
+```
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "VerifyReleaseInput",
+  "title": "verify_release Input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["app_id", "evidence_path"],
+  "properties": {
+    "app_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$" },
+    "evidence_path": { "type": "string", "pattern": "^/var/lib/narin/evidence/[a-zA-Z0-9._-]+\\.log$" }
+  }
+}
+```

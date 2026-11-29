@@ -1,0 +1,402 @@
+# Blueprint 03b — Runtime Configuration (`NarinConfigSchema` & `narin.yaml`)
+
+> **Provenance:** Split from legacy `Blueprint 03` (§3) into frozen `v1.0.0` baseline ([`./README.md`](./README.md)). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../roadmap/v1.0.0/06-channels-scheduler-hardening.md`](../../roadmap/v1.0.0/06-channels-scheduler-hardening.md), [`../../roadmap/v1.0.0/07-optional-packs-setup-ui.md`](../../roadmap/v1.0.0/07-optional-packs-setup-ui.md), [`../../adr/ADR-0021-prod-promotion-gate.md`](../../adr/ADR-0021-prod-promotion-gate.md), [`../../adr/ADR-0022-github-identity-and-bot-account.md`](../../adr/ADR-0022-github-identity-and-bot-account.md), [`../../adr/ADR-0023-companion-dashboard-v1-scope.md`](../../adr/ADR-0023-companion-dashboard-v1-scope.md), and [`../../research/DECISION_FORKS.md`](../../research/DECISION_FORKS.md).
+
+---
+
+## 1. Runtime Configuration (`NarinConfigSchema` & `narin.yaml`)
+
+### 1.1 `src/shared/config.ts` (`Zod v4`)
+
+```ts
+import { z } from "zod/v4";
+
+const SHA256_HEX_PATTERN = new RegExp("^[a-f0-9]{64}$");
+const SERVICE_NAME_PATTERN = new RegExp("^[a-z0-9][a-z0-9_.-]{0,63}$");
+const DENIED_GITHUB_PERMISSIONS = [
+  "workflows:write",
+  "administration:write",
+  "secrets:write",
+  "organization_administration:write"
+] as const;
+
+export const McpTokenConfigSchema = z.object({
+  id: z.string().min(1).max(64),
+  tokenSha256: z.string().regex(SHA256_HEX_PATTERN),
+  scopes: z.array(z.enum(["read_only", "append_only", "bridge_worker"])).min(1)
+});
+
+export const NarinConfigSchema = z.object({
+  stateDir: z.string().default("/var/lib/narin"),
+  dbPath: z.string().default("/var/lib/narin/state.db"),
+  evidenceDir: z.string().default("/var/lib/narin/evidence"),
+  evidenceMaxBytes: z.int().default(2_097_152),
+  evidenceMaxDiskBytes: z.int().default(268_435_456),
+  evidenceTtlDays: z.int().default(14),
+  minFreeDiskPercent: z.int().min(1).max(50).default(10),
+  walWarnBytes: z.int().default(33_554_432),
+  localScriptTimeoutMs: z.int().min(1000).default(15_000),
+  maxConcurrentLocalScripts: z.literal(1).default(1),
+  reconcileDeadlineMs: z.int().min(60_000).default(900_000),
+  maxEscalations: z.literal(1).default(1),
+  maxLlmTurnsPerTask: z.literal(4).default(4),
+  http: z.object({
+    host: z.string().default("127.0.0.1"),
+    port: z.int().min(1).max(65535).default(8443),
+    tls: z.object({
+      enabled: z.boolean().default(false),
+      certPath: z.string().optional(),
+      keyPath: z.string().optional(),
+      caPath: z.string().optional()
+    })
+  }),
+  mcp: z.object({
+    inbound: z.object({
+      enabled: z.boolean().default(true)
+    }).default({ enabled: true }),
+    sourceUrl: z.url(),
+    appendLogsMaxBytes: z.literal(16_384).default(16_384),
+    appendLogsRpm: z.int().min(1).max(60).default(30),
+    tokens: z.array(McpTokenConfigSchema).min(1)
+  }),
+  bridge: z.object({
+    enabled: z.boolean().default(true),
+    pingIntervalMs: z.int().default(15_000),
+    pongDeadMs: z.int().default(30_000),
+    deliveredTimeoutMs: z.int().default(5_000),
+    execStartedTimeoutMs: z.int().default(15_000),
+    heartbeatStallMs: z.int().default(180_000)
+  }),
+  channels: z.object({
+    discord: z.object({
+      enabled: z.boolean().default(true),
+      tokenEnvVar: z.string().default("DISCORD_BOT_TOKEN")
+    }),
+    http: z.object({
+      enabled: z.boolean().default(true)
+    }),
+    cli: z.object({
+      enabled: z.boolean().default(true)
+    })
+  }),
+  llm: z.object({
+    tierHourlyTokenLimits: z.object({
+      fast: z.int().min(1000),
+      medium: z.int().min(1000),
+      heavy: z.int().min(1000)
+    }),
+    globalHourlyTokenLimit: z.int().min(1000)
+  }),
+  loopBreaker: z.object({
+    taskMaxWakes: z.int().default(5),
+    taskWindowMs: z.int().default(600_000),
+    fingerprintMaxWakes: z.int().default(5),
+    fingerprintWindowMs: z.int().default(900_000),
+    globalMaxWakesPerMin: z.int().default(20)
+  }),
+  hostOps: z.object({
+    transport: z.enum(["unix_socket", "sudo_cli"]).default("unix_socket"),
+    socketPath: z.string().default("/run/narin-ops/ops.sock"),
+    allowlistedServices: z.array(z.string().regex(SERVICE_NAME_PATTERN)).default(["narin.service"]),
+    managedApps: z.array(z.string().regex(SERVICE_NAME_PATTERN)).default([])
+  }),
+  packs: z.object({
+    web: z.object({
+      enabled: z.boolean().default(false),
+      provider: z.enum(["tavily", "exa", "brave", "remote_searxng"]).default("tavily"),
+      apiKeyEnvVar: z.string().default("TAVILY_API_KEY"),
+      remoteSearxngUrl: z.url().optional(),
+      fetchMaxBodyBytes: z.int().min(4096).max(1_048_576).default(1_048_576),
+      fetchMaxHtmlBytes: z.int().min(4096).max(524_288).default(524_288),
+      fetchTimeoutMs: z.int().min(1000).max(30_000).default(10_000),
+      fetchMaxRedirects: z.int().min(0).max(3).default(3)
+    }).default({
+      enabled: false,
+      provider: "tavily",
+      apiKeyEnvVar: "TAVILY_API_KEY",
+      fetchMaxBodyBytes: 1_048_576,
+      fetchMaxHtmlBytes: 524_288,
+      fetchTimeoutMs: 10_000,
+      fetchMaxRedirects: 3
+    }),
+    github: z.object({
+      enabled: z.boolean().default(false),
+      app: z.object({
+        appId: z.string().min(1).optional(),
+        installationId: z.string().min(1).optional(),
+        privateKeyPath: z.string().min(1).optional(),
+        deniedPermissions: z.array(z.string()).default([...DENIED_GITHUB_PERMISSIONS])
+      }).default({
+        deniedPermissions: [...DENIED_GITHUB_PERMISSIONS]
+      }),
+      patFallbackEnvVar: z.string().min(1).optional(),
+      bot_account: z.object({
+        enabled: z.boolean().default(false),
+        username: z.string().min(1).optional(),
+        pat_env_var: z.string().min(1).default("GITHUB_BOT_PAT"),
+        require_human_approval: z.literal(true).default(true),
+        max_external_prs_per_hour: z.int().min(1).max(10).default(2),
+        max_external_prs_per_day: z.int().min(1).max(25).default(5),
+        max_diff_bytes: z.int().min(1024).max(65_536).default(65_536)
+      }).default({
+        enabled: false,
+        pat_env_var: "GITHUB_BOT_PAT",
+        require_human_approval: true,
+        max_external_prs_per_hour: 2,
+        max_external_prs_per_day: 5,
+        max_diff_bytes: 65_536
+      })
+    }).default({
+      enabled: false,
+      app: { deniedPermissions: [...DENIED_GITHUB_PERMISSIONS] },
+      bot_account: {
+        enabled: false,
+        pat_env_var: "GITHUB_BOT_PAT",
+        require_human_approval: true,
+        max_external_prs_per_hour: 2,
+        max_external_prs_per_day: 5,
+        max_diff_bytes: 65_536
+      }
+    }),
+    ops_deploy: z.object({
+      enabled: z.boolean().default(false),
+      releasesRoot: z.string().default("/opt/apps"),
+      healthProbeSeconds: z.int().min(5).max(120).default(30),
+      autoPromotePatchApps: z.array(z.string().regex(SERVICE_NAME_PATTERN)).default([])
+    }).default({
+      enabled: false,
+      releasesRoot: "/opt/apps",
+      healthProbeSeconds: 30,
+      autoPromotePatchApps: []
+    })
+  }).default({
+    web: {
+      enabled: false,
+      provider: "tavily",
+      apiKeyEnvVar: "TAVILY_API_KEY",
+      fetchMaxBodyBytes: 1_048_576,
+      fetchMaxHtmlBytes: 524_288,
+      fetchTimeoutMs: 10_000,
+      fetchMaxRedirects: 3
+    },
+    github: {
+      enabled: false,
+      app: { deniedPermissions: [...DENIED_GITHUB_PERMISSIONS] },
+      bot_account: {
+        enabled: false,
+        pat_env_var: "GITHUB_BOT_PAT",
+        require_human_approval: true,
+        max_external_prs_per_hour: 2,
+        max_external_prs_per_day: 5,
+        max_diff_bytes: 65_536
+      }
+    },
+    ops_deploy: {
+      enabled: false,
+      releasesRoot: "/opt/apps",
+      healthProbeSeconds: 30,
+      autoPromotePatchApps: []
+    }
+  }),
+  ui: z.object({
+    dashboard: z.object({
+      enabled: z.boolean().default(false),
+      defaultLocale: z.enum(["en", "vi"]).default("en"),
+      maxStaticBundleBytes: z.int().min(1024).max(153_600).default(153_600),
+      sseHeartbeatMs: z.int().min(5000).max(60_000).default(15_000)
+    }).default({
+      enabled: false,
+      defaultLocale: "en",
+      maxStaticBundleBytes: 153_600,
+      sseHeartbeatMs: 15_000
+    })
+  }).default({
+    dashboard: {
+      enabled: false,
+      defaultLocale: "en",
+      maxStaticBundleBytes: 153_600,
+      sseHeartbeatMs: 15_000
+    }
+  }),
+  setup: z.object({
+    defaultLocale: z.enum(["en", "vi"]).default("en"),
+    nonInteractiveAllowed: z.boolean().default(true)
+  }).default({
+    defaultLocale: "en",
+    nonInteractiveAllowed: true
+  })
+}).superRefine((cfg, ctx) => {
+  if (cfg.http.host === "0.0.0.0" && !cfg.http.tls.enabled) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["http", "host"],
+      message: "Plain HTTP binding on 0.0.0.0 is forbidden; use 127.0.0.1 or enable WireGuard/mTLS"
+    });
+  }
+  for (const appName of cfg.hostOps.managedApps) {
+    if (appName === "narin.service" || appName === "narin") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["hostOps", "managedApps"],
+        message: "narin.service cannot appear in hostOps.managedApps"
+      });
+    }
+  }
+  for (const appName of cfg.packs.ops_deploy.autoPromotePatchApps) {
+    if (appName === "narin.service" || appName === "narin") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["packs", "ops_deploy", "autoPromotePatchApps"],
+        message: "narin.service cannot appear in autoPromotePatchApps"
+      });
+    }
+  }
+  if (cfg.packs.web.enabled && cfg.packs.web.provider === "remote_searxng") {
+    if (!cfg.packs.web.remoteSearxngUrl || !cfg.packs.web.remoteSearxngUrl.startsWith("https://")) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["packs", "web", "remoteSearxngUrl"],
+        message: "remoteSearxngUrl must be configured with https:// when provider is remote_searxng"
+      });
+    }
+  }
+  if (cfg.packs.github.enabled && !cfg.packs.github.bot_account.enabled) {
+    const hasAppCreds = Boolean(
+      cfg.packs.github.app.appId &&
+      cfg.packs.github.app.installationId &&
+      cfg.packs.github.app.privateKeyPath
+    );
+    const hasPatFallback = Boolean(cfg.packs.github.patFallbackEnvVar);
+    if (!hasAppCreds && !hasPatFallback) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["packs", "github"],
+        message: "packs.github requires either Dedicated GitHub App credentials (appId, installationId, privateKeyPath) or patFallbackEnvVar"
+      });
+    }
+  }
+  if (cfg.packs.github.bot_account.enabled) {
+    if (!cfg.packs.github.enabled) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["packs", "github", "bot_account", "enabled"],
+        message: "packs.github.enabled must be true before enabling bot_account"
+      });
+    }
+    if (!cfg.packs.github.bot_account.username) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["packs", "github", "bot_account", "username"],
+        message: "bot_account.username is required when bot_account.enabled is true"
+      });
+    }
+  }
+}).meta({ id: "NarinConfig", title: "Narin Runtime Configuration" });
+
+export type NarinConfig = z.infer<typeof NarinConfigSchema>;
+```
+
+### 1.2 `narin.yaml` Template
+
+```yaml
+stateDir: /var/lib/narin
+dbPath: /var/lib/narin/state.db
+evidenceDir: /var/lib/narin/evidence
+evidenceMaxBytes: 2097152
+evidenceMaxDiskBytes: 268435456
+evidenceTtlDays: 14
+minFreeDiskPercent: 10
+walWarnBytes: 33554432
+localScriptTimeoutMs: 15000
+maxConcurrentLocalScripts: 1
+reconcileDeadlineMs: 900000
+maxEscalations: 1
+maxLlmTurnsPerTask: 4
+http:
+  host: 127.0.0.1
+  port: 8443
+  tls:
+    enabled: false
+mcp:
+  inbound:
+    enabled: true
+  sourceUrl: https://git.example.org/org/narin
+  appendLogsMaxBytes: 16384
+  appendLogsRpm: 30
+  tokens:
+    - id: workstation-runner
+      tokenSha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      scopes: [read_only, append_only, bridge_worker]
+bridge:
+  enabled: true
+  pingIntervalMs: 15000
+  pongDeadMs: 30000
+  deliveredTimeoutMs: 5000
+  execStartedTimeoutMs: 15000
+  heartbeatStallMs: 180000
+channels:
+  discord:
+    enabled: true
+    tokenEnvVar: DISCORD_BOT_TOKEN
+  http:
+    enabled: true
+  cli:
+    enabled: true
+llm:
+  tierHourlyTokenLimits:
+    fast: 200000
+    medium: 120000
+    heavy: 80000
+  globalHourlyTokenLimit: 300000
+loopBreaker:
+  taskMaxWakes: 5
+  taskWindowMs: 600000
+  fingerprintMaxWakes: 5
+  fingerprintWindowMs: 900000
+  globalMaxWakesPerMin: 20
+hostOps:
+  transport: unix_socket
+  socketPath: /run/narin-ops/ops.sock
+  allowlistedServices:
+    - narin.service
+  managedApps: []
+packs:
+  web:
+    enabled: false
+    provider: tavily
+    apiKeyEnvVar: TAVILY_API_KEY
+    fetchMaxBodyBytes: 1048576
+    fetchMaxHtmlBytes: 524288
+    fetchTimeoutMs: 10000
+    fetchMaxRedirects: 3
+  github:
+    enabled: false
+    # patFallbackEnvVar: GITHUB_SCOPED_PAT # optional scoped PAT fallback (pat_fallback_env_var)
+    app:
+      deniedPermissions:
+        - "workflows:write"
+        - "administration:write"
+        - "secrets:write"
+        - "organization_administration:write"
+    bot_account:
+      enabled: false
+      pat_env_var: GITHUB_BOT_PAT
+      require_human_approval: true
+      max_external_prs_per_hour: 2
+      max_external_prs_per_day: 5
+      max_diff_bytes: 65536
+  ops_deploy:
+    enabled: false
+    releasesRoot: /opt/apps
+    healthProbeSeconds: 30
+    autoPromotePatchApps: []
+ui:
+  dashboard:
+    enabled: false
+    defaultLocale: en
+    maxStaticBundleBytes: 153600
+    sseHeartbeatMs: 15000
+setup:
+  defaultLocale: en
+  nonInteractiveAllowed: true
+```
