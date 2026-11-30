@@ -35,6 +35,7 @@
 
 ---
 
-## 2. Reserved Slots (`ADR-0025+`)
+## 2. Scaling Threshold, Domain Grouping & Reserved Slots (`ADR-0025+`)
 
-Only accepted, conditionally triggered, or superseded decisions enter `docs/adr/`. All Round 1 and Round 2 architectural forks (`FORK-1`–`FORK-7`, `FORK-9`; with `FORK-8` resolved autonomously under `AD-10`/`ADR-0015`) and Round 3 documentation governance (`AD-16`) are resolved (`0` pending forks); new future ADRs begin at **`ADR-0025`**.
+- **Reserved Slots:** Only accepted, conditionally triggered, or superseded decisions enter `docs/adr/`. All Round 1–2 forks (`FORK-1`–`FORK-9`) and Round 3 governance (`AD-16`) are resolved (`0` pending forks); new ADRs begin at **`ADR-0025`**.
+- **Threshold & Grouping Rule (`CONVENTIONS.md` §8.2):** Keep §1 as a flat chronological table while the registry has **`<= 45` ADRs AND `<= 60` NE lines**. Above **`45` ADRs OR `60` NE lines**, partition §1 into **`## 1. Active ADRs (Grouped by Domain)`** (*Runtime & Storage*, *Security & Ops*, *MCP, Bridge & Channels*, *Governance & Docs*) and **`## 2. Superseded & Conditionally Triggered ADRs`** with 1-line links so this hub stays `<= 100` NE lines. Above **`85` active ADRs**, archive `ADR-0001`–`ADR-0050` into `docs/adr/archive-0001-0050.md` and link it here.

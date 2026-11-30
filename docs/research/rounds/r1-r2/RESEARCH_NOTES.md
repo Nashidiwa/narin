@@ -1,12 +1,12 @@
 # Sub-Phase 1 Research Notes (Frozen Round 1–2 Archive): Stack Selection, Benchmarks & `CONCEPT.md` Log
 
-> **Scope & Cross-References (Frozen Round 1–2 Archive):** Index: [`./README.md`](./README.md). This document records the Sub-Phase 1 and Round 2 exploratory architecture research, runtime and validation selection, empirical Node.js v24.15.0 / SQLite probes, AGPL-3.0 compliance matrix, 22-item decision audit against [`CONCEPT.md`](../../../../CONCEPT.md), core vs. optional module decomposition, open-source MCP/skills synthesis, Setup Wizard & Companion Micro-UI evaluation, and documentation scalability design under [`AGENTS.md`](../../../../AGENTS.md). Related specifications: [`./r1-red-team-report.md`](./r1-red-team-report.md), [`./r2-red-team-report.md`](./r2-red-team-report.md), [`../../DECISION_FORKS.md`](../../DECISION_FORKS.md), [`../../../catalogs/MCP_AND_SKILLS_CATALOG.md`](../../../catalogs/MCP_AND_SKILLS_CATALOG.md), [`../../../ops/PROD_VPS_AND_GITHUB_SECURITY.md`](../../../ops/PROD_VPS_AND_GITHUB_SECURITY.md), and [`../../../adr/README.md`](../../../adr/README.md).
+> **Scope & Cross-References (Frozen Round 1–2 Archive):** Index: [`./README.md`](./README.md). This document records the Sub-Phase 1 and Round 2 exploratory architecture research, runtime and validation selection, empirical Node.js v24.15.0 / SQLite probes, AGPL-3.0 compliance matrix, 22-item decision audit against `CONCEPT.md` (retired initial ideation), core vs. optional module decomposition, open-source MCP/skills synthesis, Setup Wizard & Companion Micro-UI evaluation, and documentation scalability design under [`AGENTS.md`](../../../../AGENTS.md). Related specifications: [`./r1-red-team-report.md`](./r1-red-team-report.md), [`./r2-red-team-report.md`](./r2-red-team-report.md), [`../../DECISION_FORKS.md`](../../DECISION_FORKS.md), [`../../../catalogs/MCP_AND_SKILLS_CATALOG.md`](../../../catalogs/MCP_AND_SKILLS_CATALOG.md), [`../../../ops/PROD_VPS_AND_GITHUB_SECURITY.md`](../../../ops/PROD_VPS_AND_GITHUB_SECURITY.md), and [`../../../adr/README.md`](../../../adr/README.md).
 
 ---
 
 ## 1. Operational Constraints & Baseline Envelope
 
-1. **VPS Resource Budget ([`CONCEPT.md` §1, line 8](../../../../CONCEPT.md)):** Total host budget is **< 1 GB RAM** with zero heavy external database services (no PostgreSQL, MongoDB, or Redis). After accounting for Linux kernel, `systemd`, `journald`, `sshd`, and cron (~135–215 MB bare-metal; ~245–415 MB if `dockerd` + `containerd` + sidecar proxy are present), the Control Plane daemon must operate within a **steady-state envelope of ~65–105 MB RSS** and a **bounded burst envelope of ~130–185 MB RSS**, enforced by OS memory limits (`MemoryHigh=200M`, `MemoryMax=256M`).
+1. **VPS Resource Budget (`CONCEPT.md` §1, line 8):** Total host budget is **< 1 GB RAM** with zero heavy external database services (no PostgreSQL, MongoDB, or Redis). After accounting for Linux kernel, `systemd`, `journald`, `sshd`, and cron (~135–215 MB bare-metal; ~245–415 MB if `dockerd` + `containerd` + sidecar proxy are present), the Control Plane daemon must operate within a **steady-state envelope of ~65–105 MB RSS** and a **bounded burst envelope of ~130–185 MB RSS**, enforced by OS memory limits (`MemoryHigh=200M`, `MemoryMax=256M`).
 2. **Licensing ([`LICENSE`](../../../../LICENSE)):** The repository is governed by **GNU AGPL-3.0**. All third-party runtime dependencies must use AGPL-3.0-compatible permissive or copyleft licenses, and network-accessible endpoints of modified deployments must satisfy AGPL-3.0 §13 remote source-offer requirements.
 3. **Host Toolchain & Repository Alignment ([`AGENTS.md` line 21](../../../../AGENTS.md), [`.gitignore` lines 11–12](../../../../.gitignore)):** The verified local environment provides `node v24.15.0` (built-in `node:sqlite` with WAL and FTS5), `npm 11.13.0`, and `rustc 1.100.0`; `go`, `bun`, `deno`, and `python` are absent locally. `.gitignore` already pre-configures `node_modules/` and `dist/`, and `AGENTS.md` specifies `Zod` validation conventions.
 
@@ -103,7 +103,7 @@ Under [`LICENSE`](../../../../LICENSE) (GNU AGPL-3.0 §13, lines 540–560), any
 
 ## 6. Complete `CONCEPT.md` §1–§6 Decision Log
 
-Every discrete mechanism in [`CONCEPT.md`](../../../../CONCEPT.md) (§1–§6, lines 6–70) has been audited and reconciled against [`./r1-red-team-report.md`](./r1-red-team-report.md):
+Every discrete mechanism in `CONCEPT.md` (retired initial ideation, §1–§6, lines 6–70) has been audited and reconciled against [`./r1-red-team-report.md`](./r1-red-team-report.md):
 
 | # | `CONCEPT.md` Reference | Baseline Mechanism | Disposition | Reconciled Technical Rationale & Mitigations |
 |---|---|---|---|---|

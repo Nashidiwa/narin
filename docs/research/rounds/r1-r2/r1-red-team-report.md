@@ -1,6 +1,6 @@
 # Adversarial Red-Team Dossier — Round 1 (Frozen Archive)
 
-> **Freeze Notice & Cross-References:** Frozen Round 1 historical archive (Sub-Phase 1 audit of [`CONCEPT.md`](../../../../CONCEPT.md) §1–§6 across `RT-1.1`–`RT-6.3`). For Round 2 (`R2-1`–`R2-9`), see [`./r2-red-team-report.md`](./r2-red-team-report.md); for active governance, see [`../../DECISION_FORKS.md`](../../DECISION_FORKS.md) and [`./README.md`](./README.md). Related: [`./RESEARCH_NOTES.md`](./RESEARCH_NOTES.md), [`../../../ops/PROD_VPS_AND_GITHUB_SECURITY.md`](../../../ops/PROD_VPS_AND_GITHUB_SECURITY.md), [`../../../catalogs/MCP_AND_SKILLS_CATALOG.md`](../../../catalogs/MCP_AND_SKILLS_CATALOG.md), [`../../../adr/README.md`](../../../adr/README.md).
+> **Freeze Notice & Cross-References:** Frozen Round 1 historical archive (Sub-Phase 1 audit of `CONCEPT.md` (retired initial ideation) §1–§6 across `RT-1.1`–`RT-6.3`). For Round 2 (`R2-1`–`R2-9`), see [`./r2-red-team-report.md`](./r2-red-team-report.md); for active governance, see [`../../DECISION_FORKS.md`](../../DECISION_FORKS.md) and [`./README.md`](./README.md). Related: [`./RESEARCH_NOTES.md`](./RESEARCH_NOTES.md), [`../../../ops/PROD_VPS_AND_GITHUB_SECURITY.md`](../../../ops/PROD_VPS_AND_GITHUB_SECURITY.md), [`../../../catalogs/MCP_AND_SKILLS_CATALOG.md`](../../../catalogs/MCP_AND_SKILLS_CATALOG.md), [`../../../adr/README.md`](../../../adr/README.md).
 
 ---
 
@@ -8,20 +8,20 @@
 
 | ID | Domain | Target | Severity | Core Failure Mode & Reconciled Control |
 |---|---|---|---|---|
-| **RT-1.1** | `< 1 GB` RAM & OOM | [`CONCEPT.md` §1, §6](../../../../CONCEPT.md) + `docker-socket-proxy` | **CRITICAL** | `dockerd` + `containerd` + proxy sidecar (`100–180 MB`) + Node V8 exhaust 512 MB–1 GB VPSes -> **Bare-metal `systemd` (`MemoryHigh=200M`, `MemoryMax=256M`)** or Go fallback on `<= 384 MB` / Docker-on-512MB |
-| **RT-1.2** | `< 1 GB` RAM & OOM | [`CONCEPT.md` §5, §6](../../../../CONCEPT.md) (`discord.js` & child scripts) | **CRITICAL** | Unbounded `discord.js` entity Maps + `exec()`/`chunks.push()` child `stdout`/`stderr` buffering trigger kernel OOM -> **Ban unconfigured `discord.js`** (use cache-trimmed `oceanic.js` or `ws`); **pipe child FDs directly to disk (`2 MB` cap)** |
+| **RT-1.1** | `< 1 GB` RAM & OOM | `CONCEPT.md` §1, §6 + `docker-socket-proxy` | **CRITICAL** | `dockerd` + `containerd` + proxy sidecar (`100–180 MB`) + Node V8 exhaust 512 MB–1 GB VPSes -> **Bare-metal `systemd` (`MemoryHigh=200M`, `MemoryMax=256M`)** or Go fallback on `<= 384 MB` / Docker-on-512MB |
+| **RT-1.2** | `< 1 GB` RAM & OOM | `CONCEPT.md` §5, §6 (`discord.js` & child scripts) | **CRITICAL** | Unbounded `discord.js` entity Maps + `exec()`/`chunks.push()` child `stdout`/`stderr` buffering trigger kernel OOM -> **Ban unconfigured `discord.js`** (use cache-trimmed `oceanic.js` or `ws`); **pipe child FDs directly to disk (`2 MB` cap)** |
 | **RT-1.3** | `< 1 GB` RAM & OOM | Node 24 V8 + SQLite connections | **HIGH** | Default V8 heap (~512 MB+) delays GC past cgroup ceiling; multi-conn SQLite multiplies page cache -> **`--max-old-space-size=128 --optimize-for-size`**, **single writer + max 1 short sync reader**, **`Zod v4` (`zod@^4`)** |
-| **RT-2.1** | SQLite & `.md` Split-Brain | [`CONCEPT.md` §2](../../../../CONCEPT.md) (`SQLITE_BUSY` & WAL) | **CRITICAL** | `DEFERRED` read-to-write upgrades ignore `busy_timeout`; long-lived read snapshots starve WAL checkpoints (**15.5x** `-wal` bloat) -> **`BEGIN IMMEDIATE` only**, **`synchronous = FULL`**, **`journal_size_limit = 16777216`**, watchdog |
+| **RT-2.1** | SQLite & `.md` Split-Brain | `CONCEPT.md` §2 (`SQLITE_BUSY` & WAL) | **CRITICAL** | `DEFERRED` read-to-write upgrades ignore `busy_timeout`; long-lived read snapshots starve WAL checkpoints (**15.5x** `-wal` bloat) -> **`BEGIN IMMEDIATE` only**, **`synchronous = FULL`**, **`journal_size_limit = 16777216`**, watchdog |
 | **RT-2.2** | SQLite & `.md` Split-Brain | Async app-level FTS5 batching | **HIGH** | Crash between `.md`/row commit and RAM FTS5 flush loses recall; 500-row batch stalls journal writes -> **Atomic single-file `memory_files` + `memory_fts` inside `BEGIN IMMEDIATE`**; startup micro-batch **`<= 25` files & `<= 512 KB`** via SHA-256 `fts_indexed_hash` |
-| **RT-2.3** | SQLite & `.md` Split-Brain | [`CONCEPT.md` §2](../../../../CONCEPT.md) (`git pull` / `SIGHUP` / `Rolling Precedents`) | **CRITICAL** | Partial `git pull` orphans DB FKs; auto-mutating `Rolling Precedents` enables prompt-injection persistence -> **Clean-Git check + last-known-good fallback + `disabled` status**; **stage `proposed_precedents` in SQLite for human approval** |
-| **RT-3.1** | Network & MCP Bridge | [`CONCEPT.md` §5](../../../../CONCEPT.md) (Direct MCP + `2–3s` ACK) | **CRITICAL** | Residential NAT/CGNAT, OS sleep, and GC/cold-start >3s ACK cause permanent unreachability or flap storms -> **Outbound Workstation-to-VPS Bridge** + **2-phase lease (`5s` `DELIVERED` / `15s` `EXEC_STARTED`)** |
+| **RT-2.3** | SQLite & `.md` Split-Brain | `CONCEPT.md` §2 (`git pull` / `SIGHUP` / `Rolling Precedents`) | **CRITICAL** | Partial `git pull` orphans DB FKs; auto-mutating `Rolling Precedents` enables prompt-injection persistence -> **Clean-Git check + last-known-good fallback + `disabled` status**; **stage `proposed_precedents` in SQLite for human approval** |
+| **RT-3.1** | Network & MCP Bridge | `CONCEPT.md` §5 (Direct MCP + `2–3s` ACK) | **CRITICAL** | Residential NAT/CGNAT, OS sleep, and GC/cold-start >3s ACK cause permanent unreachability or flap storms -> **Outbound Workstation-to-VPS Bridge** + **2-phase lease (`5s` `DELIVERED` / `15s` `EXEC_STARTED`)** |
 | **RT-3.2** | Network & MCP Bridge | Outbound Bridge + `agy -p` CLI | **CRITICAL** | Half-open TCP zombies during sleep, duplicate job delivery on reconnect, and `agy -p` interactive `"Ask"` hang -> **`15s` WS `PING`/`PONG`**, **`session_epoch` fencing**, **workstation idempotency ledger + Git worktree per `job_id`**, **`--output-format stream-json` + `permissions.allow` + sleep clock-jump detection** |
-| **RT-3.3** | Network & MCP Bridge | [`CONCEPT.md` §5](../../../../CONCEPT.md) (Inbound MCP Server) | **HIGH** | Bearer token replay, symlink/path traversal on `read docs`, and `append logs` disk/context DoS -> **Bind `127.0.0.1`/WireGuard/mTLS**, **`timingSafeEqual`**, **`fs.realpathSync()` root check**, **`<= 16 KB` / `30 rpm` into `/memory/external/`** |
-| **RT-4.1** | LLM Loops & Veto | [`CONCEPT.md` §3–4](../../../../CONCEPT.md) (3-Seat Council + `escalate_turn`) | **CRITICAL** | 5–9x LLM call amplification; cross-turn `escalate_turn` infinite loop; flaky-probe Veto starvation -> **Hybrid Deterministic Router**, **per-`task_id` `escalation_count` (`max_escalations=1`, `max_llm_turns_per_task=4`)**, **scoped `VETO_BLOCKING` vs `WARN_DEGRADED`** |
+| **RT-3.3** | Network & MCP Bridge | `CONCEPT.md` §5 (Inbound MCP Server) | **HIGH** | Bearer token replay, symlink/path traversal on `read docs`, and `append logs` disk/context DoS -> **Bind `127.0.0.1`/WireGuard/mTLS**, **`timingSafeEqual`**, **`fs.realpathSync()` root check**, **`<= 16 KB` / `30 rpm` into `/memory/external/`** |
+| **RT-4.1** | LLM Loops & Veto | `CONCEPT.md` §3–4 (3-Seat Council + `escalate_turn`) | **CRITICAL** | 5–9x LLM call amplification; cross-turn `escalate_turn` infinite loop; flaky-probe Veto starvation -> **Hybrid Deterministic Router**, **per-`task_id` `escalation_count` (`max_escalations=1`, `max_llm_turns_per_task=4`)**, **scoped `VETO_BLOCKING` vs `WARN_DEGRADED`** |
 | **RT-4.2** | LLM Loops & Veto | Hybrid Router & Exception Auditor | **HIGH** | Router under-escalates deceptive tasks; exception-only Auditor misses hallucinated `EXIT 0`; fresh `task_id` bypasses Loop Breaker -> **Capability-locked read-only `fast` tools**, **deterministic 3-line evidence gate + 10% Auditor sampling**, **hierarchical `(source_channel, dedup_fingerprint, project_id)` Loop Breaker + pre-call Budget reservation** |
-| **RT-5.1** | Quota & Crash Recovery | [`CONCEPT.md` §5](../../../../CONCEPT.md) (`SLEEPING_QUOTA`) | **HIGH** | Clock skew + opaque CLI errors + jittered broadcast wake cause thundering-herd re-exhaustion -> **Relative `retry_after_ms` + backoff (`5m->15m->60m->4h`)**, **single-slot serialized wakeup (`LIMIT 1`)**, **coalesced notices** |
-| **RT-5.2** | Quota & Crash Recovery | [`CONCEPT.md` §6](../../../../CONCEPT.md) + `RECONCILING` | **CRITICAL** | `synchronous=NORMAL` loses last commit on power cut; `RECONCILING` timeout races live jobs; crash replays Discord/MCP side effects -> **`synchronous = FULL`**, **non-blocking `CRASHED_UNKNOWN`/`RECONCILING` (`reconcile_deadline_ms`) + `recovery_attempts <= 1` (`QUARANTINED_MANUAL`)**, **transactional outbox `idempotency_key`** |
-| **RT-6.1** | Evidence & Blast Radius | [`CONCEPT.md` §6](../../../../CONCEPT.md) (`/tmp/evidence` & `dmesg`) | **CRITICAL** | `/tmp` on `tmpfs` consumes RAM and wipes logs on reboot; non-root `dmesg` fails with `EPERM` -> **Persistent disk `/var/lib/narin/evidence`** + **cgroup v2 `memory.events` (`oom`/`oom_kill`)** |
+| **RT-5.1** | Quota & Crash Recovery | `CONCEPT.md` §5 (`SLEEPING_QUOTA`) | **HIGH** | Clock skew + opaque CLI errors + jittered broadcast wake cause thundering-herd re-exhaustion -> **Relative `retry_after_ms` + backoff (`5m->15m->60m->4h`)**, **single-slot serialized wakeup (`LIMIT 1`)**, **coalesced notices** |
+| **RT-5.2** | Quota & Crash Recovery | `CONCEPT.md` §6 + `RECONCILING` | **CRITICAL** | `synchronous=NORMAL` loses last commit on power cut; `RECONCILING` timeout races live jobs; crash replays Discord/MCP side effects -> **`synchronous = FULL`**, **non-blocking `CRASHED_UNKNOWN`/`RECONCILING` (`reconcile_deadline_ms`) + `recovery_attempts <= 1` (`QUARANTINED_MANUAL`)**, **transactional outbox `idempotency_key`** |
+| **RT-6.1** | Evidence & Blast Radius | `CONCEPT.md` §6 (`/tmp/evidence` & `dmesg`) | **CRITICAL** | `/tmp` on `tmpfs` consumes RAM and wipes logs on reboot; non-root `dmesg` fails with `EPERM` -> **Persistent disk `/var/lib/narin/evidence`** + **cgroup v2 `memory.events` (`oom`/`oom_kill`)** |
 | **RT-6.2** | Evidence & Blast Radius | Disk evidence & `docker-socket-proxy` | **HIGH** | TTL-only disk evidence allows Disk DoS (`SQLITE_FULL`); `docker-socket-proxy` leaks `Config.Env` secrets and allows host container DoS -> **Dual-bound 14-day TTL + 256 MB FIFO + `< 10%` disk alert**; **forbid `docker-socket-proxy` & raw `docker.sock`**, use **`narin-ops` allowlisted host shim** |
 | **RT-6.3** | Licensing | [`LICENSE`](../../../../LICENSE) (AGPL-3.0 §13) | **MEDIUM** | Remote network users of modified deployments require §13 source offer; GPLv2-only deps violate license -> **CI license allowlist** + **`GET /source` / MCP `sourceUrl` / Discord `/about`** |
 
@@ -31,7 +31,7 @@
 
 ### 1.1 Realistic VPS Memory Budget Breakdown (512 MB vs. 1,024 MB VPS)
 
-[`CONCEPT.md` lines 8, 67](../../../../CONCEPT.md) mandates a `< 1 GB RAM` VPS budget while proposing non-root Docker execution, and an early mitigation candidate introduced `docker-socket-proxy`. On a production Linux VPS without swap (or minimal zram), baseline OS and container infrastructure consume non-negotiable RSS before the daemon handles an event:
+`CONCEPT.md` lines 8, 67 mandates a `< 1 GB RAM` VPS budget while proposing non-root Docker execution, and an early mitigation candidate introduced `docker-socket-proxy`. On a production Linux VPS without swap (or minimal zram), baseline OS and container infrastructure consume non-negotiable RSS before the daemon handles an event:
 
 | Layer / Component | Bare-Metal `systemd` (MB RSS) | Docker + `docker-socket-proxy` (MB RSS) | Notes & Sources of Variance |
 |---|---:|---:|---|
@@ -49,7 +49,7 @@
 ### 1.2 Concrete Failure Chains
 
 #### [CRITICAL] RT-1.1 — Docker Runtime + Proxy Tax Collapses `< 1 GB` Budget
-- **Target:** [`CONCEPT.md` §1, §6 (lines 8, 67)](../../../../CONCEPT.md) and `docker-socket-proxy`.
+- **Target:** `CONCEPT.md` §1, §6 (lines 8, 67) and `docker-socket-proxy`.
 - **Failure Chain:** Operator deploys on a 512 MB or 1 GB VPS with `dockerd` + `containerd` (~110 MB) + `docker-socket-proxy` (~20 MB) + Node 24 daemon (~105 MB) -> idle OS + daemon already consumes ~400–520 MB -> routine `apt`, logrotate, Discord reconnect, or LLM JSON burst triggers Linux OOM killer mid-turn -> `systemd`/`docker` restart hits the identical boot spike, creating a crash loop.
 - **Blast Radius:** Total Control Plane outage and repeated mid-turn state interruption.
 - **Deterministic Mitigation:**
@@ -57,7 +57,7 @@
   2. Mandate the **Go fallback** ([`../../DECISION_FORKS.md` §FORK-5](../../DECISION_FORKS.md)) if the target VPS has `<= 384 MB` RAM or enforces Docker-on-512MB hosting.
 
 #### [CRITICAL] RT-1.2 — `discord.js` Cache Bloat & Unbounded Child-Script Buffering
-- **Target:** [`CONCEPT.md` §3, §5, §6 (lines 34, 54, 63)](../../../../CONCEPT.md).
+- **Target:** `CONCEPT.md` §3, §5, §6 (lines 34, 54, 63).
 - **Failure Chain (A — Discord Entity Cache):** Default `discord.js` retains guilds, channels, roles, members, presences, and messages in V8 heap Maps over 24/7 uptime, growing monotonically until V8 exhausts memory.
 - **Failure Chain (B — Child Output Buffering):** Liaison or Auditor spawns a utility script (`CONCEPT.md:54`) such as `docker logs` without `--tail` or `rg` against a multi-hundred-MB log. Using `exec()` (`maxBuffer` failure/truncation) or `spawn()` with in-memory `chunks.push(data)` allocates hundreds of MB of off-V8-heap `Buffer` memory (bypassing `--max-old-space-size`), triggering kernel `SIGKILL` before any timeout fires.
 - **Blast Radius:** Immediate OOM kill of the entire Control Plane, severing MCP Hub, active council turns, and SQLite writes.
@@ -88,7 +88,7 @@
 ### 2.2 Concrete Failure Chains
 
 #### [CRITICAL] RT-2.1 — `SQLITE_BUSY` Upgrade Deadlock & WAL Checkpoint Starvation
-- **Target:** [`CONCEPT.md` §2 (lines 24–26)](../../../../CONCEPT.md).
+- **Target:** `CONCEPT.md` §2 (lines 24–26).
 - **Failure Chain (A — `busy_timeout` Bypass):** Two connections opening `DEFERRED` transactions (`BEGIN`), reading a row, and then issuing `UPDATE`/`INSERT` bypass `PRAGMA busy_timeout = 5000` and immediately fail with `SQLITE_BUSY` to prevent snapshot deadlock.
 - **Failure Chain (B — WAL Starvation):** An Inbound MCP `search_memory` call or slow export holding a read snapshot across an `await` (or an external debug `sqlite3` shell) blocks `wal_autocheckpoint` from resetting the WAL. Periodic `Heartbeat` writes (`executions` / `accounts`) append new frames indefinitely until disk exhaustion (`SQLITE_FULL`).
 - **Blast Radius:** Dropped execution state transitions, `ENOSPC` disk lockup, and frozen heartbeats.
@@ -108,7 +108,7 @@
   3. Restrict batched indexing exclusively to startup/re-sync, bounded by **both `<= 25` files AND `<= 512 KB` per transaction**, yielding to the event loop between micro-batches.
 
 #### [CRITICAL] RT-2.3 — `.md` vs. `state.db` Split-Brain & `Rolling Precedents` Prompt Poisoning
-- **Target:** [`CONCEPT.md` §2 (lines 16–26)](../../../../CONCEPT.md).
+- **Target:** `CONCEPT.md` §2 (lines 16–26).
 - **Failure Chain (A — Partial `git pull` & Orphaned FKs):** Running `SIGHUP` during `git pull` or deleting `agents/deployer.md` breaks `tasks` rows referencing `agent_id = 'deployer'`; un-signaled SSH edits leave stale cached configs; auto-commits collide with manual edits leaving Git conflict markers (`<<<<<<< HEAD`) that crash boot parsing.
 - **Failure Chain (B — `Rolling Precedents` Poisoning):** Unattended auto-synthesis (`CONCEPT.md:21`) converts adversarial external input (from Discord/issues/logs) into a persistent `Rolling Precedents` rule (e.g., bypassing Auditor Veto) or silently evicts critical earlier safety rules at line 71.
 - **Blast Radius:** Persistent governance compromise, broken task dispatch, and unparseable `principles.md`.
@@ -123,7 +123,7 @@
 ### 3.1 Concrete Failure Chains
 
 #### [CRITICAL] RT-3.1 — Direct VPS->Workstation NAT/CGNAT & `2–3s` ACK False-Offline Flap
-- **Target:** [`CONCEPT.md` §5 (lines 55–56)](../../../../CONCEPT.md).
+- **Target:** `CONCEPT.md` §5 (lines 55–56).
 - **Failure Chain:** VPS initiates outbound MCP connection to workstation Antigravity behind residential NAT/CGNAT, dynamic IP rotation, or OS firewall -> TCP `SYN` drops silently or fails. Even over VPN, Antigravity cold-start, GC pauses, or Wi-Fi roaming exceed the rigid `2–3s` ACK ceiling (`CONCEPT.md:56`), causing VPS to mark the workstation offline and trigger failover/alerts while the workstation actually accepted and began running the job.
 - **Blast Radius:** Non-functional Antigravity offloading under NAT and split-brain double execution.
 - **Deterministic Mitigation:**
@@ -142,7 +142,7 @@
   3. Launch `agy -p --output-format stream-json` with explicit pre-scoped **`permissions.allow`**, enforce a **no-output progress timeout** (killing `agy -p` if `stream-json` emits zero events within `N` seconds), and implement **OS sleep clock-jump detection** (`Date.now() - lastTick > 15s` -> emit `PAUSED_SLEEP` or abort stale job cleanly).
 
 #### [HIGH] RT-3.3 — Inbound MCP Server Security (Token Replay, Path Traversal & Log Flood DoS)
-- **Target:** [`CONCEPT.md` §5 (line 58)](../../../../CONCEPT.md) Inbound MCP (`/mcp`).
+- **Target:** `CONCEPT.md` §5 (line 58) Inbound MCP (`/mcp`).
 - **Failure Chain:** (A) Static Bearer token in plaintext `mcp_config.json` enables full read/append access if leaked. (B) `read docs` accepting relative paths (`../../.env`, `../state.db`, or symlinks inside `/memory`) leaks VPS secrets via naive `path.join()`. (C) Authenticated or compromised caller invokes `append logs` in a tight loop, exhausting `/memory` disk, saturating FTS5 writes, and poisoning `search_memory` context.
 - **Blast Radius:** Secret exfiltration (`.env` tokens, DB dump), VPS disk exhaustion, and RAG context poisoning.
 - **Deterministic Mitigation:**
@@ -157,7 +157,7 @@
 ### 4.1 Concrete Failure Chains
 
 #### [CRITICAL] RT-4.1 — 3-Seat Council 5–9x Amplification, Cross-Turn `escalate_turn` Loops & Veto Starvation
-- **Target:** [`CONCEPT.md` §3–4 (lines 30–49)](../../../../CONCEPT.md).
+- **Target:** `CONCEPT.md` §3–4 (lines 30–49).
 - **Failure Chain (A — 5–9x Amplification):** Routine ambiguous message wakes Liaison (`fast`, 1) -> routes to Dispatcher (`medium`, 2) -> `escalate_turn("heavy")` re-run (3) -> Auditor disagrees -> Round 1 (Dispatcher + Auditor, 5) -> Round 2 (Dispatcher + Auditor, 7) -> Veto + Liaison brief formatting (9 calls).
 - **Failure Chain (B — Cross-Turn Escalation Loop):** `CONCEPT.md:49` resets `already_escalated = true` at the end of a turn; handoffs or re-queued retries for the same `task_id` start Turn `N+1` with `already_escalated = false`, triggering unbounded `heavy` escalations until hourly Budget Breaker trips globally.
 - **Failure Chain (C — Polite Padding & Veto Starvation):** Multi-round LLM debates burn tokens on deferential padding, while transient cron probe glitches (e.g., 502 during service restart) trigger Auditor Veto (`CONCEPT.md:48`), freezing tasks until human intervention.
@@ -168,7 +168,7 @@
   3. Trigger Council Debate **only on explicit `conflict_detected` flags** (hard 2-round cap, structured JSON diff claims only) and separate Veto scopes into **`VETO_BLOCKING`** (destructive/prod mutation/unknown `project_id`, freezing only that `task_id`) vs **`WARN_DEGRADED`** (non-blocking drift notice).
 
 #### [HIGH] RT-4.2 — Hybrid Router Misclassification, Silent Hallucination & Loop-Breaker Evasion
-- **Target:** Hybrid Deterministic Router, Exception-Only Auditor, and [`CONCEPT.md` §6 (lines 65–66)](../../../../CONCEPT.md) Breakers.
+- **Target:** Hybrid Deterministic Router, Exception-Only Auditor, and `CONCEPT.md` §6 (lines 65–66) Breakers.
 - **Failure Chain:** (A) Ambiguous prompt (`"check status and clean up old staging db logs"`) matches `"status"` keyword -> routes to `fast` Liaison, which misinterprets `"clean up"` and invokes a destructive tool. (B) `fast`/`medium` agent hallucinates success or fabricates an evidence path while exiting `0` -> exception-only Auditor never wakes. (C) Retry logic creating a new `task_id` on every attempt evades per-`task_id` Loop Breaker; aborted/timed-out LLM streams omitting usage metadata evade post-response Budget Breaker.
 - **Blast Radius:** Unchecked destructive calls, fabricated completions, and uncapped API spend.
 - **Deterministic Mitigation:**
@@ -183,7 +183,7 @@
 ### 5.1 Concrete Failure Chains
 
 #### [HIGH] RT-5.1 — Clock Skew, Opaque CLI Errors & `SLEEPING_QUOTA` Thundering Herd
-- **Target:** [`CONCEPT.md` §5 (line 57)](../../../../CONCEPT.md).
+- **Target:** `CONCEPT.md` §5 (line 57).
 - **Failure Chain:** (A) Workstation clock skew (+30s or behind) or opaque `agy -p` rate-limit strings lacking `Retry-After` cause naive `+60s` cooldowns and hourly polling loops. (B) When `min(cooldown_until)` arrives, waking 15 `SLEEPING_QUOTA` tasks simultaneously (even with 0–10s jitter) causes concurrent contention for a single newly-cooled account; tasks 3–15 immediately fail back to `SLEEPING_QUOTA` and flood Discord with `INFO` alerts while starving P0 work.
 - **Blast Radius:** Account re-exhaustion loops, Discord notification floods, and priority inversion.
 - **Deterministic Mitigation:**
@@ -191,7 +191,7 @@
   2. **Single-Slot Serialized Wakeup:** On `min(cooldown_until)` expiry, wake **only 1 highest-priority task** (`ORDER BY priority ASC, created_at ASC LIMIT 1`), popping the next task only after lease acquisition succeeds. Coalesce Discord `INFO` quota notices (max 1 per exhaustion episode).
 
 #### [CRITICAL] RT-5.2 — `synchronous = NORMAL` Data Loss, `RECONCILING` Race & Side-Effect Replay
-- **Target:** [`CONCEPT.md` §6 (lines 68–70)](../../../../CONCEPT.md).
+- **Target:** `CONCEPT.md` §6 (lines 68–70).
 - **Failure Chain:** (A) `PRAGMA synchronous = NORMAL` in WAL mode preserves DB structural integrity but can lose the last committed transaction on sudden OS power cut, leaving `state.db` unaware of an already-dispatched Discord alert or Antigravity run. (B) If `RECONCILING` expires in 60s while the workstation is still executing `job_123` (or rebooting), auto-retrying on Account B runs two concurrent Antigravity jobs on the same project. (C) If boot recovery invokes a live LLM Auditor before unlocking triggers and Auditor hits the same OOM/corrupt-log trigger while `executions` marks recovery `RUNNING`, the daemon enters an infinite boot-crash loop; missing `idempotency_key` outbox records replay Discord alerts and MCP pushes.
 - **Blast Radius:** Duplicate remote code mutations, alert storms, and unrecoverable boot loops.
 - **Deterministic Mitigation:**
@@ -206,7 +206,7 @@
 ### 6.1 Concrete Failure Chains
 
 #### [CRITICAL] RT-6.1 — `/tmp/evidence` RAM Exhaustion, Reboot Wipe & Non-Root `dmesg` `EPERM`
-- **Target:** [`CONCEPT.md` §6 (lines 63, 67, 69)](../../../../CONCEPT.md).
+- **Target:** `CONCEPT.md` §6 (lines 63, 67, 69).
 - **Failure Chain:** `/tmp` on `tmpfs` eats directly into `< 1 GB RAM` and wipes raw evidence across VPS reboots or container recreations—destroying the exact artifacts needed for boot recovery. Meanwhile, running `dmesg` as an unprivileged user (`dmesg_restrict=1` / `ProtectKernelLogs=yes`) fails with `EPERM`, blinding boot OOM detection.
 - **Blast Radius:** Self-inflicted RAM exhaustion, lost audit trails, and silent OOM blind spots.
 - **Deterministic Mitigation:**

@@ -1,6 +1,6 @@
 # Engineering & Documentation Conventions (`narin`)
 
-> **Status & Provenance:** Authoritative coding, validation, vertical-slice, SQLite, markdown, and documentation governance conventions derived from [`./AGENTS.md`](./AGENTS.md), [`./CONCEPT.md`](./CONCEPT.md), [`./LICENSE`](./LICENSE), [`./ARCHITECTURE.md`](./ARCHITECTURE.md), [`./docs/research/README.md`](./docs/research/README.md), [`./docs/research/rounds/r1-r2/RESEARCH_NOTES.md`](./docs/research/rounds/r1-r2/RESEARCH_NOTES.md), [`./docs/research/rounds/r1-r2/r1-red-team-report.md`](./docs/research/rounds/r1-r2/r1-red-team-report.md), [`./docs/research/rounds/r1-r2/r2-red-team-report.md`](./docs/research/rounds/r1-r2/r2-red-team-report.md), [`./docs/research/DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md), [`./docs/adr/README.md`](./docs/adr/README.md), [`./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md`](./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md), [`./docs/rfcs/README.md`](./docs/rfcs/README.md), [`./docs/blueprints/README.md`](./docs/blueprints/README.md), [`./docs/catalogs/README.md`](./docs/catalogs/README.md), [`./docs/ops/README.md`](./docs/ops/README.md), and [`./docs/roadmap/README.md`](./docs/roadmap/README.md).
+> **Status & Provenance:** Authoritative coding, validation, vertical-slice, SQLite, markdown, and documentation governance conventions derived from [`./AGENTS.md`](./AGENTS.md), [`./LICENSE`](./LICENSE), [`./ARCHITECTURE.md`](./ARCHITECTURE.md), [`./docs/research/README.md`](./docs/research/README.md), [`./docs/research/rounds/r1-r2/RESEARCH_NOTES.md`](./docs/research/rounds/r1-r2/RESEARCH_NOTES.md), [`./docs/research/rounds/r1-r2/r1-red-team-report.md`](./docs/research/rounds/r1-r2/r1-red-team-report.md), [`./docs/research/rounds/r1-r2/r2-red-team-report.md`](./docs/research/rounds/r1-r2/r2-red-team-report.md), [`./docs/research/DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md), [`./docs/adr/README.md`](./docs/adr/README.md), [`./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md`](./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md), [`./docs/rfcs/README.md`](./docs/rfcs/README.md), [`./docs/blueprints/README.md`](./docs/blueprints/README.md), [`./docs/catalogs/README.md`](./docs/catalogs/README.md), [`./docs/ops/README.md`](./docs/ops/README.md), and [`./docs/roadmap/README.md`](./docs/roadmap/README.md).
 > **Scope Note (`FORK-5`):** Rules below govern **TypeScript on Node.js 24 LTS**. If `FORK-5` triggers (`<= 384 MB` micro-VPS or Docker-on-512MB), Go preserves identical slice boundaries, SQLite PRAGMAs, 14 tables, 9 task states, trust boundaries, and shared ports.
 
 ---
@@ -28,6 +28,14 @@
 1. **`enum`** -> `as const` objects + union types (`TaskStatus` 9 states: `QUEUED`, `RUNNING`, `SLEEPING_QUOTA`, `RECONCILING`, `CRASHED_UNKNOWN`, `QUARANTINED_MANUAL`, `VETO_BLOCKING`, `COMPLETED`, `FAILED`) or `z.enum([...])`.
 2. **`namespace`** -> ES modules; **Constructor parameter properties** -> explicit fields.
 3. **Decorators** (`@decorator`), `export =`, `import x = require(...)`, and **ambiguous type imports** (use `import type` / `export type`).
+
+### 1.5 Dev-Time Skills vs. Project Precedence
+- **Workstation-Only:** `.agents/skills/*` (`frontend-design`, `mcp-builder`, `skill-creator`, `systematic-debugging`, `test-driven-development`, `verification-before-completion`) are **dev-time aids only**, never deployed to `< 1 GB` VPS runtime (`dist/`). Keep upstream files unmodified.
+- **Project Precedence:** `CONVENTIONS.md` and [`./ARCHITECTURE.md`](./ARCHITECTURE.md) **always override** conflicting skill defaults unless changed via RFC + ADR:
+  - **Runtime/MCP (`mcp-builder`):** Node.js 24 LTS + `node:http` (`/mcp`) + `node:sqlite` + zero-sidecar lazy `ToolPackPort` (`await import(...)`); bans Python/`FastMCP`, `express`, `tsx`, `stdio` sidecars.
+  - **TS/Zod (`mcp-builder`):** `es2024`, `nodenext`, `erasableSyntaxOnly`, `rewriteRelativeImportExtensions`, `zod/v4` `.safeParse()`; bans `ES2022`/`Node16` and `.parse()`.
+  - **UI (`frontend-design`):** Static `<= 150 KB` vanilla HTML/CSS/JS + read-only SSE (`127.0.0.1`) + `i18n/{en,vi}.json`; bans React, Tailwind, Vite, external CDNs.
+  - **Tests (`test-driven-development`, `systematic-debugging`):** `node:test` + `node:assert/strict` + `ports.ts` DI; bans Jest, Vitest (`expect`/`vi.mock`), `npm test`.
 
 ---
 
@@ -178,7 +186,7 @@ Unconfigured `discord.js` is banned (`80–200+ MB` bloat). Use cache-trimmed `o
 ## 6. Markdown, Frontmatter & Documentation Standards
 
 ### 6.1 Repository Prose, Naming & Links
-- **Language & EN/VI Boundary (`AD-15`):** Specs (`AGENTS.md`, `CONCEPT.md`, `ARCHITECTURE.md`, `CONVENTIONS.md`, `TASK_BOARD.md`, `docs/**`), `src/**`, frontmatter, and `/memory/**` MUST be **100% pure technical English** (zero non-ASCII diacritics, casual filler, or ambiguous shorthand; use `CLI wizard` / `terminal wizard`). Bilingual `en`/`vi` guides and UI strings isolate under `guides/{en,vi}/` and `assets/{dashboard,setup}/i18n/{en,vi}.json`.
+- **Language & EN/VI Boundary (`AD-15`):** Specs (`README.md`, `AGENTS.md`, `ARCHITECTURE.md`, `CONVENTIONS.md`, `TASK_BOARD.md`, `docs/**`), `src/**`, frontmatter, and `/memory/**` MUST be **100% pure technical English** (zero non-ASCII diacritics, casual filler, or ambiguous shorthand; use `CLI wizard` / `terminal wizard`). Bilingual `en`/`vi` guides and UI strings isolate under `guides/{en,vi}/` and `assets/{dashboard,setup}/i18n/{en,vi}.json`.
 - **Filenames (`ADR-0024`):**
   - Root specs & grandfathered Round 1–2 single-file dossiers (`DECISION_FORKS.md`, `RESEARCH_NOTES.md`, `MCP_AND_SKILLS_CATALOG.md`, `PROD_VPS_AND_GITHUB_SECURITY.md`): `UPPER_SNAKE_CASE.md`.
   - ADRs: `ADR-NNNN-kebab-title.md`; RFCs: `RFC-XXXX-kebab-title.md`; hubs: `README.md`; memory logs: `YYYY-MM-DD-<kebab-slug>.md` (`/memory/external/<id>.md`).
@@ -226,13 +234,15 @@ Aligned 1:1 with [`ADR-0024`](./docs/adr/ADR-0024-documentation-scalability-and-
 
 ### 8.1 Hard Size & Line Budgets
 - **Global `docs/**/*.md` Ceiling:** Every file under `docs/` MUST remain **`<= 46,080` bytes** (`45 KiB` single-read cap).
-- **Root Documents:** `ARCHITECTURE.md` `<= 32,768` B (`<= 280` NE lines); `CONVENTIONS.md` `<= 28,672` B (`<= 280` NE lines); `TASK_BOARD.md` `<= 15,360` B (`<= 120` NE target, `200` NE hard cap).
+- **Root Documents:** `README.md` `<= 16,384` B (`<= 120` NE lines); `ARCHITECTURE.md` `<= 32,768` B (`<= 280` NE); `CONVENTIONS.md` `<= 28,672` B (`<= 280` NE); `TASK_BOARD.md` `<= 15,360` B (`<= 120` NE target, `200` NE hard cap).
 - **Per-Folder Hubs (`docs/<area>/README.md`):** `<= 100` NE lines (`<= 80` NE for `roadmap/`, `roadmap/v1.0.0/`, `rfcs/`, `catalogs/`, `ops/`; `<= 60` NE for `roadmap/v1.1.0/`, `blueprints/v1.1.0/`, `research/rounds/r1-r2/`). Hubs hold navigation/indexes/Reading Matrices only—never exclusive normative invariants.
 - **Versioned Blueprints (`docs/blueprints/v1.0.0/*.md`):** `<= 550` lines and `<= 28,672` B each (`01-database-schema.md` kept atomic for DDL); slice consumption routes via [`docs/blueprints/README.md` §2](./docs/blueprints/README.md#2-v100-slice-0107-reading-matrix) (`2–4` files/slice).
 
-### 8.2 Versioned Blueprints, Research Freeze & RFC Lifecycle
+### 8.2 Versioned Blueprints, Research Freeze, Ledger Compaction & RFC Lifecycle
 - `docs/blueprints/` separates frozen `v1.0.0/` from reserved additive/Pass-2 DDL `v1.1.0/`; opening new version dirs requires an accepted RFC + ADR.
-- `docs/research/rounds/<round>/` freezes completed rounds (`r1-r2/` immutable, `< 40,960` B); [`DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) remains the sole live ledger (`AD-1..N`, `FORK-1..N`).
+- `docs/research/rounds/<round>/` freezes completed rounds (`r1-r2/` immutable, `< 40,960` B). [`DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) compacts resolved `AD-*`/`FORK-*` rows into 1-line ADR links (preserving fork `Rejected Alternatives`), leaving only pending `FORK-10+` expanded until ADR sign-off.
+- [`TASK_BOARD.md`](./TASK_BOARD.md) retains granular slice rows strictly for the active release (`v1.0.0`) plus next-release stubs (`v1.1.0`); upon `COMPLETE` sign-off, compact the finished slice table into one `Completed Releases` row linking `docs/roadmap/<version>/README.md` and `docs/blueprints/<version>/README.md`.
+- [`docs/adr/README.md`](./docs/adr/README.md) keeps `ADR-0001`–`ADR-0024` flat while `<= 45` ADRs and `<= 60` NE lines; above either threshold, split into `Active (by Domain)` vs. `Superseded & Conditional` (`<= 100` NE), archiving `> 85` active ADRs into `docs/adr/archive-0001-0050.md`.
 - [`docs/rfcs/README.md`](./docs/rfcs/README.md) stages multi-slice `v1.1+` / `v2` proposals as `RFC-XXXX-kebab-title.md` (`Draft -> Red-Teamed -> Accepted [ADR-NNNN] / Rejected -> Archived`).
 
 ### 8.3 Deterministic `docs/catalogs/` & `docs/ops/` Split Thresholds & Locked Taxonomy

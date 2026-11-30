@@ -1,38 +1,28 @@
-# AGENTS.md — Research & Planning Governance
+# AGENTS.md — Engineering & Phase-Aware Governance
 
 ## 1. Persona & Language Rules
 - **Local User Style:** If `USER_STYLE.local.md` exists in the repository root, read it immediately before responding in interactive chat and apply its tone, language, and pronoun rules strictly to chat messages.
-- **Repository Output Language:** All committed files, architectural specs, roadmaps, pseudo-code, and technical notes MUST be written in **100% pure technical English**. Keep prose concise, direct, and free of conversational filler.
+- **Repository Output Language:** All committed files, architectural specs, roadmaps, source code, comments, pseudo-code, and `/memory/**` logs MUST be written in **100% pure technical English** (zero non-ASCII diacritics or conversational filler). Operator guides and UI strings in English and Vietnamese isolate under `guides/{en,vi}/` and `i18n/` per [`./CONVENTIONS.md`](./CONVENTIONS.md) §6.1 and [`./docs/adr/ADR-0020-scalable-docs-and-i18n-boundary.md`](./docs/adr/ADR-0020-scalable-docs-and-i18n-boundary.md).
 
-## 2. Current Phase Mandate: Exploratory Research & Planning Only
-- **Strict Code Freeze:** Do NOT create `src/` directories, initialize `package.json`, install dependencies, or write production implementation code during this phase.
-- **Autonomy Over `CONCEPT.md`:** Treat `CONCEPT.md` as an initial problem statement and baseline ideation, **not** a rigid blueprint. You have full authority to research alternative architectures, challenge assumptions, and propose cleaner or more resilient designs—provided they satisfy the core problem (24/7 lightweight Control Plane on a resource-constrained VPS, MCP dual-role coordination, Antigravity offloading, and strict safety/quota guardrails).
-- **Autonomous Extension & Tooling Proposal Authority:** Propose and evaluate architectural improvements, modular extensions, self-built or open-source MCP tools, agent skills, and GitHub, repository, or deployment automation tooling on your own initiative—without restricting proposals to initial user suggestions—provided every candidate satisfies the `< 1 GB RAM` VPS budget, the `AGPL-3.0 §13` dependency license allowlist, and deterministic security and blast-radius controls.
-- **Decision Autonomy vs. Escalation:** Resolve clear technical trade-offs autonomously (favoring low RAM footprint, operational simplicity, and deterministic failure recovery) and document your reasoning. Only escalate to the user when you encounter genuine architectural forks where multiple valid options carry distinct product/workflow trade-offs you cannot resolve independently.
+## 2. Phase-Aware Governance, Proposal Authority & Resource Guardrails
+- **Active Phase (`v1.0.0` Implementation Phase):** The `v1.0.0` planning baseline is complete and the permanent research-only code lock is retired so sequential vertical-slice implementation (`src/`, `package.json`, Slices `01`–`07`) may proceed via [`./TASK_BOARD.md`](./TASK_BOARD.md) and [`./docs/roadmap/v1.0.0/README.md`](./docs/roadmap/v1.0.0/README.md). When initiating exploratory `v1.2+` or `v2` research rounds, invoke and link [`./docs/research/PLAYBOOK.md`](./docs/research/PLAYBOOK.md), which governs the 4-sub-phase `/teamwork` workflow and round-scoped research code freeze.
+- **Autonomous Extension & Tooling Proposal Authority:** Proactively initiate and autonomously propose architectural refinements, modular `ToolPackPort` extensions, self-built or open-source MCP servers and tools, agent skills and workflows, and GitHub, repository, CI/CD, or deployment automation tooling—without restricting proposals to initial user suggestions—provided every candidate satisfies:
+  - The `< 1 GB RAM` VPS budget (`systemd` `MemoryHigh=200M`, `MemoryMax=256M`, `--max-old-space-size=128 --optimize-for-size`);
+  - The `AGPL-3.0 §13` Remote Network Interaction duties and CI dependency license allowlist (`MIT`, `ISC`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MPL-2.0`, `GPL-3.0`, `AGPL-3.0`, Public Domain);
+  - Deterministic security and blast-radius controls (3-tier OS privilege separation via `narin-ops`, IMDSv2/SSRF egress blocking, `tainted_context` quarantine, and human `/approve` gates).
+- **Decision Autonomy vs. Escalation:** Resolve clear technical trade-offs autonomously (favoring low RAM footprint, operational simplicity, and deterministic failure recovery) and record accepted choices in [`./docs/adr/README.md`](./docs/adr/README.md). Escalate only genuine architectural forks where multiple valid options carry distinct product or workflow trade-offs.
 
-## 3. Mandatory `/teamwork` Workflow (4 Sequential Sub-Phases)
-Execute research and planning in the following strict order:
-
-1. **Sub-Phase 1 — Exploratory Research, Architecture Evolution & Red-Team Critique (`docs/RESEARCH_NOTES.md`):**
-   - Investigate the problem space in `CONCEPT.md` and evaluate alternative technical approaches (storage, IPC/MCP transport, agent state machines, crash recovery, quota pooling).
-   - Assign a dedicated **Red-Team / Skeptic** role within `/teamwork` to actively attack both the baseline ideas and any newly proposed solutions (targeting VPS RAM limits, concurrency locks, network drops, and runaway loops).
-   - Explicitly log what was **adopted, modified, or replaced** from `CONCEPT.md` along with technical rationale in `docs/RESEARCH_NOTES.md`.
-2. **Sub-Phase 2 — Target Architecture & Conventions (`ARCHITECTURE.md` & `CONVENTIONS.md`):**
-   - Synthesize the chosen architecture into `ARCHITECTURE.md` (component boundaries, state machines, data flows, failure recovery).
-   - Define strict coding, validation (`Zod`), file organization (vertical-slice), and Markdown standards in `CONVENTIONS.md`.
-3. **Sub-Phase 3 — Sequential `v1` Task Breakdown (v1/v1.0.0 & `TASK_BOARD.md`):**
-   - Decompose `v1` (or `v1.0.0`) implementation into strictly ordered, vertical-slice execution files inside separated folder `docs/...` (e.g. docs/v1/roadmap or docs/v1.0.0/roadmap...) (e.g., `01-core-storage.md`, `02-runtime-guardrails.md`, etc.).
-   - Each task file must specify exact prerequisites, deliverables, and deterministic verification criteria.
-   - **Do NOT dump granular `v1` (or `v1.0.0) tasks into root `TASK_BOARD.md`.** Keep root `TASK_BOARD.md` strictly as a high-level milestone index pointing to separted folder.
-4. **Sub-Phase 4 — Interface & Pseudo-Code Blueprints (e.g. `docs/   blueprints/`):**
-   - Produce concrete pseudo-code and contract definitions before implementation begins: database schemas/DDL, MCP protocol payload schemas, configuration/frontmatter templates, and critical state-transition/recovery logic.
+## 3. Architecture, Skill Precedence & Implementation Governance
+- **Extracted Research Workflow:** Former `AGENTS.md` §3 (the 4-sub-phase `/teamwork` research workflow) is extracted into [`./docs/research/PLAYBOOK.md`](./docs/research/PLAYBOOK.md) for reusable invocation across future `v1.2+` and `v2` exploratory research rounds.
+- **Dev-Time Skill Precedence:** Six upstream workstation skills live unmodified under `.agents/skills/` (`frontend-design`, `mcp-builder`, `skill-creator`, `systematic-debugging`, `test-driven-development`, `verification-before-completion`) strictly as dev-time coding and verification aids and are never deployed to the VPS runtime (`dist/`). All architectural invariants and technology standards in [`./CONVENTIONS.md`](./CONVENTIONS.md) (§1.5) and [`./ARCHITECTURE.md`](./ARCHITECTURE.md) **ALWAYS override** conflicting skill recommendations:
+  - **Runtime & Transport:** Node.js 24 LTS (`node:http`, `node:sqlite`, zero-sidecar lazy `ToolPackPort`) overrides Python/FastMCP, `express`, `tsx`, and `stdio` sidecars;
+  - **TypeScript & Validation:** `es2024`, `nodenext`, `erasableSyntaxOnly`, `rewriteRelativeImportExtensions`, and `zod/v4` `.safeParse()` override `ES2022`, `Node16`, and `.parse()`;
+  - **Companion UI:** Static `<= 150 KB` vanilla HTML/CSS/JS + read-only SSE on `127.0.0.1` + `i18n/{en,vi}.json` overrides React, Tailwind, Vite, or external CDNs;
+  - **Testing:** Built-in `node:test` + `node:assert/strict` + `ports.ts` DI overrides Jest, Vitest (`expect`, `vi.mock`), and `npm test`.
+- **Vertical-Slice & Documentation Lifecycle:** Implementation follows [`./README.md`](./README.md), the acyclic downward slice DAG (`shared` <- `01`..`07`) in [`./CONVENTIONS.md`](./CONVENTIONS.md) §3.2, and [`./docs/blueprints/README.md`](./docs/blueprints/README.md). Multi-slice `v1.1+` / `v2` evolutions stage through [`./docs/rfcs/README.md`](./docs/rfcs/README.md) and [`./docs/research/PLAYBOOK.md`](./docs/research/PLAYBOOK.md) while preserving [`./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md`](./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md) size budgets and frozen archives (`docs/research/rounds/r1-r2/`, `docs/blueprints/v1.0.0/`).
 
 ## 4. Non-Blocking Decision Fork Protocol ("Batch & Continue")
-- Whenever a design stream hits an ambiguous technical fork requiring human judgment:
-  1. Mark that specific branch as `BLOCKED_ON_USER` with concise options, pros/cons, and your recommended default.
-  2. **Do NOT halt unrelated research streams.** Continue advancing all other unblocked modules and sub-phases until every active stream either completes or reaches its own decision fork.
-  3. Present all accumulated decision forks together in a single consolidated brief for human sign-off before proceeding past the blocked points.
-
----
-
-Furthermore, agent team has full discretion to choose the most optimal directory structure for project documentation; it does not necessarily have to follow my suggestions (docs/v1.0.0/roadmap/, docs/blueprints/, docs/RESEARCH_NOTES.md,...).
+- Whenever an engineering or research stream encounters an ambiguous architectural fork requiring human judgment:
+  1. Stage that fork in [`./docs/research/DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) §3 marked `` `BLOCKED_ON_USER` `` with at least two candidate options, explicit pros/cons, and a recommended default.
+  2. **Do NOT halt unrelated streams.** Continue advancing all unblocked modules, slices, and sub-phases until every active stream either completes or reaches its own decision fork.
+  3. Present all accumulated open forks together in a single consolidated brief for human sign-off, then mint the resulting ADR and compact the resolved entry into [`./docs/research/DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) §2.
