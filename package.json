@@ -1,0 +1,24 @@
+{
+  "name": "narin",
+  "version": "1.0.0",
+  "private": true,
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "dev": "node --max-old-space-size=128 --optimize-for-size --watch src/app/daemon.ts",
+    "start": "node --max-old-space-size=128 --optimize-for-size dist/app/daemon.js",
+    "test": "node --max-old-space-size=128 --optimize-for-size --test \"src/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0"
+  }
+}

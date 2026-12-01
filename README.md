@@ -1,6 +1,6 @@
 # narin — Sentinel Control Plane & Dual-Role MCP Hub
 
-> **License:** GNU Affero General Public License v3.0 ([AGPL-3.0](./LICENSE)) | **Phase:** `v1.0.0` Planning Complete (Pre-Code Baseline; `src/` and `package.json` begin in Slice `01`)
+> **License:** GNU Affero General Public License v3.0 ([AGPL-3.0](./LICENSE)) | **Phase:** `v1.0.0` Implementation In Progress
 
 `narin` is a 24/7 lightweight AI Control Plane and Dual-Role MCP Hub built for resource-constrained bare-metal VPS hosts (`< 1 GB RAM`, `systemd` `MemoryHigh=200M`, `MemoryMax=256M`), offloading heavy coding and browser execution to an authenticated workstation `runner-client` over an outbound TLS WebSocket bridge (`/bridge/ws`).
 

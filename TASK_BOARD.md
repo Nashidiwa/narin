@@ -25,7 +25,7 @@ Execution proceeds strictly sequentially along the acyclic downward DAG (`shared
 
 | Order / Slice | Roadmap Spec | Target Components | Owned SQLite Tables | Prerequisites (DAG) | Status |
 |---|---|---|---|---|---|
-| **01** | [`01-runtime-and-storage.md`](./docs/roadmap/v1.0.0/01-runtime-and-storage.md) | Package manifest, TypeScript configs, shared kernel (`9` modules w/ `ssrf.ts`), Slice `01` runtime & storage (`7` modules) | `projects`, `tasks`, `executions`, `accounts`, `daemon_meta` (plus `PRAGMA user_version` DDL for all `14` canonical tables) | `M1`–`M4` specs; Node `>= 24.0.0` | `PLANNED` |
+| **01** | [`01-runtime-and-storage.md`](./docs/roadmap/v1.0.0/01-runtime-and-storage.md) | Package manifest, TypeScript configs, shared kernel (`9` modules w/ `ssrf.ts`), Slice `01` runtime & storage (`7` modules) | `projects`, `tasks`, `executions`, `accounts`, `daemon_meta` (plus `PRAGMA user_version` DDL for all `14` canonical tables) | `M1`–`M4` specs; Node `>= 24.0.0` | `COMPLETE` |
 | **02** | [`02-guardrails-and-recovery.md`](./docs/roadmap/v1.0.0/02-guardrails-and-recovery.md) | Slice `02` guardrails, outbox & boot recovery (`7` modules) | `outbox_effects`, `loop_breaker_windows`, `budget_buckets` | Slice `01` | `PLANNED` |
 | **03** | [`03-governance-and-memory.md`](./docs/roadmap/v1.0.0/03-governance-and-memory.md) | Slice `03` governance, precedents & crash-safe memory (`7` modules) | `agents_registry`, `proposed_precedents`, `memory_files`, `memory_fts` | Slices `01`–`02` | `PLANNED` (`FORK-4` approved) |
 | **04** | [`04-llm-gateway-and-council.md`](./docs/roadmap/v1.0.0/04-llm-gateway-and-council.md) | Slice `04` LLM gateway, hybrid router, `tainted_context` & council (`8` modules) | `council_debates` | Slices `01`–`03` | `PLANNED` |
