@@ -14,25 +14,23 @@
 3. **Runtime, DAG & Security Invariants:**
    - Executed under `node --max-old-space-size=128 --optimize-for-size` (`0` new npm runtime dependencies).
    - `src/shared/` imports strictly `node:*` and `zod/v4`. `state.db` stores zero raw API keys or OAuth tokens (`secret_ref`/`profile_ref` only).
-   - Sub-Phase 4 `docs/blueprints/v1.2.0/` (or `v1.1.0/` `user_version = 2`) contracts must be written before implementation begins.
+   - Sub-Phase 4 `docs/blueprints/v1.2.0/` contract-intent specs must be upgraded to full contracts only when `v1.2.0` opens for implementation.
 
 ---
 
 ## Deliverables
 
 1. **Shared Kernel (`src/shared/`):**
-   - `src/shared/ssrf.ts` (+ `ssrf.test.ts`): Shared `ADR-0017` / `ADR-0026` egress validator & IP-pinned requester (`node:dns` `lookup({ all: true })`, IPv4-mapped IPv6 `::ffff:127.0.0.1` normalization, `0.0.0.0/8` & `::` rejection, `node:http`/`node:https` `request({ lookup })` pinning, `maxRedirects: 0` option for LLM endpoints vs. `<= 3` re-validated hops for `web_fetch`, config-only `loopback_allowlisted` / `private_lan_allowlisted` opt-in while hard-blocking `169.254.169.254/32`, `fe80::/10`, and `cfg.http.port` loopback hits).
-   - `src/shared/ports.ts`: Add `QuotaLedgerPort` (`selectReadyRouteAccount`, `recordQuotaOutcome`, `wakeNextSleepingTask`), `RouteAccountCandidate`, `QuotaWindowSnapshot`, and `TypedLlmError` union (`7` classes).
-   - `src/shared/config.ts`: Extend `NarinConfigSchema.llm` (`endpoints`, `privacyPolicy.allowFreeTier: false` default per `FORK-10`, `directKeysFirst` per `FORK-11`, `egressPolicy`), `superRefine` rejection of literal key prefixes (`sk-`, `sk-ant-`, `sk-or-`, `AIza`, `gsk_`), and extend `src/shared/logger.ts` redaction patterns.
+   - `src/shared/ssrf.ts` (+ `ssrf.test.ts`): Extend `v1.0.0` Slice `01` `SafeEgressClient` with Slice `04` LLM endpoint `egressPolicy` enforcement (`maxRedirects: 0`, config-only `loopback_allowlisted` / `private_lan_allowlisted` opt-in while hard-blocking `169.254.0.0/16`, `fe80::/10`, `0.0.0.0/8`, `::/128`, NAT64/special CIDRs, and `cfg.http.port` loopback hits).
+   - `src/shared/ports.ts`: Add `QuotaLedgerPort` (`selectReadyRouteAccounts`, `recordQuotaOutcome`, `wakeNextSleepingTask`), `RouteAccountCandidate`, and `QuotaWindowUpdate` (reusing `v1.0.0` `LlmTransportError` union).
+   - `src/shared/config.ts`: Unify `NarinConfigSchema.llm.endpoints` (`egressPolicy`, `supportsZdr: false` default, `priority`, `tierScope`, `quotaGroupId`, `privacyPolicy.allowFreeTier: false` per `FORK-10`, `directKeysFirst` per `FORK-11`), and extend `src/shared/logger.ts` redaction patterns.
 2. **Slice `01` Additive `PRAGMA user_version = 2` Migration & Repositories (`01-runtime-and-storage/`):**
-   - `migrations.ts`: Idempotent forward-only migration `user_version = 1 -> 2` inside `withWriteTx()`:
-     - `accounts`: add `account_kind TEXT NOT NULL DEFAULT 'cli_profile'`, `quota_group_id TEXT`, `secret_ref TEXT`, `tier_scope TEXT`; backfill `account_kind = 'cli_profile'` and `quota_group_id = account_id`.
+   - `migrations.ts`: Idempotent forward-only migration `user_version = 1 -> 2` (`PRAGMA foreign_keys = OFF` outside `BEGIN IMMEDIATE`, `PRAGMA foreign_key_check` pre-commit):
+     - `accounts`: add `account_kind TEXT NOT NULL DEFAULT 'cli_profile'`, `quota_group_id TEXT`, `secret_ref TEXT`, `tier_scope TEXT`; backfill unconditionally to `account_kind = 'cli_profile'` and `quota_group_id = COALESCE(quota_group_id, account_id)`.
      - `quota_windows`: create `STRICT` table keyed by `PRIMARY KEY (scope_key, window_kind)` (`rpm`, `tpm`, `itpm`, `otpm`, `rpd_utc`, `rpd_pt`, `credits_microusd`) storing `limit_value`, `remaining_value`, `reset_at_ms`, `updated_at`.
      - `tasks` & `daemon_meta`: add nullable `tasks.sleep_scope_key TEXT` with `idx_tasks_sleep_scope ON tasks(status, sleep_scope_key, priority, created_at)` and scope coalesced alert keys as `'quota_sleep_alert_active:' || sleepScopeKey`.
-     - `executions` & `outbox_effects`: widen `execution_kind` (`'remote_workstation'`), `effect_kind` (`'workstation_dispatch'`), and add `cost_microusd INTEGER` / `provider_id TEXT` / `model_id TEXT` telemetry columns cleanly.
+     - `executions` & `outbox_effects`: widen `execution_kind` (`'remote_workstation'`), `effect_kind` (`'workstation_dispatch'`), and add `cost_microusd INTEGER` / `provider_id TEXT` / `model_id TEXT` telemetry columns cleanly (updating Slice `02` boot/outbox queries).
    - `repositories.ts`: Implement `QuotaLedgerRepo` backing `QuotaLedgerPort` with strict single pre/post-turn `BEGIN IMMEDIATE` commit discipline (`0` per-SSE-chunk writes).
-3. **Slice `02` `LocalChildRunner` Env Hardening (`02-guardrails-and-recovery/`):**
-   - `child-runner.ts`: Restrict child `spawn(..., { shell: false })` `env` to an explicit minimal allowlist (`PATH`, `LANG`, `HOME=/nonexistent`), stripping all `*API_KEY*`, `*TOKEN*`, `*SECRET*`, and `*PAT*` variables; refactor `07/web-pack.ts` to consume `src/shared/ssrf.ts`.
 
 ---
 

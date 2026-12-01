@@ -15,7 +15,7 @@
 | [`./02d-optional-pack-contracts.md`](./02d-optional-pack-contracts.md) | `Blueprint 02` §7 | `ToolPackPort` `Zod v4` & JSON schemas (`packs.web`, `packs.github`, `packs.ops_deploy`) |
 | [`./03a-frontmatter-and-governance.md`](./03a-frontmatter-and-governance.md) | `Blueprint 03` §1, §2 | `/agents`, `/playbooks`, `/memory`, `principles.md` Zod schemas & templates (`03/`) |
 | [`./03b-runtime-config-schema.md`](./03b-runtime-config-schema.md) | `Blueprint 03` §3 | `NarinConfigSchema` (`src/shared/config.ts`) and canonical `narin.yaml` template |
-| [`./03c-systemd-and-narin-ops.md`](./03c-systemd-and-narin-ops.md) | `Blueprint 03` §4, §5 | Unprivileged `narin.service` unit, Node 24 V8 flags, and `narin-ops` sudoers allowlist shim |
+| [`./03c-systemd-and-narin-ops.md`](./03c-systemd-and-narin-ops.md) | `Blueprint 03` §4, §5 | Unprivileged `narin.service` unit, Node 24 V8 flags, and `narin-ops` Unix socket allowlist daemon |
 | [`./04a-boot-recovery-outbox-breakers.md`](./04a-boot-recovery-outbox-breakers.md) | `Blueprint 04` §1, §2, §6 | 9-state Boot Gate, `executions` + transactional outbox, Loop & Budget Breakers (`02/`) |
 | [`./04b-evidence-and-memory-sync.md`](./04b-evidence-and-memory-sync.md) | `Blueprint 04` §3, §4 | 512B offset-0 streaming `evidence-store.ts` (`01/`) and atomic FTS5 `memory-store.ts` (`03/`) |
 | [`./04c-router-council-and-quota.md`](./04c-router-council-and-quota.md) | `Blueprint 04` §5, §7 | Hybrid Router, `escalate_turn`, Conflict Council, Auditor (`04/`), `SLEEPING_QUOTA` wakeup (`05/`) |

@@ -6,9 +6,9 @@
 
 ## 1. Hybrid Router, `escalate_turn`, Conflict Council & Exception Auditor
 
-- **Stage 0 Deterministic Router:** Handles `/status`, `/run`, `/approve`, `/resume`, `/cancel`, `/quota`, `/about` with `0` LLM tokens and enforces **Project Gatekeeper** against `projects`.
-- **Stage 1 Single-Turn & `escalate_turn`:** `fast` Liaison turns compile strictly read-only tools plus `escalate_turn` (`search_memory`, `get_status`, `propose_dispatch`, `escalate_turn`). `escalate_turn` enforces both the in-memory `already_escalated` flag and persistent `tasks.escalation_count < 1` + `tasks.llm_turn_count < 4` (reaching turn `4` without terminal status transitions to `QUARANTINED_MANUAL`).
-- **Stage 2 Conflict Council & Exception Auditor:** 2-round JSON-diff council runs solely when `conflict_detected === 1`. Exception-Only Auditor wakes on `probe_anomaly`, `audit_recovery`, `conflict_detected`, or `10%` silent-success sampling (`randomInt(10) === 0`), enforcing scoped `VETO_BLOCKING` vs. severity-only `WARN_DEGRADED`.
+- **Stage 0 Deterministic Router:** Handles `/status`, `/run`, `/approve`, `/resume`, `/cancel`, `/quota`, `/about` (lowercased, stripping `@bot` suffix) with `0` LLM tokens and enforces **Project Gatekeeper** against `projects`.
+- **Stage 1 Single-Turn & `escalate_turn`:** `fast` Liaison turns compile strictly read-only tools plus `escalate_turn` (`search_memory`, `get_status`, `propose_dispatch` — emitting a read-only dispatch proposal without mutating `tasks` — and `escalate_turn`). `escalate_turn` enforces both `already_escalated` and persistent `tasks.escalation_count < 1` + `tasks.llm_turn_count < maxLlmTurnsPerTask` (`default 8`, tunable `4..32`; reaching the cap without terminal status transitions to `QUARANTINED_MANUAL`).
+- **Stage 2 Conflict Council & Exception Auditor:** 2-round JSON-diff council runs solely when `conflict_detected === 1` (latched by `TurnRunner`/`AuditorService` on rule, precedent, or evidence mismatch, using a dedicated conflict budget rather than starving `llm_turn_count`). Exception-Only Auditor wakes on `probe_anomaly`, `audit_recovery`, `conflict_detected`, or `10%` silent-success sampling (`randomInt(10) === 0`, executed pre-`COMPLETED` with `WHERE status = 'RUNNING'` guard), enforcing scoped `VETO_BLOCKING` vs. `WARN_DEGRADED`.
 
 ```ts
 import type { DatabaseSync } from "node:sqlite";
@@ -16,15 +16,15 @@ import { z } from "zod/v4";
 
 export const FAST_READ_ONLY_TOOLS = ["search_memory", "get_status", "propose_dispatch", "escalate_turn"] as const;
 export const MAX_ESCALATIONS = 1;
-export const MAX_LLM_TURNS_PER_TASK = 4;
+export const DEFAULT_MAX_LLM_TURNS_PER_TASK = 8;
 
 export const CouncilClaimSchema = z.object({
-  claim_id: z.string().min(1),
-  target_path: z.string().min(1),
+  claim_id: z.string().min(1).max(64),
+  target_path: z.string().min(1).max(256),
   action: z.enum(["keep", "modify", "reject"]),
-  principle_ref: z.string().min(1),
+  principle_ref: z.string().min(1).max(128),
   risk_level: z.enum(["low", "medium", "high"]),
-  evidence_paths: z.array(z.string().min(1))
+  evidence_paths: z.array(z.string().min(1).max(256)).max(16)
 });
 
 export const CouncilRoundSchema = z.object({
@@ -39,11 +39,12 @@ export function routeIngress(
     readonly projectId: string;
     readonly onboardingConfirmed: boolean;
     readonly agentId: string;
+    readonly taskKind?: "standard" | "audit_recovery" | "probe_anomaly";
   }
 ): { readonly kind: "deterministic_cmd" | "gatekeeper_confirm" | "project_inactive" | "agent_blocked" | "enqueue_turn"; readonly command?: string } {
   const trimmed = ingress.rawText.trim();
   if (trimmed.startsWith("/")) {
-    const cmd = trimmed.split(new RegExp("\\s+"))[0]!.slice(1);
+    const cmd = trimmed.split(new RegExp("\\s+"))[0]!.slice(1).toLowerCase().split("@")[0]!;
     if (["status", "run", "approve", "resume", "cancel", "quota", "about"].includes(cmd)) {
       return { kind: "deterministic_cmd", command: cmd };
     }
@@ -60,11 +61,13 @@ export function routeIngress(
   }
   // Note: when !projectRow && ingress.onboardingConfirmed === true, caller inserts projects(status='ACTIVE') before tasks.
 
-  const agentRow = db.prepare("SELECT status FROM agents_registry WHERE agent_id = ?").get(ingress.agentId) as
-    | { status: "active" | "disabled" }
-    | undefined;
-  if (!agentRow || agentRow.status !== "active") {
-    return { kind: "agent_blocked" };
+  if (ingress.taskKind !== "audit_recovery") {
+    const agentRow = db.prepare("SELECT status FROM agents_registry WHERE agent_id = ?").get(ingress.agentId) as
+      | { status: "active" | "disabled" }
+      | undefined;
+    if (!agentRow || agentRow.status !== "active") {
+      return { kind: "agent_blocked" };
+    }
   }
 
   return { kind: "enqueue_turn" };
@@ -91,7 +94,8 @@ export function handleEscalateTurn(
   turnState: TurnEscalationState,
   targetTier: "medium" | "heavy",
   reason: string,
-  nowMs: number
+  nowMs: number,
+  maxLlmTurns = DEFAULT_MAX_LLM_TURNS_PER_TASK
 ): { readonly escalated: boolean; readonly newTier: string; readonly quarantined: boolean } {
   if (turnState.already_escalated) {
     throw new Error("GuardrailError: escalate_turn blocked by in-memory already_escalated lock");
@@ -106,7 +110,7 @@ export function handleEscalateTurn(
     if (!task) {
       throw new Error(`StorageError: unknown task_id ${taskId}`);
     }
-    if (task.llm_turn_count >= MAX_LLM_TURNS_PER_TASK) {
+    if (task.llm_turn_count >= maxLlmTurns) {
       db.prepare(
         "UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = 'MAX_LLM_TURNS_REACHED', updated_at = ? WHERE task_id = ?"
       ).run(nowMs, taskId);
@@ -152,6 +156,9 @@ export function recordCouncilRound(
   if (!parsed.success) {
     throw new Error(`ValidationError: invalid CouncilRound JSON-diff payload: ${parsed.error.message}`);
   }
+  if (round === 2 && parsed.data.resolution === "PENDING") {
+    throw new Error("GuardrailError: Council round 2 must emit a terminal resolution (non-PENDING)");
+  }
 
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -192,15 +199,13 @@ export function applyAuditorVerdict(
   try {
     if (severity === "VETO_BLOCKING") {
       db.prepare(
-        "UPDATE executions SET status = 'VETOED', verdict_severity = 'VETO_BLOCKING', error_summary = ?, finished_at = ? WHERE exec_id = ?"
+        "UPDATE executions SET status = 'VETOED', verdict_severity = 'VETO_BLOCKING', error_summary = ?, finished_at = ? WHERE exec_id = ? AND status = 'RUNNING'"
       ).run(reason, nowMs, execId);
       db.prepare(
-        "UPDATE tasks SET status = 'VETO_BLOCKING', status_reason = ?, updated_at = ? WHERE task_id = ?"
+        "UPDATE tasks SET status = 'VETO_BLOCKING', status_reason = ?, updated_at = ? WHERE task_id = ? AND status = 'RUNNING'"
       ).run(reason, nowMs, taskId);
     } else {
-      db.prepare(
-        "UPDATE executions SET verdict_severity = ? WHERE exec_id = ?"
-      ).run(severity, execId);
+      db.prepare("UPDATE executions SET verdict_severity = ? WHERE exec_id = ? AND status = 'RUNNING'").run(severity, execId);
     }
     db.exec("COMMIT");
   } catch (err) {
@@ -227,14 +232,22 @@ export type SelectedAccount = {
   readonly profile_ref: string;
 };
 
-export function selectReadyAccount(db: DatabaseSync, nowMs: number, provider = "antigravity"): SelectedAccount | null {
+export function selectReadyAccount(
+  db: DatabaseSync,
+  nowMs: number,
+  provider = "antigravity",
+  availableAccountIds?: readonly string[]
+): SelectedAccount | null {
   db.exec("BEGIN IMMEDIATE");
   try {
-    const candidate = db.prepare(
+    const candidates = db.prepare(
       "SELECT account_id, label, profile_ref FROM accounts " +
       "WHERE provider = ? AND (status = 'READY' OR (status = 'COOLDOWN' AND cooldown_until <= ?)) " +
-      "ORDER BY priority ASC, last_used_at ASC LIMIT 1"
-    ).get(provider, nowMs) as SelectedAccount | undefined;
+      "ORDER BY priority ASC, last_used_at ASC"
+    ).all(provider, nowMs) as SelectedAccount[];
+    const candidate = availableAccountIds
+      ? candidates.find((c) => availableAccountIds.includes(c.account_id))
+      : candidates[0];
 
     if (!candidate) {
       db.exec("COMMIT");
@@ -242,7 +255,7 @@ export function selectReadyAccount(db: DatabaseSync, nowMs: number, provider = "
     }
 
     db.prepare(
-      "UPDATE accounts SET status = 'READY', last_used_at = ?, updated_at = ? WHERE account_id = ?"
+      "UPDATE accounts SET status = 'READY', cooldown_until = 0, last_used_at = ?, updated_at = ? WHERE account_id = ?"
     ).run(nowMs, nowMs, candidate.account_id);
 
     db.exec("COMMIT");
@@ -251,6 +264,10 @@ export function selectReadyAccount(db: DatabaseSync, nowMs: number, provider = "
     db.exec("ROLLBACK");
     throw err;
   }
+}
+
+export function resetAccountOpaqueErrors(db: DatabaseSync, accountId: string, nowMs: number): void {
+  db.prepare("UPDATE accounts SET consecutive_opaque_errors = 0, last_error_code = NULL, updated_at = ? WHERE account_id = ?").run(nowMs, accountId);
 }
 
 export function recordQuotaExhaustion(
@@ -275,7 +292,7 @@ export function recordQuotaExhaustion(
     const prevOpaque = acct ? acct.consecutive_opaque_errors : 0;
 
     let effectiveRetryMs = input.retryAfterMs;
-    let nextOpaqueCount = 0;
+    let nextOpaqueCount = prevOpaque; // Preserve opaque error streak until clean completion.
     if (effectiveRetryMs === null || input.opaqueError) {
       const idx = Math.min(prevOpaque, OPAQUE_BACKOFF_STEPS_MS.length - 1);
       effectiveRetryMs = OPAQUE_BACKOFF_STEPS_MS[idx]!;
@@ -291,6 +308,9 @@ export function recordQuotaExhaustion(
     db.prepare(
       "UPDATE executions SET status = 'QUOTA_EXHAUSTED', error_code = ?, finished_at = ? WHERE exec_id = ?"
     ).run(input.errorCode, input.vpsNowMs, input.execId);
+    db.prepare(
+      "UPDATE outbox_effects SET status = 'FAILED', updated_at = ? WHERE exec_id = ? AND status IN ('PENDING', 'DISPATCHING')"
+    ).run(input.vpsNowMs, input.execId);
 
     const readyCheck = db.prepare(
       "SELECT account_id FROM accounts WHERE provider = ? AND (status = 'READY' OR (status = 'COOLDOWN' AND cooldown_until <= ?)) LIMIT 1"
@@ -329,9 +349,32 @@ export function recordQuotaExhaustion(
   }
 }
 
-export function wakeSingleSleepingTask(db: DatabaseSync, vpsNowMs: number, provider = "antigravity"): string | null {
+export function clearQuotaSleepAlertIfEmpty(db: DatabaseSync, vpsNowMs: number): void {
+  const remaining = db.prepare("SELECT 1 FROM tasks WHERE status = 'SLEEPING_QUOTA' LIMIT 1").get();
+  if (!remaining) {
+    db.prepare(
+      "INSERT INTO daemon_meta (meta_key, meta_value, updated_at) VALUES ('quota_sleep_alert_active', '0', ?) " +
+      "ON CONFLICT(meta_key) DO UPDATE SET meta_value = '0', updated_at = excluded.updated_at"
+    ).run(vpsNowMs);
+  }
+}
+
+export function wakeSingleSleepingTask(
+  db: DatabaseSync,
+  vpsNowMs: number,
+  provider = "antigravity",
+  maxQuotaRetries = 5
+): string | null {
   db.exec("BEGIN IMMEDIATE");
   try {
+    const inFlightWake = db.prepare(
+      "SELECT 1 FROM tasks WHERE status IN ('QUEUED', 'RUNNING') AND status_reason = 'QUOTA_SINGLE_SLOT_WAKEUP' LIMIT 1"
+    ).get();
+    if (inFlightWake) {
+      db.exec("COMMIT");
+      return null;
+    }
+
     const ready = db.prepare(
       "SELECT account_id FROM accounts WHERE provider = ? AND (status = 'READY' OR (status = 'COOLDOWN' AND cooldown_until <= ?)) LIMIT 1"
     ).get(provider, vpsNowMs) as { account_id: string } | undefined;
@@ -341,17 +384,26 @@ export function wakeSingleSleepingTask(db: DatabaseSync, vpsNowMs: number, provi
     }
 
     const sleeping = db.prepare(
-      "SELECT task_id FROM tasks WHERE status = 'SLEEPING_QUOTA' ORDER BY priority ASC, created_at ASC LIMIT 1"
-    ).get() as { task_id: string } | undefined;
+      "SELECT task_id, quota_retry_count FROM tasks WHERE status = 'SLEEPING_QUOTA' ORDER BY priority ASC, created_at ASC LIMIT 1"
+    ).get() as { task_id: string; quota_retry_count: number } | undefined;
     if (!sleeping) {
+      clearQuotaSleepAlertIfEmpty(db, vpsNowMs);
+      db.exec("COMMIT");
+      return null;
+    }
+
+    if (sleeping.quota_retry_count >= maxQuotaRetries) {
+      db.prepare(
+        "UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = 'QUOTA_RETRY_CAP_EXCEEDED', updated_at = ? WHERE task_id = ?"
+      ).run(vpsNowMs, sleeping.task_id);
+      clearQuotaSleepAlertIfEmpty(db, vpsNowMs);
       db.exec("COMMIT");
       return null;
     }
 
     db.prepare(
-      "UPDATE tasks SET status = 'QUEUED', status_reason = 'QUOTA_SINGLE_SLOT_WAKEUP', updated_at = ? WHERE task_id = ?"
+      "UPDATE tasks SET status = 'QUEUED', quota_retry_count = quota_retry_count + 1, status_reason = 'QUOTA_SINGLE_SLOT_WAKEUP', updated_at = ? WHERE task_id = ?"
     ).run(vpsNowMs, sleeping.task_id);
-    // Note: quota_sleep_alert_active resets to '0' only when a woken execution succeeds or 0 SLEEPING_QUOTA tasks remain.
 
     db.exec("COMMIT");
     return sleeping.task_id;

@@ -41,7 +41,6 @@ export type TurnSecurityContext = {
   readonly sourceChannel: "cli" | "discord" | "http" | "cron" | "mcp" | "recovery";
   readonly isScheduledCron: boolean;
   tainted_context: boolean;
-  humanApproved: boolean;
   readonly userIntentProvenance: {
     readonly channel: "cli" | "discord" | "http";
     readonly senderId: string;
@@ -75,10 +74,18 @@ export async function registerEnabledToolPacks<TPack>(
   return activePacks;
 }
 
+// Latches taint on web_fetch, github reads, ops_logs, and tainted/external search_memory/read_docs hits.
 export function latchTaintedContext(db: DatabaseSync, turnState: TurnSecurityContext, source: string, nowMs: number): void {
   if (source.length > 0) {
     turnState.tainted_context = true;
-    db.prepare("UPDATE tasks SET tainted_context = 1, updated_at = ? WHERE task_id = ? AND tainted_context = 0").run(nowMs, turnState.taskId);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare("UPDATE tasks SET tainted_context = 1, updated_at = ? WHERE task_id = ? AND tainted_context = 0").run(nowMs, turnState.taskId);
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
   }
 }
 
@@ -102,15 +109,7 @@ export function compileAuthorizedToolNames(
     return registeredTools.filter((tool) => fastSet.has(tool.name)).map((tool) => tool.name);
   }
   return registeredTools
-    .filter((tool) => {
-      if (!turnState.tainted_context) {
-        return true;
-      }
-      if (!tool.mutating || tool.allowedWhenTainted) {
-        return true;
-      }
-      return turnState.humanApproved;
-    })
+    .filter((tool) => !turnState.tainted_context || !tool.mutating || tool.allowedWhenTainted)
     .map((tool) => tool.name);
 }
 
@@ -125,9 +124,7 @@ export function assertToolExecutionAllowed(
     }
   }
   if (turnState.tainted_context && descriptor.mutating && !descriptor.allowedWhenTainted) {
-    if (!turnState.humanApproved) {
-      throw new Error(`SecurityError: TAINTED_CONTEXT_BLOCKED for mutating tool "${descriptor.name}"`);
-    }
+    throw new Error(`SecurityError: TAINTED_CONTEXT_BLOCKED for mutating tool "${descriptor.name}"`);
   }
 }
 
@@ -153,10 +150,11 @@ Under User-Approved `FORK-6` Option (A) ([`../../adr/ADR-0021-prod-promotion-gat
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod/v4";
 
-const OutboxPayloadRecordSchema = z.object({
+const SELF_UNIT_NAMES = new Set(["narin", "narin.service", "narin-ops", "narin-ops.service", "narin-ops.socket"]);
+const OutboxPayloadRecordSchema = z.looseObject({
   app_id: z.string().min(1).optional(),
   artifact_sha256: z.string().min(1).optional()
-}).passthrough();
+});
 
 export type StageCandidateInput = {
   readonly execId: string;
@@ -180,8 +178,11 @@ export async function stageCandidateRelease(
   verifyEvidenceFn: (evidencePath: string) => { readonly exitCode: number },
   input: StageCandidateInput
 ): Promise<{ readonly status: "AWAITING_APPROVAL" | "PENDING"; readonly outboxId: string; readonly stagedPath: string }> {
-  if (input.appId === "narin" || input.appId === "narin.service") {
-    throw new Error("VetoError: autonomous deployment of narin.service is prohibited");
+  if (SELF_UNIT_NAMES.has(input.appId)) {
+    throw new Error("VetoError: autonomous deployment of narin/narin-ops units is prohibited");
+  }
+  if (input.taintedContext) {
+    throw new Error("SecurityError: TAINTED_CONTEXT_BLOCKED for ops_stage_deploy");
   }
 
   const stageResult = await hostOps.stageDeploy(input.appId, input.artifactSha256);
@@ -331,18 +332,20 @@ Production promotion executes outside SQLite locks, probes application health ov
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod/v4";
 
-const OutboxPayloadRecordSchema = z.object({
+const SELF_UNIT_NAMES = new Set(["narin", "narin.service", "narin-ops", "narin-ops.service", "narin-ops.socket"]);
+const OutboxPayloadRecordSchema = z.looseObject({
   app_id: z.string().min(1).optional(),
   artifact_sha256: z.string().min(1).optional()
-}).passthrough();
+});
 
 export async function promoteProdWithAutoRollback(
   db: DatabaseSync,
   hostOps: {
     promoteProd: (appId: string, sha: string, probeSeconds: number) => Promise<{
       readonly exitCode: number;
+      readonly swapped: boolean;
       readonly outcome: string;
-      readonly activeSha256?: string | null;
+      readonly activeSha256: string | null;
     }>;
     rollbackProd: (appId: string) => Promise<{ readonly exitCode: number; readonly activeSha256: string | null }>;
   },
@@ -355,7 +358,7 @@ export async function promoteProdWithAutoRollback(
   },
   nowFn: () => number,
   probeWindowMs = 30_000
-): Promise<{ readonly outcome: "PROMOTED" | "ROLLED_BACK"; readonly outboxId: string }> {
+): Promise<{ readonly outcome: "PROMOTED" | "ROLLED_BACK" | "FAILED"; readonly outboxId: string }> {
   const payloadParsed = OutboxPayloadRecordSchema.extend({
     app_id: z.string().min(1),
     artifact_sha256: z.string().min(1)
@@ -364,48 +367,47 @@ export async function promoteProdWithAutoRollback(
     throw new Error(`ValidationError: invalid deploy payload: ${payloadParsed.error.message}`);
   }
   const parsed = payloadParsed.data;
-  if (parsed.app_id === "narin" || parsed.app_id === "narin.service") {
-    throw new Error("VetoError: narin.service cannot be promoted autonomously");
+  if (SELF_UNIT_NAMES.has(parsed.app_id)) {
+    throw new Error("VetoError: narin/narin-ops units cannot be promoted autonomously");
   }
   if (!claimPendingOutbox(db, outboxRow.outbox_id, "narin_ops_action", nowFn())) {
     throw new Error(`IdempotencyError: outbox ${outboxRow.outbox_id} is not claimable`);
   }
 
-  // Tier 2 narin-ops owns the 30s HTTP/TCP health probe & immediate rollback atomically
-  const promoteRes = await hostOps.promoteProd(parsed.app_id, parsed.artifact_sha256, Math.floor(probeWindowMs / 1000));
-  const healthy = promoteRes.exitCode === 0 && promoteRes.outcome === "PROMOTED";
+  let promoteRes: { readonly exitCode: number; readonly swapped: boolean; readonly outcome: string; readonly activeSha256: string | null };
+  try {
+    promoteRes = await hostOps.promoteProd(parsed.app_id, parsed.artifact_sha256, Math.floor(probeWindowMs / 1000));
+  } catch (err) {
+    const failMs = nowFn();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const linked = db.prepare("SELECT exec_id, task_id FROM outbox_effects WHERE outbox_id = ?").get(outboxRow.outbox_id) as { exec_id: string | null; task_id: string | null } | undefined;
+      db.prepare("UPDATE outbox_effects SET status = 'FAILED', updated_at = ? WHERE outbox_id = ? AND external_ack_at IS NULL").run(failMs, outboxRow.outbox_id);
+      if (linked?.exec_id) db.prepare("UPDATE executions SET status = 'FAILED', error_code = 'PROMOTE_IPC_ERROR', finished_at = ? WHERE exec_id = ?").run(failMs, linked.exec_id);
+      if (linked?.task_id) db.prepare("UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = 'PROMOTE_IPC_ERROR', updated_at = ? WHERE task_id = ?").run(failMs, linked.task_id);
+      db.exec("COMMIT");
+    } catch (txErr) { db.exec("ROLLBACK"); throw txErr; }
+    throw err;
+  }
 
+  const healthy = promoteRes.exitCode === 0 && promoteRes.outcome === "PROMOTED";
   if (!healthy) {
-    let activeSha256: string | null = promoteRes.activeSha256 ?? null;
-    if (promoteRes.outcome !== "ROLLED_BACK") {
+    let activeSha256: string | null = promoteRes.activeSha256;
+    if (promoteRes.swapped && promoteRes.outcome !== "ROLLED_BACK") {
       const rollbackRes = await hostOps.rollbackProd(parsed.app_id);
       activeSha256 = rollbackRes.activeSha256;
     }
+    const finalOutcome = promoteRes.swapped ? "ROLLED_BACK" : "FAILED";
     const failedAtMs = nowFn();
     db.exec("BEGIN IMMEDIATE");
     try {
-      const linked = db.prepare(
-        "SELECT exec_id, task_id FROM outbox_effects WHERE outbox_id = ?"
-      ).get(outboxRow.outbox_id) as { exec_id: string; task_id: string } | undefined;
-
-      db.prepare(
-        "UPDATE outbox_effects SET status = 'FAILED', remote_ref = ?, updated_at = ? WHERE outbox_id = ? AND external_ack_at IS NULL"
-      ).run(`ROLLED_BACK:${activeSha256 ?? "none"}`, failedAtMs, outboxRow.outbox_id);
-
-      if (linked) {
-        db.prepare(
-          "UPDATE executions SET status = 'FAILED', error_code = 'PROD_ROLLBACK', finished_at = ? WHERE exec_id = ?"
-        ).run(failedAtMs, linked.exec_id);
-        db.prepare(
-          "UPDATE tasks SET status = 'FAILED', status_reason = 'PROD_ROLLBACK', updated_at = ? WHERE task_id = ? AND status = 'RUNNING'"
-        ).run(failedAtMs, linked.task_id);
-      }
+      const linked = db.prepare("SELECT exec_id, task_id FROM outbox_effects WHERE outbox_id = ?").get(outboxRow.outbox_id) as { exec_id: string | null; task_id: string | null } | undefined;
+      db.prepare("UPDATE outbox_effects SET status = 'FAILED', remote_ref = ?, updated_at = ? WHERE outbox_id = ? AND external_ack_at IS NULL").run(`${finalOutcome}:${activeSha256 ?? "none"}`, failedAtMs, outboxRow.outbox_id);
+      if (linked?.exec_id) db.prepare("UPDATE executions SET status = 'FAILED', error_code = ?, finished_at = ? WHERE exec_id = ?").run(finalOutcome === "ROLLED_BACK" ? "PROD_ROLLBACK" : "PROD_PROMOTE_FAILED", failedAtMs, linked.exec_id);
+      if (linked?.task_id) db.prepare("UPDATE tasks SET status = 'FAILED', status_reason = ?, updated_at = ? WHERE task_id = ? AND status = 'RUNNING'").run(finalOutcome === "ROLLED_BACK" ? "PROD_ROLLBACK" : "PROD_PROMOTE_FAILED", failedAtMs, linked.task_id);
       db.exec("COMMIT");
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
-    }
-    return { outcome: "ROLLED_BACK", outboxId: outboxRow.outbox_id };
+    } catch (err) { db.exec("ROLLBACK"); throw err; }
+    return { outcome: finalOutcome, outboxId: outboxRow.outbox_id };
   }
 
   const promotedAtMs = nowFn();

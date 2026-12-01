@@ -19,8 +19,8 @@
 - **Required Body Sections:**
   1. `Context & Problem`
   2. `Proposed Design`
-  3. `Red-Team Stress Test` (explicitly auditing `< 1 GB RAM` RSS impact, `AGPL-3.0 §13` license compatibility, and SSRF/`tainted_context` blast radius)
-  4. `Migration & Compatibility` (additive `PRAGMA user_version >= 2` / `blueprints/v1.1.0+` impact)
+  3. `Red-Team Stress Test` (explicitly auditing `< 1 GB RAM` cgroup RSS impact, `0BSD`/modern SPDX + `AGPL-3.0 §13` license compatibility, and SSRF/`tainted_context` blast radius)
+  4. `Migration & Compatibility` (additive `PRAGMA user_version >= 2` / `blueprints/v1.1.0+` contract-intent impact only; zero speculative future pseudo-code)
   5. `Alternatives Considered`
 
 ---

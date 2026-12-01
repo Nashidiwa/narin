@@ -15,6 +15,7 @@ const SHA256_HEX_PATTERN = new RegExp("^[a-f0-9]{64}$");
 const SERVICE_NAME_PATTERN = new RegExp("^[a-z0-9][a-z0-9_.-]{0,63}$");
 const ENV_VAR_NAME_PATTERN = new RegExp("^[A-Z_][A-Z0-9_]{1,63}$");
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+const SELF_UNIT_NAMES = new Set(["narin", "narin.service", "narin-ops", "narin-ops.service", "narin-ops.socket"]);
 const DENIED_GITHUB_PERMISSIONS = [
   "workflows:write",
   "administration:write",
@@ -49,7 +50,8 @@ export const NarinConfigSchema = z.object({
   maxConcurrentLocalScripts: z.literal(1).default(1),
   reconcileDeadlineMs: z.int().min(60_000).default(900_000),
   maxEscalations: z.literal(1).default(1),
-  maxLlmTurnsPerTask: z.literal(4).default(4),
+  maxLlmTurnsPerTask: z.int().min(4).max(32).default(8),
+  maxQuotaRetriesPerTask: z.int().min(1).max(20).default(5),
   http: z.object({
     host: z.string().default("127.0.0.1"),
     port: z.int().min(1).max(65535).default(8443),
@@ -57,9 +59,10 @@ export const NarinConfigSchema = z.object({
       enabled: z.boolean().default(false),
       certPath: z.string().optional(),
       keyPath: z.string().optional(),
-      caPath: z.string().optional()
-    })
-  }),
+      caPath: z.string().optional(),
+      requireClientCert: z.boolean().default(false)
+    }).prefault({})
+  }).prefault({}),
   mcp: z.object({
     inbound: z.object({
       enabled: z.boolean().default(true)
@@ -76,21 +79,24 @@ export const NarinConfigSchema = z.object({
     deliveredTimeoutMs: z.int().min(1000).default(5_000),
     execStartedTimeoutMs: z.int().min(1000).default(15_000),
     heartbeatStallMs: z.int().min(5000).default(180_000)
-  }),
+  }).prefault({}),
   channels: z.object({
     discord: z.object({
       enabled: z.boolean().default(true),
       tokenEnvVar: z.string().regex(ENV_VAR_NAME_PATTERN).default("DISCORD_BOT_TOKEN"),
+      alertChannelId: z.string().min(1).optional(),
       allowedUserIds: z.array(z.string().min(1)).default([]),
       allowedGuildIds: z.array(z.string().min(1)).default([])
-    }),
+    }).prefault({}),
     http: z.object({
       enabled: z.boolean().default(true)
-    }),
+    }).prefault({}),
     cli: z.object({
-      enabled: z.boolean().default(true)
-    })
-  }),
+      enabled: z.boolean().default(true),
+      tokenEnvVar: z.string().regex(ENV_VAR_NAME_PATTERN).default("NARIN_CLI_TOKEN"),
+      tokenFilePath: z.string().min(1).optional()
+    }).prefault({})
+  }).prefault({}),
   llm: z.object({
     tierHourlyTokenLimits: z.object({
       fast: z.int().min(1000),
@@ -123,13 +129,17 @@ export const NarinConfigSchema = z.object({
     fingerprintMaxWakes: z.int().min(1).default(5),
     fingerprintWindowMs: z.int().min(1000).default(900_000),
     globalMaxWakesPerMin: z.int().min(1).default(20)
-  }),
+  }).prefault({}),
+  schedules: z.object({
+    timezone: z.literal("UTC").default("UTC"),
+    quotaWakeupIntervalMs: z.int().min(1000).default(30_000)
+  }).prefault({}),
   hostOps: z.object({
     transport: z.literal("unix_socket").default("unix_socket"),
     socketPath: z.string().default("/run/narin-ops/ops.sock"),
     allowlistedServices: z.array(z.string().regex(SERVICE_NAME_PATTERN)).default(["narin.service"]),
     managedApps: z.array(z.string().regex(SERVICE_NAME_PATTERN)).default([])
-  }),
+  }).prefault({}),
   packs: z.object({
     web: z.object({
       enabled: z.boolean().default(false),
@@ -140,25 +150,15 @@ export const NarinConfigSchema = z.object({
       fetchMaxHtmlBytes: z.int().min(4096).max(524_288).default(524_288),
       fetchTimeoutMs: z.int().min(1000).max(30_000).default(10_000),
       fetchMaxRedirects: z.int().min(0).max(3).default(3)
-    }).default({
-      enabled: false,
-      provider: "tavily",
-      apiKeyEnvVar: "TAVILY_API_KEY",
-      fetchMaxBodyBytes: 1_048_576,
-      fetchMaxHtmlBytes: 524_288,
-      fetchTimeoutMs: 10_000,
-      fetchMaxRedirects: 3
-    }),
+    }).prefault({}),
     github: z.object({
       enabled: z.boolean().default(false),
       app: z.object({
         appId: z.string().min(1).optional(),
         installationId: z.string().min(1).optional(),
         privateKeyPath: z.string().min(1).optional(),
-        deniedPermissions: z.array(z.string()).default([...DENIED_GITHUB_PERMISSIONS])
-      }).default({
-        deniedPermissions: [...DENIED_GITHUB_PERMISSIONS]
-      }),
+        deniedPermissions: z.array(z.string()).default(() => [...DENIED_GITHUB_PERMISSIONS])
+      }).prefault({}),
       patFallbackEnvVar: z.string().regex(ENV_VAR_NAME_PATTERN).optional(),
       bot_account: z.object({
         enabled: z.boolean().default(false),
@@ -168,96 +168,30 @@ export const NarinConfigSchema = z.object({
         max_external_prs_per_hour: z.int().min(1).max(10).default(2),
         max_external_prs_per_day: z.int().min(1).max(25).default(5),
         max_diff_bytes: z.int().min(1024).max(65_536).default(65_536)
-      }).default({
-        enabled: false,
-        pat_env_var: "GITHUB_BOT_PAT",
-        require_human_approval: true,
-        max_external_prs_per_hour: 2,
-        max_external_prs_per_day: 5,
-        max_diff_bytes: 65_536
-      })
-    }).default({
-      enabled: false,
-      app: { deniedPermissions: [...DENIED_GITHUB_PERMISSIONS] },
-      bot_account: {
-        enabled: false,
-        pat_env_var: "GITHUB_BOT_PAT",
-        require_human_approval: true,
-        max_external_prs_per_hour: 2,
-        max_external_prs_per_day: 5,
-        max_diff_bytes: 65_536
-      }
-    }),
+      }).prefault({})
+    }).prefault({}),
     ops_deploy: z.object({
       enabled: z.boolean().default(false),
       releasesRoot: z.string().default("/opt/apps"),
       healthProbeSeconds: z.int().min(5).max(120).default(30),
       autoPromotePatchApps: z.array(z.string().regex(SERVICE_NAME_PATTERN)).default([])
-    }).default({
-      enabled: false,
-      releasesRoot: "/opt/apps",
-      healthProbeSeconds: 30,
-      autoPromotePatchApps: []
-    })
-  }).default({
-    web: {
-      enabled: false,
-      provider: "tavily",
-      apiKeyEnvVar: "TAVILY_API_KEY",
-      fetchMaxBodyBytes: 1_048_576,
-      fetchMaxHtmlBytes: 524_288,
-      fetchTimeoutMs: 10_000,
-      fetchMaxRedirects: 3
-    },
-    github: {
-      enabled: false,
-      app: { deniedPermissions: [...DENIED_GITHUB_PERMISSIONS] },
-      bot_account: {
-        enabled: false,
-        pat_env_var: "GITHUB_BOT_PAT",
-        require_human_approval: true,
-        max_external_prs_per_hour: 2,
-        max_external_prs_per_day: 5,
-        max_diff_bytes: 65_536
-      }
-    },
-    ops_deploy: {
-      enabled: false,
-      releasesRoot: "/opt/apps",
-      healthProbeSeconds: 30,
-      autoPromotePatchApps: []
-    }
-  }),
+    }).prefault({})
+  }).prefault({}),
   ui: z.object({
     dashboard: z.object({
       enabled: z.boolean().default(false),
       defaultLocale: z.enum(["en", "vi"]).default("en"),
       maxStaticBundleBytes: z.int().min(1024).max(153_600).default(153_600),
       sseHeartbeatMs: z.int().min(5000).max(60_000).default(15_000),
-      maxSseClients: z.int().min(1).max(32).default(8)
-    }).default({
-      enabled: false,
-      defaultLocale: "en",
-      maxStaticBundleBytes: 153_600,
-      sseHeartbeatMs: 15_000,
-      maxSseClients: 8
-    })
-  }).default({
-    dashboard: {
-      enabled: false,
-      defaultLocale: "en",
-      maxStaticBundleBytes: 153_600,
-      sseHeartbeatMs: 15_000,
-      maxSseClients: 8
-    }
-  }),
+      maxSseClients: z.int().min(1).max(32).default(8),
+      allowedHostHeaders: z.array(z.string().min(1)).default([]),
+      allowedTailscalePeerIps: z.array(z.string().min(1)).default([])
+    }).prefault({})
+  }).prefault({}),
   setup: z.object({
     defaultLocale: z.enum(["en", "vi"]).default("en"),
     nonInteractiveAllowed: z.boolean().default(true)
-  }).default({
-    defaultLocale: "en",
-    nonInteractiveAllowed: true
-  })
+  }).prefault({})
 }).superRefine((cfg, ctx) => {
   if (!cfg.http.tls.enabled && !LOOPBACK_HOSTS.has(cfg.http.host)) {
     ctx.addIssue({
@@ -286,9 +220,15 @@ export const NarinConfigSchema = z.object({
       ctx.addIssue({ code: "custom", path: ["mcp", "tokens"], message: `Duplicate token id "${tok.id}"` });
     }
     seenTokenIds.add(tok.id);
-    if (tok.scopes.includes("bridge_worker") && tok.scopes.includes("operator_admin")) {
-      ctx.addIssue({ code: "custom", path: ["mcp", "tokens"], message: "bridge_worker tokens must not hold operator_admin scope" });
+    if ((tok.scopes.includes("bridge_worker") || tok.scopes.includes("append_only")) && tok.scopes.includes("operator_admin")) {
+      ctx.addIssue({ code: "custom", path: ["mcp", "tokens"], message: "bridge_worker and append_only tokens must not hold operator_admin scope" });
     }
+  }
+  if (cfg.channels.discord.enabled && cfg.channels.discord.allowedUserIds.length === 0) {
+    ctx.addIssue({ code: "custom", path: ["channels", "discord", "allowedUserIds"], message: "allowedUserIds must contain at least one Discord user ID when discord is enabled" });
+  }
+  if (cfg.channels.cli.enabled && !cfg.channels.http.enabled) {
+    ctx.addIssue({ code: "custom", path: ["channels", "cli", "enabled"], message: "channels.http.enabled must be true when channels.cli.enabled is true" });
   }
   if (cfg.bridge.pongDeadMs <= cfg.bridge.pingIntervalMs) {
     ctx.addIssue({ code: "custom", path: ["bridge", "pongDeadMs"], message: "pongDeadMs must exceed pingIntervalMs" });
@@ -301,13 +241,13 @@ export const NarinConfigSchema = z.object({
   }
   const managedSet = new Set(cfg.hostOps.managedApps);
   for (const appName of cfg.hostOps.managedApps) {
-    if (appName === "narin.service" || appName === "narin") {
-      ctx.addIssue({ code: "custom", path: ["hostOps", "managedApps"], message: "narin.service cannot appear in hostOps.managedApps" });
+    if (SELF_UNIT_NAMES.has(appName)) {
+      ctx.addIssue({ code: "custom", path: ["hostOps", "managedApps"], message: "narin/narin-ops units cannot appear in hostOps.managedApps" });
     }
   }
   for (const appName of cfg.packs.ops_deploy.autoPromotePatchApps) {
-    if (appName === "narin.service" || appName === "narin" || !managedSet.has(appName)) {
-      ctx.addIssue({ code: "custom", path: ["packs", "ops_deploy", "autoPromotePatchApps"], message: "autoPromotePatchApps must be a subset of hostOps.managedApps (excluding narin)" });
+    if (SELF_UNIT_NAMES.has(appName) || !managedSet.has(appName)) {
+      ctx.addIssue({ code: "custom", path: ["packs", "ops_deploy", "autoPromotePatchApps"], message: "autoPromotePatchApps must be a subset of hostOps.managedApps (excluding narin/narin-ops)" });
     }
   }
   for (const denied of DENIED_GITHUB_PERMISSIONS) {
@@ -324,6 +264,7 @@ export const NarinConfigSchema = z.object({
       });
     }
   }
+  // When bot_account.enabled is true without App/PAT creds, owned-repo GitHub tools remain disabled.
   if (cfg.packs.github.enabled && !cfg.packs.github.bot_account.enabled) {
     const hasAppCreds = Boolean(
       cfg.packs.github.app.appId &&
@@ -355,13 +296,15 @@ export const NarinConfigSchema = z.object({
       });
     }
   }
-  const FORBIDDEN_KEY_PREFIXES = ["sk-", "sk-ant-", "sk-or-", "AIza", "gsk_"] as const;
+  if (cfg.llm.defaultEndpoint && !cfg.llm.endpoints?.[cfg.llm.defaultEndpoint]) {
+    ctx.addIssue({ code: "custom", path: ["llm", "defaultEndpoint"], message: "defaultEndpoint must reference a key in llm.endpoints" });
+  }
   for (const [epKey, ep] of Object.entries(cfg.llm.endpoints ?? {})) {
-    if (ep.secretRef && FORBIDDEN_KEY_PREFIXES.some((prefix) => ep.secretRef!.startsWith(prefix))) {
+    if (ep.secretRef && ep.secretRef.startsWith("AKIA")) {
       ctx.addIssue({
         code: "custom",
         path: ["llm", "endpoints", epKey, "secretRef"],
-        message: "Literal API keys are forbidden in narin.yaml; specify an env variable name in secretRef"
+        message: "Literal API/AWS keys are forbidden in narin.yaml; specify an env variable name in secretRef"
       });
     }
   }
@@ -386,12 +329,14 @@ localScriptTimeoutMs: 15000
 maxConcurrentLocalScripts: 1
 reconcileDeadlineMs: 900000
 maxEscalations: 1
-maxLlmTurnsPerTask: 4
+maxLlmTurnsPerTask: 8
+maxQuotaRetriesPerTask: 5
 http:
   host: 127.0.0.1
   port: 8443
   tls:
     enabled: false
+    requireClientCert: false
 mcp:
   inbound:
     enabled: true
@@ -412,16 +357,19 @@ bridge:
   deliveredTimeoutMs: 5000
   execStartedTimeoutMs: 15000
   heartbeatStallMs: 180000
-  channels:
-    discord:
-      enabled: true
-      tokenEnvVar: DISCORD_BOT_TOKEN
-      allowedUserIds: []
-      allowedGuildIds: []
-    http:
-      enabled: true
-    cli:
-      enabled: true
+channels:
+  discord:
+    enabled: true
+    tokenEnvVar: DISCORD_BOT_TOKEN
+    alertChannelId: "123456789012345678"
+    allowedUserIds:
+      - "123456789012345678"
+    allowedGuildIds: []
+  http:
+    enabled: true
+  cli:
+    enabled: true
+    tokenEnvVar: NARIN_CLI_TOKEN
 llm:
   tierHourlyTokenLimits:
     fast: 200000

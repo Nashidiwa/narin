@@ -13,9 +13,10 @@ All MCP tools, WebSocket bridge frames, and HTTP API payloads are defined once i
 
 ## 2. `src/shared/ports.ts` TypeScript Interfaces (`FORK-1`..`FORK-9` & Runtime Ports)
 
-All interfaces conform strictly to `erasableSyntaxOnly: true` and `verbatimModuleSyntax: true` (`as const` unions, zero `enum`, zero `namespace`).
+All interfaces conform strictly to `erasableSyntaxOnly: true` and `verbatimModuleSyntax: true` (`as const` unions, zero `enum`, zero `namespace`). `src/shared/sqlite.ts` exports synchronous `ReadTx`, `WriteTx`, and `DbSession` (`withWriteTx` uses `SAVEPOINT` re-entrancy or explicit `tx: WriteTx` passing so composed slice calls never trigger nested `BEGIN IMMEDIATE`).
 
 ```ts
+import type { IncomingMessage, ServerResponse } from "node:http";
 import type { z } from "zod/v4";
 
 export type BridgeDispatchRequest = {
@@ -84,8 +85,9 @@ export type BridgeQueryJobResult = {
   readonly request_id: string;
   readonly idempotency_key: string;
   readonly job_id: string;
-  readonly state: "UNKNOWN" | "RECEIVED" | "RUNNING" | "COMPLETED" | "FAILED" | "PAUSED_SLEEP";
+  readonly state: "UNKNOWN" | "RECEIVED" | "RUNNING" | "COMPLETED" | "FAILED" | "ABORTED" | "QUOTA_EXHAUSTED" | "PAUSED_SLEEP";
   readonly result?: BridgeCompletionEvent;
+  readonly quota?: BridgeQuotaEvent;
   readonly responded_at_ms: number;
 };
 
@@ -101,13 +103,14 @@ export type BridgeExecStartedEvent = {
 // FORK-1: VPS <-> Workstation NAT Traversal Boundary
 export interface WorkerBridgePort {
   dispatchJob(req: BridgeDispatchRequest): Promise<{ readonly deliveredAtMs: number; readonly workerId: string }>;
-  abortJob(jobId: string, reason: string): Promise<void>;
+  abortJob(jobId: string, execId: string, reason: string): Promise<void>;
   queryJob(idempotencyKey: string, jobId: string): Promise<BridgeQueryJobResult>;
   onExecStarted(cb: (event: BridgeExecStartedEvent) => void): () => void;
   onHeartbeat(cb: (event: BridgeHeartbeatEvent) => void): () => void;
   onComplete(cb: (event: BridgeCompletionEvent) => void): () => void;
   onQuotaExhausted(cb: (event: BridgeQuotaEvent) => void): () => void;
   onPausedSleep(cb: (event: BridgePausedSleepEvent) => void): () => void;
+  onWorkerOffline?(cb: (workerId: string, reason: string) => void): () => void;
   isWorkerConnected(workerId?: string): boolean;
 }
 
@@ -138,6 +141,7 @@ export type OutboundChannelNotice = {
   readonly severity: "INFO" | "WARN" | "CRITICAL";
   readonly title: string;
   readonly body: string;
+  readonly channel_id?: string;
   readonly task_id?: string;
   readonly evidence_path?: string;
   readonly idempotency_key?: string;
@@ -163,7 +167,7 @@ export interface ChannelAdapterPort {
 export interface ChannelAdapterRegistry {
   register(adapter: ChannelAdapterPort): void;
   get(channelId: "cli" | "discord" | "http"): ChannelAdapterPort | undefined;
-  broadcastNotice(notice: OutboundChannelNotice, channels?: readonly ("cli" | "discord" | "http")[]): Promise<void>;
+  broadcastNotice(notice: OutboundChannelNotice, channels?: readonly ("cli" | "discord" | "http")[]): Promise<readonly { readonly channelId: "cli" | "discord" | "http"; readonly remoteRef: string }[]>;
   startAll(): Promise<void>;
   stopAll(): Promise<void>;
 }
@@ -268,11 +272,17 @@ export interface LlmTransportPort {
 }
 
 // Slice 01 Shared SSRF-Hardened Egress Port (src/shared/ssrf.ts)
+export type SsrfEgressPolicy = "public_https" | "loopback_allowlisted" | "private_lan_allowlisted";
+
 export type SsrfHttpRequestOptions = {
   readonly url: string;
   readonly method: "GET" | "POST";
   readonly headers?: Record<string, string>;
   readonly body?: string;
+  readonly policy?: SsrfEgressPolicy;
+  readonly allowlistedHosts?: readonly string[];
+  readonly daemonHttpHost?: string;
+  readonly daemonHttpPort?: number;
   readonly maxRedirects: number;
   readonly maxBodyBytes: number;
   readonly maxDecompressedBytes: number;
@@ -323,7 +333,9 @@ export type HostOpsPromoteResult = {
   readonly exitCode: number;
   readonly appId: string;
   readonly artifactSha256: string;
+  readonly swapped: boolean;
   readonly outcome: "PROMOTED" | "ROLLED_BACK" | "FAILED";
+  readonly activeSha256: string | null;
   readonly probeSeconds: number;
   readonly output: string;
 };
@@ -372,9 +384,19 @@ export type ToolPackDescriptor<TIn extends z.ZodType, TOut extends z.ZodType> = 
   execute(ctx: ToolExecutionContext, input: z.infer<TIn>, signal: AbortSignal): Promise<z.infer<TOut>>;
 };
 
+export type ErasedToolPackDescriptor = {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: z.ZodType;
+  readonly outputSchema: z.ZodType;
+  readonly mutating: boolean;
+  readonly allowedWhenTainted: boolean;
+  execute(ctx: ToolExecutionContext, input: unknown, signal: AbortSignal): Promise<unknown>;
+};
+
 export interface ToolPackPort {
   readonly packId: "web" | "github" | "ops_deploy";
-  tools(): readonly ToolPackDescriptor<z.ZodType, z.ZodType>[];
+  tools(): readonly ErasedToolPackDescriptor[];
   dispose?(): Promise<void>;
 }
 
@@ -483,7 +505,7 @@ export type DashboardTelemetryEvent = {
 
 export interface DashboardUiPort {
   readonly enabled: boolean;
-  mountRoutes(registerRoute: (method: "GET", path: string, handler: (req: unknown, res: unknown) => void) => void): void;
+  mountRoutes(registerRoute: (method: "GET", path: string, handler: (req: IncomingMessage, res: ServerResponse, params: Record<string, string>) => void) => void): void;
   publishTelemetryEvent(event: DashboardTelemetryEvent): void;
   dispose(): Promise<void>;
 }

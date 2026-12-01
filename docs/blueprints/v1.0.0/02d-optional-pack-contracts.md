@@ -19,6 +19,8 @@ const GIT_SHA_PATTERN = new RegExp("^[a-f0-9]{40}(?:[a-f0-9]{24})?$");
 const GITHUB_OWNER_PATTERN = new RegExp("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$");
 const GITHUB_REPO_PATTERN = new RegExp("^(?!\\.{1,2}$)[A-Za-z0-9_.-]{1,100}$");
 const EVIDENCE_PATH_PATTERN = new RegExp("^/var/lib/narin/evidence/[a-zA-Z0-9._-]+\\.log$");
+const SELF_UNIT_NAMES = new Set(["narin", "narin.service", "narin-ops", "narin-ops.service", "narin-ops.socket"]);
+const FORBIDDEN_PR_FILE_PATH_RE = new RegExp("(?:^|/)(?:\\.env(?:\\.|$)|\\.github/(?:workflows|actions)/|\\.\\.)");
 
 // --- packs.web ---
 export const WebSearchInputSchema = z.object({
@@ -38,7 +40,11 @@ export const WebSearchOutputSchema = z.object({
 }).meta({ id: "WebSearchOutput", title: "web_search Output" });
 
 export const WebFetchInputSchema = z.object({
-  url: z.url({ protocol: /^https?$/ }).describe("Public https/http URL validated via DNS pre-resolution and IP pinning"),
+  url: z.url({ protocol: /^https?$/ }).refine((raw) => {
+    const u = new URL(raw);
+    const port = u.port || (u.protocol === "https:" ? "443" : "80");
+    return !u.username && !u.password && (port === "80" || port === "443");
+  }, "Only ports 80/443 without URL credentials are permitted").describe("Public https/http URL validated via DNS pre-resolution and IP pinning"),
   max_html_bytes: z.int().min(4096).max(524_288).default(524_288).describe("Hard HTML cap before DOM readability parse")
 }).meta({ id: "WebFetchInput", title: "web_fetch Input" });
 
@@ -91,7 +97,10 @@ export const GitHubCreatePrInputSchema = z.object({
   head_branch: z.string().min(1).max(128).describe("Feature source branch"),
   title: z.string().min(1).max(200).describe("Pull request title"),
   body: z.string().min(1).max(16_384).describe("Pull request summary body"),
-  files: z.array(z.object({ path: z.string().min(1), content_utf8: z.string() })).min(1).max(64).describe("Changed files committed to head_branch")
+  files: z.array(z.object({
+    path: z.string().min(1).max(256).refine((p) => !p.startsWith("/") && !FORBIDDEN_PR_FILE_PATH_RE.test(p), "Forbidden or traversing file path"),
+    content_utf8: z.string().max(65_536)
+  })).min(1).max(64).describe("Changed files committed to head_branch")
 }).meta({ id: "GitHubCreatePrInput", title: "github_create_pr Input" });
 
 export const GitHubCreatePrOutputSchema = z.object({
@@ -150,11 +159,12 @@ export const OpsLogsInputSchema = z.object({
 
 export const OpsLogsOutputSchema = z.object({
   service_name: z.string(),
+  tainted: z.literal(true),
   lines: z.array(z.string())
 }).meta({ id: "OpsLogsOutput", title: "ops_logs Output" });
 
 export const OpsStageDeployInputSchema = z.object({
-  app_id: z.string().regex(SERVICE_OR_APP_PATTERN).refine((v) => v !== "narin.service" && v !== "narin", "narin.service cannot be autonomously deployed").describe("Allowlisted managed application ID"),
+  app_id: z.string().regex(SERVICE_OR_APP_PATTERN).refine((v) => !SELF_UNIT_NAMES.has(v), "narin/narin-ops units cannot be autonomously deployed").describe("Allowlisted managed application ID"),
   artifact_sha256: z.string().regex(SHA256_HEX_PATTERN).describe("Immutable SHA-256 release digest"),
   evidence_path: z.string().regex(EVIDENCE_PATH_PATTERN).describe("Verified 512-byte offset-0 release test evidence path"),
   is_patch_release: z.boolean().default(false).describe("True only for bounded patch releases eligible for auto_promote_patch")
@@ -170,7 +180,7 @@ export const OpsStageDeployOutputSchema = z.object({
 }).meta({ id: "OpsStageDeployOutput", title: "ops_stage_deploy Output" });
 
 export const OpsPromoteProdInputSchema = z.object({
-  app_id: z.string().regex(SERVICE_OR_APP_PATTERN).refine((v) => v !== "narin.service" && v !== "narin", "narin.service cannot be autonomously promoted").describe("Allowlisted managed application ID (cross-checked against outbox_effects.payload_json)"),
+  app_id: z.string().regex(SERVICE_OR_APP_PATTERN).refine((v) => !SELF_UNIT_NAMES.has(v), "narin/narin-ops units cannot be autonomously promoted").describe("Allowlisted managed application ID (cross-checked against outbox_effects.payload_json)"),
   artifact_sha256: z.string().regex(SHA256_HEX_PATTERN).describe("Staged SHA-256 release digest (cross-checked against outbox_effects.payload_json)"),
   outbox_id: z.string().min(1).describe("Approved outbox_effects identifier")
 }).meta({ id: "OpsPromoteProdInput", title: "ops_promote_prod Input" });
@@ -183,7 +193,7 @@ export const OpsPromoteProdOutputSchema = z.object({
 }).meta({ id: "OpsPromoteProdOutput", title: "ops_promote_prod Output" });
 
 export const OpsRollbackProdInputSchema = z.object({
-  app_id: z.string().regex(SERVICE_OR_APP_PATTERN).refine((v) => v !== "narin.service" && v !== "narin", "narin.service cannot be autonomously rolled back").describe("Allowlisted managed application ID")
+  app_id: z.string().regex(SERVICE_OR_APP_PATTERN).refine((v) => !SELF_UNIT_NAMES.has(v), "narin/narin-ops units cannot be autonomously rolled back").describe("Allowlisted managed application ID")
 }).meta({ id: "OpsRollbackProdInput", title: "ops_rollback_prod Input" });
 
 export const OpsRollbackProdOutputSchema = z.object({
@@ -259,8 +269,8 @@ export const VerifyReleaseOutputSchema = z.object({
   "additionalProperties": false,
   "required": ["upstream_owner", "upstream_repo", "base_branch", "head_branch", "title", "body", "unified_diff"],
   "properties": {
-    "upstream_owner": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,100}$" },
-    "upstream_repo": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,100}$" },
+    "upstream_owner": { "type": "string", "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$" },
+    "upstream_repo": { "type": "string", "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9_.-]{1,100}$" },
     "base_branch": { "type": "string", "minLength": 1, "maxLength": 128 },
     "head_branch": { "type": "string", "minLength": 1, "maxLength": 128 },
     "title": { "type": "string", "minLength": 1, "maxLength": 200 },
@@ -300,3 +310,15 @@ export const VerifyReleaseOutputSchema = z.object({
   }
 }
 ```
+
+### 1.3 Tool `mutating` & `allowedWhenTainted` Policy Matrix
+
+| Tool Name | `mutating` | `allowedWhenTainted` | Taint / Output Effect |
+|---|---|---|---|
+| `web_search`, `web_fetch` | `false` | `true` | Latches `tainted_context = true` (`<untrusted_external_content>`) |
+| `github_search_repos`, `github_read_thread` | `false` | `true` | Latches `tainted_context = true` (`<untrusted_external_content>`) |
+| `github_propose_external_fork_pr` | `false` | `true` *(staging only)* | Stages `AWAITING_APPROVAL` (`staged_while_tainted: true`); rejects `cron`/`recovery`/`mcp` |
+| `github_create_pr`, `github_merge_pr` | `true` | `false` | Blocked while `tainted_context = true` |
+| `ops_status`, `verify_release` | `false` | `true` | Read-only; `verify_release` never clears `tainted_context` |
+| `ops_logs` | `false` | `true` | Latches `tainted_context = true` (app logs are untrusted input) |
+| `ops_stage_deploy`, `staging_smoke`, `ops_promote_prod`, `ops_rollback_prod` | `true` | `false` | Blocked while `tainted_context = true`; prod swap requires `/approve deploy` |

@@ -32,6 +32,7 @@ export type TaskStatusValue = (typeof TaskStatus)[keyof typeof TaskStatus];
 export type OomTelemetrySummary = {
   readonly cleanShutdownPresent: boolean;
   readonly lastHeartbeatMs: number | null;
+  readonly oomDelta: number;
   readonly oomKillDelta: number;
   readonly systemdResult: string;
 };
@@ -52,42 +53,31 @@ export function readUnprivilegedOomTelemetry(
   systemdResult: string,
   nowMs: number
 ): OomTelemetrySummary {
-  const cleanMarker = path.join(stateDir, "CLEAN_SHUTDOWN");
+  const cleanShutdownPresent = fs.existsSync(path.join(stateDir, "CLEAN_SHUTDOWN"));
   const heartbeatFile = path.join(stateDir, "heartbeat_liveness");
-  const cleanShutdownPresent = fs.existsSync(cleanMarker);
-  const lastHeartbeatMs = fs.existsSync(heartbeatFile)
-    ? Number(fs.readFileSync(heartbeatFile, "utf8").trim()) || null
-    : null;
+  const lastHeartbeatMs = fs.existsSync(heartbeatFile) ? Number(fs.readFileSync(heartbeatFile, "utf8").trim()) || null : null;
 
+  let currentOom = 0;
   let currentOomKill = 0;
   if (fs.existsSync(cgroupEventsPath)) {
-    const raw = fs.readFileSync(cgroupEventsPath, "utf8");
-    for (const line of raw.split("\n")) {
-      if (line.startsWith("oom_kill ")) {
-        currentOomKill = Number(line.slice(9).trim()) || 0;
-      }
+    for (const line of fs.readFileSync(cgroupEventsPath, "utf8").split("\n")) {
+      if (line.startsWith("oom ")) currentOom = Number(line.slice(4).trim()) || 0;
+      if (line.startsWith("oom_kill ")) currentOomKill = Number(line.slice(9).trim()) || 0;
     }
   }
-
-  let oomKillDelta = 0;
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const prevRow = db.prepare("SELECT meta_value FROM daemon_meta WHERE meta_key = 'cgroup_oom_kill_total'").get() as
-      | { meta_value: string }
-      | undefined;
-    const prevCount = prevRow ? Number(prevRow.meta_value) || 0 : 0;
-    oomKillDelta = currentOomKill >= prevCount ? currentOomKill - prevCount : currentOomKill;
-    db.prepare(
-      "INSERT INTO daemon_meta (meta_key, meta_value, updated_at) VALUES ('cgroup_oom_kill_total', ?, ?) " +
-      "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value, updated_at = excluded.updated_at"
-    ).run(String(currentOomKill), nowMs);
-    db.exec("COMMIT");
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
-
-  return { cleanShutdownPresent, lastHeartbeatMs, oomKillDelta, systemdResult };
+  const getMeta = (k: string) => Number((db.prepare("SELECT meta_value FROM daemon_meta WHERE meta_key = ?").get(k) as { meta_value: string } | undefined)?.meta_value ?? 0) || 0;
+  const setMeta = db.prepare("INSERT INTO daemon_meta (meta_key, meta_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value, updated_at = excluded.updated_at");
+  const prevOom = getMeta("cgroup_oom_total");
+  const prevKill = getMeta("cgroup_oom_kill_total");
+  setMeta.run("cgroup_oom_total", String(currentOom), nowMs);
+  setMeta.run("cgroup_oom_kill_total", String(currentOomKill), nowMs);
+  return {
+    cleanShutdownPresent,
+    lastHeartbeatMs,
+    oomDelta: currentOom >= prevOom ? currentOom - prevOom : currentOom,
+    oomKillDelta: currentOomKill >= prevKill ? currentOomKill - prevKill : currentOomKill,
+    systemdResult
+  };
 }
 
 export function runBootRecoveryGate(
@@ -98,76 +88,71 @@ export function runBootRecoveryGate(
   nowMs: number,
   reconcileWindowMs: number
 ): { readonly recoveredCount: number; readonly oomDetected: boolean } {
-  const telemetry = readUnprivilegedOomTelemetry(db, stateDir, cgroupEventsPath, systemdResult, nowMs);
-  const oomDetected = telemetry.oomKillDelta > 0 || telemetry.systemdResult === "oom-kill";
   let recoveredCount = 0;
+  let oomDetected = false;
 
   db.exec("BEGIN IMMEDIATE");
   try {
+    // Telemetry commits atomically inside the same recovery tx so rollbacks never lose OOM deltas.
+    const telemetry = readUnprivilegedOomTelemetry(db, stateDir, cgroupEventsPath, systemdResult, nowMs);
+    oomDetected = telemetry.oomKillDelta > 0 || telemetry.oomDelta > 0 || telemetry.systemdResult === "oom-kill";
+
+    // 1. Reconcile mid-dispatch outbox rows BEFORE scanning inFlight executions.
+    const midDispatch = db.prepare(
+      "SELECT outbox_id, exec_id, task_id, effect_kind FROM outbox_effects WHERE status = 'DISPATCHING' AND external_ack_at IS NULL"
+    ).all() as Array<{ outbox_id: string; exec_id: string | null; task_id: string | null; effect_kind: string }>;
+
+    for (const row of midDispatch) {
+      recoveredCount++;
+      if (row.effect_kind === "antigravity_dispatch" && row.exec_id && row.task_id) {
+        db.prepare("UPDATE executions SET status = 'RECONCILING', error_code = 'BOOT_RECONCILE' WHERE exec_id = ? AND status = 'RUNNING'").run(row.exec_id);
+        db.prepare("UPDATE tasks SET status = 'RECONCILING', reconcile_deadline_ms = ?, status_reason = 'BOOT_REMOTE_RECONCILE', updated_at = ? WHERE task_id = ?").run(nowMs + reconcileWindowMs, nowMs, row.task_id);
+      } else {
+        db.prepare("UPDATE outbox_effects SET status = 'FAILED', updated_at = ? WHERE outbox_id = ?").run(nowMs, row.outbox_id);
+        if (row.exec_id) db.prepare("UPDATE executions SET status = 'CRASHED_UNKNOWN', error_code = 'BOOT_MID_DISPATCH_AMBIGUOUS', finished_at = ? WHERE exec_id = ? AND status = 'RUNNING'").run(nowMs, row.exec_id);
+        if (row.task_id) db.prepare("UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = 'BOOT_MID_DISPATCH_AMBIGUOUS', updated_at = ? WHERE task_id = ?").run(nowMs, row.task_id);
+      }
+    }
+
+    // 2. Scan remaining in-flight executions (excluding AWAITING_APPROVAL, REJECTED, PENDING, DISPATCHING outbox rows).
     const inFlight = db.prepare(
       "SELECT e.exec_id, e.task_id, e.execution_kind, e.idempotency_key, e.account_id, t.recovery_attempts " +
-      "FROM executions e JOIN tasks t ON t.task_id = e.task_id " +
-      "WHERE e.status = 'RUNNING' " +
-      "AND NOT EXISTS (SELECT 1 FROM outbox_effects oe WHERE oe.exec_id = e.exec_id AND oe.status IN ('AWAITING_APPROVAL', 'REJECTED')) " +
+      "FROM executions e JOIN tasks t ON t.task_id = e.task_id WHERE e.status = 'RUNNING' " +
+      "AND NOT EXISTS (SELECT 1 FROM outbox_effects oe WHERE oe.exec_id = e.exec_id AND oe.status IN ('AWAITING_APPROVAL', 'REJECTED', 'PENDING', 'DISPATCHING')) " +
       "ORDER BY e.started_at ASC"
     ).all() as RunningExecRow[];
 
     for (const row of inFlight) {
       recoveredCount++;
       if (row.execution_kind === "remote_antigravity") {
-        db.prepare(
-          "UPDATE executions SET status = 'RECONCILING', error_code = 'BOOT_RECONCILE' WHERE exec_id = ?"
-        ).run(row.exec_id);
-        db.prepare(
-          "UPDATE tasks SET status = 'RECONCILING', reconcile_deadline_ms = ?, status_reason = 'BOOT_REMOTE_RECONCILE', updated_at = ? WHERE task_id = ?"
-        ).run(nowMs + reconcileWindowMs, nowMs, row.task_id);
+        db.prepare("UPDATE executions SET status = 'RECONCILING', error_code = 'BOOT_RECONCILE' WHERE exec_id = ?").run(row.exec_id);
+        db.prepare("UPDATE tasks SET status = 'RECONCILING', reconcile_deadline_ms = ?, status_reason = 'BOOT_REMOTE_RECONCILE', updated_at = ? WHERE task_id = ?").run(nowMs + reconcileWindowMs, nowMs, row.task_id);
       } else {
         const nextAttempts = row.recovery_attempts + 1;
-        db.prepare(
-          "UPDATE executions SET status = 'CRASHED_UNKNOWN', error_code = ?, finished_at = ? WHERE exec_id = ?"
-        ).run(oomDetected ? "BOOT_OOM_KILL" : "BOOT_UNCLEAN_EXIT", nowMs, row.exec_id);
-
+        db.prepare("UPDATE executions SET status = 'CRASHED_UNKNOWN', error_code = ?, finished_at = ? WHERE exec_id = ?").run(oomDetected ? "BOOT_OOM_KILL" : "BOOT_UNCLEAN_EXIT", nowMs, row.exec_id);
         if (row.execution_kind === "audit_recovery" || nextAttempts > 1) {
-          const quarantineReason =
-            row.execution_kind === "audit_recovery" ? "AUDIT_RECOVERY_CRASH_QUARANTINE" : "REPEAT_CRASH_QUARANTINE";
-          db.prepare(
-            "UPDATE tasks SET status = 'QUARANTINED_MANUAL', recovery_attempts = ?, status_reason = ?, updated_at = ? WHERE task_id = ?"
-          ).run(nextAttempts, quarantineReason, nowMs, row.task_id);
+          const reason = row.execution_kind === "audit_recovery" ? "AUDIT_RECOVERY_CRASH_QUARANTINE" : "REPEAT_CRASH_QUARANTINE";
+          db.prepare("UPDATE tasks SET status = 'QUARANTINED_MANUAL', recovery_attempts = ?, status_reason = ?, updated_at = ? WHERE task_id = ?").run(nextAttempts, reason, nowMs, row.task_id);
         } else {
+          db.prepare("UPDATE tasks SET status = 'CRASHED_UNKNOWN', recovery_attempts = ?, status_reason = 'BOOT_LOCAL_CRASH', updated_at = ? WHERE task_id = ?").run(nextAttempts, nowMs, row.task_id);
           db.prepare(
-            "UPDATE tasks SET status = 'CRASHED_UNKNOWN', recovery_attempts = ?, status_reason = 'BOOT_LOCAL_CRASH', updated_at = ? WHERE task_id = ?"
-          ).run(nextAttempts, nowMs, row.task_id);
-          db.prepare(
-            "INSERT INTO tasks (task_id, project_id, parent_task_id, source_channel, dedup_fingerprint, task_kind, status, priority, requested_tier, payload_json, created_at, updated_at) " +
-            "SELECT ?, project_id, task_id, 'recovery', 'audit_recovery:' || task_id, 'audit_recovery', 'QUEUED', 10, 'medium', json_object('crashed_exec_id', ?, 'crashed_task_id', task_id), ?, ? " +
-            "FROM tasks WHERE task_id = ?"
+            "INSERT INTO tasks (task_id, project_id, parent_task_id, source_channel, dedup_fingerprint, task_kind, status, priority, requested_tier, tainted_context, payload_json, created_at, updated_at) " +
+            "SELECT ?, project_id, task_id, 'recovery', 'audit_recovery:' || task_id, 'audit_recovery', 'QUEUED', 10, 'medium', tainted_context, json_object('crashed_exec_id', ?, 'crashed_task_id', task_id), ?, ? FROM tasks WHERE task_id = ?"
           ).run(`audit_${row.exec_id}`, row.exec_id, nowMs, nowMs, row.task_id);
         }
       }
     }
 
-    const midDispatch = db.prepare(
-      "SELECT outbox_id, exec_id, task_id FROM outbox_effects WHERE status = 'DISPATCHING' AND external_ack_at IS NULL"
-    ).all() as Array<{ outbox_id: string; exec_id: string; task_id: string }>;
-
-    for (const row of midDispatch) {
-      recoveredCount++;
-      db.prepare("UPDATE outbox_effects SET status = 'FAILED', updated_at = ? WHERE outbox_id = ?").run(nowMs, row.outbox_id);
-      db.prepare(
-        "UPDATE executions SET status = 'CRASHED_UNKNOWN', error_code = 'BOOT_MID_DISPATCH_AMBIGUOUS', finished_at = ? WHERE exec_id = ? AND status = 'RUNNING'"
-      ).run(nowMs, row.exec_id);
-      db.prepare(
-        "UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = 'BOOT_MID_DISPATCH_AMBIGUOUS', updated_at = ? WHERE task_id = ?"
-      ).run(nowMs, row.task_id);
-    }
-
+    // 3. Catch orphaned RUNNING tasks lacking active executions.
     db.prepare(
-      "UPDATE budget_buckets SET reserved_tokens = 0, updated_at = ? WHERE reserved_tokens > 0"
+      "UPDATE tasks SET status = CASE WHEN recovery_attempts >= 1 THEN 'QUARANTINED_MANUAL' ELSE 'CRASHED_UNKNOWN' END, " +
+      "recovery_attempts = recovery_attempts + 1, status_reason = 'BOOT_ORPHAN_RUNNING_TASK', updated_at = ? " +
+      "WHERE status = 'RUNNING' AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.task_id = tasks.task_id AND e.status IN ('RUNNING', 'RECONCILING'))"
     ).run(nowMs);
 
+    db.prepare("UPDATE budget_buckets SET reserved_tokens = 0, updated_at = ? WHERE reserved_tokens > 0").run(nowMs);
     db.prepare(
-      "UPDATE outbox_effects SET status = 'RECOVERED_SUPPRESSED', updated_at = ? " +
-      "WHERE status = 'PENDING' AND external_ack_at IS NULL AND effect_kind IN ('discord_notice', 'http_callback')"
+      "UPDATE outbox_effects SET status = 'RECOVERED_SUPPRESSED', updated_at = ? WHERE status = 'PENDING' AND external_ack_at IS NULL AND effect_kind IN ('discord_notice', 'http_callback')"
     ).run(nowMs);
     db.exec("COMMIT");
   } catch (err) {
@@ -176,9 +161,7 @@ export function runBootRecoveryGate(
   }
 
   const cleanMarker = path.join(stateDir, "CLEAN_SHUTDOWN");
-  if (fs.existsSync(cleanMarker)) {
-    fs.unlinkSync(cleanMarker);
-  }
+  if (fs.existsSync(cleanMarker)) fs.unlinkSync(cleanMarker);
   fs.writeFileSync(path.join(stateDir, "heartbeat_liveness"), String(nowMs), "utf8");
   return { recoveredCount, oomDetected };
 }
@@ -191,13 +174,9 @@ export function enforceReconcileDeadlines(db: DatabaseSync, nowMs: number): numb
     ).all(nowMs) as Array<{ task_id: string }>;
 
     for (const row of expired) {
-      db.prepare(
-        "UPDATE executions SET status = 'FAILED', error_code = 'RECONCILE_DEADLINE_EXPIRED', finished_at = ? " +
-        "WHERE task_id = ? AND status = 'RECONCILING'"
-      ).run(nowMs, row.task_id);
-      db.prepare(
-        "UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = 'RECONCILE_DEADLINE_EXPIRED', updated_at = ? WHERE task_id = ?"
-      ).run(nowMs, row.task_id);
+      db.prepare("UPDATE executions SET status = 'FAILED', error_code = 'RECONCILE_DEADLINE_EXPIRED', finished_at = ? WHERE task_id = ? AND status = 'RECONCILING'").run(nowMs, row.task_id);
+      db.prepare("UPDATE outbox_effects SET status = 'FAILED', updated_at = ? WHERE task_id = ? AND effect_kind = 'antigravity_dispatch' AND status IN ('PENDING', 'DISPATCHING')").run(nowMs, row.task_id);
+      db.prepare("UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = 'RECONCILE_DEADLINE_EXPIRED', updated_at = ? WHERE task_id = ?").run(nowMs, row.task_id);
     }
     db.exec("COMMIT");
     return expired.length;
@@ -212,17 +191,29 @@ export function enforceReconcileDeadlines(db: DatabaseSync, nowMs: number): numb
 
 ## 2. Write-Ahead Execution Journal & Transactional Outbox
 
-Every external side effect (`discord_notice`, `http_callback`, `antigravity_dispatch`, `narin_ops_action`, `github_external_pr`) persists `executions` and `outbox_effects` inside `BEGIN IMMEDIATE` before executing network/IPC I/O outside SQLite.
+Every external side effect (`discord_notice`, `http_callback`, `antigravity_dispatch`, `narin_ops_action`, `github_external_pr`) persists `outbox_effects` inside `BEGIN IMMEDIATE` before network/IPC I/O. Daemon-level notices use `stageNoticeOutbox` (nullable `execId`/`taskId`, never overwriting `tasks.status`). Production code composes via `DbSession.withWriteTx()` (`SAVEPOINT` re-entrancy) rather than raw nested `BEGIN IMMEDIATE`, and `completeTask: true` requires prior Evidence Gate verification (`04b`).
 
 ```ts
 import type { DatabaseSync } from "node:sqlite";
 
-export type OutboxEffectKind =
-  | "discord_notice"
-  | "http_callback"
-  | "antigravity_dispatch"
-  | "narin_ops_action"
-  | "github_external_pr";
+export type OutboxEffectKind = "discord_notice" | "http_callback" | "antigravity_dispatch" | "narin_ops_action" | "github_external_pr";
+
+export function stageNoticeOutbox(
+  db: DatabaseSync,
+  input: { readonly outboxId: string; readonly taskId: string | null; readonly execId: string | null; readonly idempotencyKey: string; readonly effectKind: "discord_notice" | "http_callback"; readonly targetChannel: string; readonly payloadJson: string; readonly nowMs: number }
+): void {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(
+      "INSERT INTO outbox_effects (outbox_id, exec_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, external_ack_at, created_at, updated_at) " +
+      "VALUES (?, ?, ?, 1, ?, ?, ?, ?, 'PENDING', NULL, ?, ?)"
+    ).run(input.outboxId, input.execId, input.taskId, input.idempotencyKey, input.effectKind, input.targetChannel, input.payloadJson, input.nowMs, input.nowMs);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
 
 export function stageExecutionAndOutbox(
   db: DatabaseSync,
@@ -317,7 +308,7 @@ export function recordOutboxAck(
         "WHERE exec_id = ? AND status = 'RUNNING'"
       ).run(nowMs, outbox.exec_id);
     }
-    if (outbox && opts.completeTask) {
+    if (outbox?.task_id && opts.completeTask) {
       db.prepare(
         "UPDATE tasks SET status = 'COMPLETED', completed_at = COALESCE(completed_at, ?), updated_at = ? " +
         "WHERE task_id = ? AND status = 'RUNNING'"
@@ -337,9 +328,10 @@ export function listUnackedRemoteOutbox(db: DatabaseSync): Array<{
   readonly payload_json: string;
 }> {
   return db.prepare(
-    "SELECT outbox_id, task_id, idempotency_key, payload_json FROM outbox_effects " +
-    "WHERE status = 'PENDING' AND external_ack_at IS NULL AND effect_kind = 'antigravity_dispatch' " +
-    "ORDER BY created_at ASC"
+    "SELECT oe.outbox_id, oe.task_id, oe.idempotency_key, oe.payload_json FROM outbox_effects oe " +
+    "JOIN tasks t ON t.task_id = oe.task_id " +
+    "WHERE oe.status = 'PENDING' AND oe.external_ack_at IS NULL AND oe.effect_kind = 'antigravity_dispatch' " +
+    "AND t.status IN ('RUNNING', 'RECONCILING') ORDER BY oe.created_at ASC"
   ).all() as Array<{
     readonly outbox_id: string;
     readonly task_id: string;
@@ -361,70 +353,58 @@ import type { DatabaseSync } from "node:sqlite";
 export function checkAndRecordLoopBreaker(
   db: DatabaseSync,
   input: {
-    readonly taskId: string;
+    readonly taskId: string | null;
     readonly projectId: string;
     readonly sourceChannel: "cli" | "discord" | "http" | "cron" | "mcp" | "recovery";
     readonly dedupFingerprint: string;
+    readonly priority?: number;
+    readonly limits?: { readonly taskMax: number; readonly taskMs: number; readonly fpMax: number; readonly fpMs: number; readonly globalMax: number };
     readonly nowMs: number;
   }
 ): { readonly allowed: boolean; readonly trippedScope: "task" | "fingerprint" | "global" | null } {
+  const lim = input.limits ?? { taskMax: 5, taskMs: 600_000, fpMax: 5, fpMs: 900_000, globalMax: 20 };
   const windows = [
-    { key: `task:${input.taskId}`, scope: "task" as const, durationMs: 600_000, limit: 5 },
-    { key: `fp:${input.sourceChannel}:${input.dedupFingerprint}:${input.projectId}`, scope: "fingerprint" as const, durationMs: 900_000, limit: 5 },
-    { key: "global:daemon", scope: "global" as const, durationMs: 60_000, limit: 20 }
+    ...(input.taskId ? [{ key: `task:${input.taskId}`, scope: "task" as const, durationMs: lim.taskMs, limit: lim.taskMax }] : []),
+    { key: `fp:${input.sourceChannel}:${input.dedupFingerprint}:${input.projectId}`, scope: "fingerprint" as const, durationMs: lim.fpMs, limit: lim.fpMax },
+    { key: "global:daemon", scope: "global" as const, durationMs: 60_000, limit: lim.globalMax }
   ];
 
   db.exec("BEGIN IMMEDIATE");
   try {
     const updates = windows.map((w) => {
-      const existing = db.prepare(
-        "SELECT window_start_ms, wake_count FROM loop_breaker_windows WHERE window_key = ?"
-      ).get(w.key) as { window_start_ms: number; wake_count: number } | undefined;
+      const existing = db.prepare("SELECT window_start_ms, wake_count FROM loop_breaker_windows WHERE window_key = ?").get(w.key) as { window_start_ms: number; wake_count: number } | undefined;
       const expired = !existing || input.nowMs - existing.window_start_ms >= w.durationMs;
       const nextCount = expired ? 1 : existing.wake_count + 1;
       const windowStart = expired ? input.nowMs : existing.window_start_ms;
-      const tripped = nextCount > w.limit;
-      return { w, windowStart, nextCount, tripped };
+      const exemptP0 = w.scope === "global" && input.priority === 0;
+      return { w, windowStart, nextCount, tripped: !exemptP0 && nextCount > w.limit };
     });
 
     const trippedItem = updates.find((u) => u.tripped);
-    const toPersist = trippedItem && trippedItem.w.scope === "global" ? [trippedItem] : updates;
+    // Do not increment global:daemon when task or fingerprint already rejected the wake (anti-self-DoS).
+    const toPersist = trippedItem ? updates.filter((u) => u.w.scope !== "global" || trippedItem.w.scope === "global") : updates;
     const upsertStmt = db.prepare(
       "INSERT INTO loop_breaker_windows (window_key, scope_type, source_channel, dedup_fingerprint, project_id, task_id, window_start_ms, window_duration_ms, wake_count, tripped_at, updated_at) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
-      "ON CONFLICT(window_key) DO UPDATE SET " +
-      "window_start_ms = excluded.window_start_ms, wake_count = excluded.wake_count, " +
-      "tripped_at = excluded.tripped_at, updated_at = excluded.updated_at"
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(window_key) DO UPDATE SET " +
+      "window_start_ms = excluded.window_start_ms, wake_count = excluded.wake_count, tripped_at = excluded.tripped_at, updated_at = excluded.updated_at"
     );
 
     for (const u of toPersist) {
       upsertStmt.run(
-        u.w.key,
-        u.w.scope,
+        u.w.key, u.w.scope,
         u.w.scope === "fingerprint" ? input.sourceChannel : null,
         u.w.scope === "fingerprint" ? input.dedupFingerprint : null,
         u.w.scope === "global" ? null : input.projectId,
         u.w.scope === "task" ? input.taskId : null,
-        u.windowStart,
-        u.w.durationMs,
-        u.nextCount,
-        u.tripped ? input.nowMs : null,
-        input.nowMs
+        u.windowStart, u.w.durationMs, u.nextCount, u.tripped ? input.nowMs : null, input.nowMs
       );
     }
 
-    if (trippedItem) {
-      if (trippedItem.w.scope === "task" || trippedItem.w.scope === "fingerprint") {
-        db.prepare(
-          "UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = ?, updated_at = ? WHERE task_id = ?"
-        ).run(`LOOP_BREAKER_${trippedItem.w.scope.toUpperCase()}`, input.nowMs, input.taskId);
-      }
-      db.exec("COMMIT");
-      return { allowed: false, trippedScope: trippedItem.w.scope };
+    if (trippedItem && input.taskId && (trippedItem.w.scope === "task" || trippedItem.w.scope === "fingerprint")) {
+      db.prepare("UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = ?, updated_at = ? WHERE task_id = ?").run(`LOOP_BREAKER_${trippedItem.w.scope.toUpperCase()}`, input.nowMs, input.taskId);
     }
-
     db.exec("COMMIT");
-    return { allowed: true, trippedScope: null };
+    return trippedItem ? { allowed: false, trippedScope: trippedItem.w.scope } : { allowed: true, trippedScope: null };
   } catch (err) {
     db.exec("ROLLBACK");
     throw err;
@@ -438,6 +418,7 @@ export function reserveBudgetTokens(
   limits: { readonly tierLimit: number; readonly globalLimit: number },
   nowMs: number
 ): { readonly hourEpoch: number; readonly reservedTokens: number } {
+  if (!Number.isFinite(reqReserved) || reqReserved < 0) throw new Error("ValidationError: reqReserved must be >= 0");
   const hourEpoch = Math.floor(nowMs / 3_600_000);
   const targets = [
     { bucketId: `${tier}:${hourEpoch}`, tierName: tier, limit: limits.tierLimit },
@@ -449,24 +430,17 @@ export function reserveBudgetTokens(
     for (const target of targets) {
       db.prepare(
         "INSERT INTO budget_buckets (bucket_id, tier, hour_epoch, reserved_tokens, actual_tokens, token_limit, request_count, updated_at) " +
-        "VALUES (?, ?, ?, 0, 0, ?, 0, ?) ON CONFLICT(bucket_id) DO NOTHING"
+        "VALUES (?, ?, ?, 0, 0, ?, 0, ?) ON CONFLICT(bucket_id) DO UPDATE SET token_limit = excluded.token_limit"
       ).run(target.bucketId, target.tierName, hourEpoch, target.limit, nowMs);
 
-      const row = db.prepare(
-        "SELECT reserved_tokens, actual_tokens, token_limit FROM budget_buckets WHERE bucket_id = ?"
-      ).get(target.bucketId) as { reserved_tokens: number; actual_tokens: number; token_limit: number };
-
+      const row = db.prepare("SELECT reserved_tokens, actual_tokens, token_limit FROM budget_buckets WHERE bucket_id = ?").get(target.bucketId) as { reserved_tokens: number; actual_tokens: number; token_limit: number };
       if (row.reserved_tokens + row.actual_tokens + reqReserved > row.token_limit) {
         throw new Error(`BudgetExceededError: ${target.bucketId} cap ${row.token_limit} exceeded`);
       }
     }
-
     for (const target of targets) {
-      db.prepare(
-        "UPDATE budget_buckets SET reserved_tokens = reserved_tokens + ?, request_count = request_count + 1, updated_at = ? WHERE bucket_id = ?"
-      ).run(reqReserved, nowMs, target.bucketId);
+      db.prepare("UPDATE budget_buckets SET reserved_tokens = reserved_tokens + ?, request_count = request_count + 1, updated_at = ? WHERE bucket_id = ?").run(reqReserved, nowMs, target.bucketId);
     }
-
     db.exec("COMMIT");
     return { hourEpoch, reservedTokens: reqReserved };
   } catch (err) {

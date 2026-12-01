@@ -9,7 +9,7 @@
 Baseline ideation suggested non-root Docker orchestration, and early mitigations evaluated `docker-socket-proxy`. Red-Team profiling showed `dockerd` + `containerd` + proxy consumes `100–180 MB` RSS (`48–81%` of a `512 MB` VPS), while `docker-socket-proxy` leaks plaintext `Config.Env` secrets across containers.
 
 ## Decision
-Deploy `narin` as a **bare-metal unprivileged `systemd` service** (`User=narin`, `DynamicUser=no`, `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `ProtectKernelLogs=yes`, `ReadWritePaths=/var/lib/narin`, `MemoryHigh=200M`, `MemoryMax=256M`), reading Linux cgroup v2 `memory.events` directly. Where containerization is externally mandated, forbid both raw `/var/run/docker.sock` and `docker-socket-proxy`, routing allowlisted host actions strictly through the `narin-ops` shim (`HostOpsShimPort` over `/run/narin-ops/ops.sock` or `sudo -n`).
+Deploy `narin` as a **bare-metal unprivileged `systemd` service** (`User=narin`, `DynamicUser=no`, `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `ProtectKernelLogs=yes`, `ReadWritePaths=/var/lib/narin -/run/narin-ops/ops.sock`, `MemoryHigh=200M`, `MemoryMax=256M`), reading Linux cgroup v2 `memory.events` directly. Where containerization is externally mandated, forbid both raw `/var/run/docker.sock` and `docker-socket-proxy`, routing allowlisted host actions strictly through the `narin-ops` Unix socket shim (`HostOpsShimPort` over `/run/narin-ops/ops.sock`; `sudo -n` is banned under `NoNewPrivileges=yes`).
 
 ## Consequences
 - **Positive:** Reclaims `100–180 MB` RSS for the `< 1 GB` host budget and eliminates cross-container `Config.Env` credential exposure and arbitrary container restart DoS.

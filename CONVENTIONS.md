@@ -89,7 +89,7 @@ scripts/ # check-licenses.mjs
 ### 3.2 Strict Cross-Slice Dependency DAG Rules
 1. **Downward DAG:** `src/shared/` imports only `node:*` and `zod/v4`. `0N-*/` imports only `shared/index.ts` and `0M-*/index.ts` (`M < N`). Slice `06` `daemon.ts`/`cli.ts` use injected optional loader hooks (zero `07/` specifiers until Slice `07` wires `await import(...)`). `runner.ts` imports strictly `shared/index.ts` + `05/workstation.ts` (never `05/index.ts`); `cli.ts` imports zero `01`–`05`/`node:sqlite`.
 2. **Zero Horizontal/Upward/Deep Imports:** Deep cross-slice imports are banned; upward calls use `src/shared/ports.ts`.
-3. **Single SQLite Ownership (`M1 Invariant #5`):** Only `01/db.ts` (plus isolated workstation ledger or `*.test.ts` temp fixtures) calls `new DatabaseSync(...)` (zero raw secrets in `state.db`).
+3. **Single SQLite Ownership (`M1 Invariant #5`):** Only `01/db.ts` (plus `*.test.ts` temp fixtures) calls `new DatabaseSync(...)` (zero raw secrets in `state.db`; the workstation runner uses an atomic JSON file ledger, never `node:sqlite`).
 4. **Fork Port Isolation (`FORK-1`..`FORK-11`):** [`02a-shared-ports.md` §2](./docs/blueprints/v1.0.0/02a-shared-ports.md#2-srcsharedportsts-typescript-interfaces-fork-1fork-9--runtime-ports) isolates all port contracts (zero vendor LLM SDKs or VPS router sidecars per [`ADR-0025`](./docs/adr/ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md)).
 
 ### 3.3 Optional Pack, Security & Isolation Rules (`AD-10`–`AD-14`, `ADR-0026`–`ADR-0029`)
@@ -114,7 +114,7 @@ scripts/ # check-licenses.mjs
 
 ### 4.2 FTS5 & `/memory` Sync Rules (`M1 Invariant #4`)
 - **Zero SQL Triggers:** `CREATE TRIGGER` on `memory_files` -> `memory_fts` is banned (`6.35x` penalty).
-- **Crash-Safe Order:** Temp file + `fsyncSync` + `closeSync` + `renameSync` before single `BEGIN IMMEDIATE` commit updating `memory_files` (`fts_indexed_hash`) + `memory_fts`. Startup micro-batches cap at **both `<= 25` files AND `<= 512 KB` raw text**, yielding via `setImmediate` ([`04b` §2](./docs/blueprints/v1.0.0/04b-evidence-and-memory-sync.md#2-crash-safe-memory-writer--micro-batch-fts5-indexer-03memory-storets)).
+- **Crash-Safe Order:** Temp file + `fsyncSync` + `closeSync` + `linkSync` (`O_EXCL`) / `renameSync` + `fsyncDirSafe` (skipping `EPERM`/`EINVAL` on `win32`) before single `BEGIN IMMEDIATE` commit updating `memory_files` (`fts_indexed_hash`, `tainted`) + `memory_fts`. Startup micro-batches cap at **both `<= 25` files AND `<= 512 KB` raw text**, yielding via `setImmediate` ([`04b` §2](./docs/blueprints/v1.0.0/04b-evidence-and-memory-sync.md#2-crash-safe-memory-writer--micro-batch-fts5-indexer-03memory-storets)).
 
 ### 4.3 Streaming Child Process & Evidence I/O (`M1 Invariants #1 & #5`)
 - **Banned APIs:** `child_process.exec()`, `execSync()` on unbounded output, and `chunks.push()` RAM buffering are banned.
@@ -125,11 +125,11 @@ scripts/ # check-licenses.mjs
 
 ## 5. Discord, Host Hardening & Memory Conventions
 
-### 5.1 Discord Client Constraints (`FORK-3` Approved)
-Unconfigured `discord.js` is banned (`80–200+ MB` bloat). Use cache-trimmed `oceanic.js` (`collectionLimits = 0`, installed via `--omit=optional`); coalesce `SLEEPING_QUOTA` `INFO` alerts and expose `/about` with the AGPL-3.0 §13 source URL.
+### 5.1 Discord Client & Package Install Constraints (`FORK-3` Approved)
+Unconfigured `discord.js` is banned (`80–200+ MB` bloat). Use cache-trimmed `oceanic.js` (`collectionLimits = 0`, with `.npmrc` `omit=optional`) or `ws` + `discord-api-types` (`ADR-0003`); coalesce `SLEEPING_QUOTA` `INFO` alerts, enforce `allowedUserIds.length >= 1`, and expose `/about` with AGPL-3.0 §13 `sourceUrl`. CI license allowlist permits `MIT`, `ISC`, `0BSD`, `Apache-2.0` (preserving `NOTICE`), `BSD-2-Clause`, `BSD-3-Clause`, `MPL-2.0` (excluding Exhibit B), `GPL-3.0-only`/`GPL-3.0-or-later`, `AGPL-3.0-only`/`AGPL-3.0-or-later`, Public Domain.
 
 ### 5.2 Heap, `systemd` & Cgroup v2 Discipline (`M1 Invariant #3`)
-`ExecStart=/usr/bin/node --max-old-space-size=128 --optimize-for-size /opt/narin/dist/app/daemon.js` (`NODE_OPTIONS` excludes `--optimize-for-size`). `narin.service` sets `User=narin`, `SupplementaryGroups=narin-ops`, `EnvironmentFile=/etc/narin/.env`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `ProtectKernelLogs=yes`, `ReadWritePaths=/var/lib/narin /run/narin-ops`, `MemoryHigh=200M`, `MemoryMax=256M` ([`03c` §1](./docs/blueprints/v1.0.0/03c-systemd-and-narin-ops.md#1-systemd-unit-narinservice--node-24-v8-flag-split)). Inspect cgroup v2 `memory.events`, `Result=oom-kill`, `heartbeat_liveness`, and `CLEAN_SHUTDOWN` (`dmesg` banned).
+`ExecStart=/usr/bin/node --max-old-space-size=128 --optimize-for-size /opt/narin/dist/app/daemon.js` (`NODE_OPTIONS` excludes `--optimize-for-size`). `narin.service` sets `User=narin`, `SupplementaryGroups=narin-ops`, `LoadCredential=ops_ipc_token`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `ProtectKernelLogs=yes`, `ReadWritePaths=/var/lib/narin -/run/narin-ops/ops.sock`, `MemoryHigh=200M`, `MemoryMax=256M`; `narin-ops.service` enforces `MemoryMax=64M` + `30s` idle-exit ([`03c` §1](./docs/blueprints/v1.0.0/03c-systemd-and-narin-ops.md#1-systemd-unit-narinservice--node-24-v8-flag-split)). Inspect cgroup v2 `memory.events`, `Result=oom-kill`, `heartbeat_liveness`, and `CLEAN_SHUTDOWN` (`dmesg` banned).
 
 ---
 
@@ -189,7 +189,7 @@ Aligned 1:1 with [`ADR-0024`](./docs/adr/ADR-0024-documentation-scalability-and-
 - **Versioned Blueprints (`docs/blueprints/v1.0.0/*.md`):** `<= 550` lines and `<= 28,672` B each (`01-database-schema.md` kept atomic for DDL); slice consumption routes via [`docs/blueprints/README.md` §2](./docs/blueprints/README.md#2-v100-slice-0107-reading-matrix) (`2–4` files/slice).
 
 ### 8.2 Versioned Blueprints, Research Freeze, Ledger Compaction & RFC Lifecycle
-- `docs/blueprints/` separates `v1.0.0/` (frozen baseline + controlled [`ADR-0028`](./docs/adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md) & security errata) from reserved `v1.1.0/` and `DRAFT / NON-BINDING` `v1.2.0/`.
+- `docs/blueprints/` separates `v1.0.0/` (audited pre-code baseline; once each slice ships in `src/`, `src/` is the single source of truth for signatures/schemas—no manual blueprint drift tracking) from reserved `v1.1.0/` and `DRAFT` contract-intent `v1.2.0/` (zero speculative future pseudo-code before opening a release).
 - `docs/research/rounds/<round>/` freezes completed rounds (`r1-r2/` and `r5/` immutable, `< 40,960` B). [`DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) compacts resolved `AD-*`/`FORK-*` rows into 1-line ADR links (preserving `Rejected Alternatives`), leaving pending `FORK-12+` expanded until ADR sign-off.
 - [`TASK_BOARD.md`](./TASK_BOARD.md) retains granular slice rows strictly for the active release (`v1.0.0`) plus deferred stubs (`v1.1.0`/`v1.2.0`), compacting completed releases into 1 summary row upon `COMPLETE` sign-off.
 - [`docs/adr/README.md`](./docs/adr/README.md) keeps `ADR-0001`–`ADR-0030` (`ADR-0031+` next) flat while `<= 45` ADRs and `<= 60` NE lines; above either threshold, split into `Active (by Domain)` vs. `Superseded & Conditional` (`<= 100` NE), archiving `> 85` active ADRs into `docs/adr/archive-0001-0050.md`.

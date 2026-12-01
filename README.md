@@ -13,7 +13,7 @@
 - **Core vs. Optional `ToolPackPort`:** Persistent `stdio` MCP sidecars are banned on the VPS. Optional capabilities (`packs.web`, `packs.github`, `packs.ops_deploy`, `ui.dashboard`) lazy-load in-process via `await import(...)` (`0 MB` idle RSS when disabled).
 - **Companion Setup & Micro-UI:** Ephemeral `@clack/prompts` CLI wizard (`narin init` / `narin setup`, `0 MB` daemon RSS) plus optional `<= 150 KB` static vanilla HTML/CSS/JS read-only SSE micro-UI bound strictly to `127.0.0.1` / Tailscale Serve, with EN/VI guides isolated under `guides/{en,vi}/` and `assets/*/i18n/{en,vi}.json`.
 - **Security & Blast-Radius Controls:** 3-tier OS privilege separation (`narin`, 6-command `narin-ops.socket` daemon, `app-<name>`), OCI IMDSv2-only + `nftables` egress SSRF blocking + `src/shared/ssrf.ts` IP pinning, monotonic `tasks.tainted_context` quarantine, `operator_admin` auth separation, and human `/approve` gates for `Rolling Precedents`, production deployment promotion, and external GitHub PRs.
-- **GNU AGPL-3.0 §13 Remote Network Compliance:** Remote users receive Corresponding Source links via `GET /source` on the HTTP listener, `sourceUrl` metadata in MCP responses, and `/about` in Discord/CLI adapters. CI enforces an explicit dependency license allowlist (`MIT`, `ISC`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MPL-2.0`, `GPL-3.0`, `AGPL-3.0`, Public Domain).
+- **GNU AGPL-3.0 §13 Remote Network Compliance:** Remote users receive Corresponding Source links via `GET /source` (`Link: <url>; rel="source"` on `/api/*` and `/mcp`), MCP `sourceUrl`, and `/about` in Discord/CLI adapters. CI enforces an explicit dependency license allowlist (`MIT`, `ISC`, `0BSD`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MPL-2.0` excluding Exhibit B, `GPL-3.0-only`/`GPL-3.0-or-later`, `AGPL-3.0-only`/`AGPL-3.0-or-later`, Public Domain).
 
 ---
 
@@ -24,7 +24,7 @@
 | [`./AGENTS.md`](./AGENTS.md) | `LIVE GOVERNANCE` | Phase-aware engineering governance, skill precedence, autonomous proposals, and fork protocol |
 | [`./ARCHITECTURE.md`](./ARCHITECTURE.md) | `LIVE SPEC` | Target topology, 9-state task machine, recovery gate, data flows, and security boundaries |
 | [`./CONVENTIONS.md`](./CONVENTIONS.md) | `LIVE SPEC` | Node 24/TS/ESM, `Zod v4`, slice DAG, SQLite/I/O, testing, doc budgets, and skill precedence |
-| [`./TASK_BOARD.md`](./TASK_BOARD.md) | `LIVE INDEX` | Active `v1.0.0` slice index (`01`–`07`), `v1.1.0` stubs, resolved forks, and exit gates |
+| [`./TASK_BOARD.md`](./TASK_BOARD.md) | `LIVE INDEX` | Active `v1.0.0` slice index (`01`–`07`), `v1.1.0`/`v1.2.0` stubs, resolved forks, and exit gates |
 | [`./docs/roadmap/README.md`](./docs/roadmap/README.md) | `LIVE ROADMAP` | Versioned execution roadmaps ([`v1.0.0/`](./docs/roadmap/v1.0.0/README.md) active; [`v1.1.0/`](./docs/roadmap/v1.1.0/README.md) & [`v1.2.0/`](./docs/roadmap/v1.2.0/README.md) deferred) |
 | [`./docs/adr/README.md`](./docs/adr/README.md) | `IMMUTABLE REGISTRY` | Accepted Architecture Decision Records (`ADR-0001`–`ADR-0030`; new ADRs start at `ADR-0031`) |
 | [`./docs/catalogs/README.md`](./docs/catalogs/README.md) | `LIVE CATALOG` | Ecosystem MCP, search provider, and skill evaluations ([`MCP_AND_SKILLS_CATALOG.md`](./docs/catalogs/MCP_AND_SKILLS_CATALOG.md)) |
@@ -33,8 +33,8 @@
 | [`./docs/research/README.md`](./docs/research/README.md) | `LIVE RESEARCH HUB` | Entry point for exploratory research governance, RFC routing, and frozen round archives |
 | [`./docs/research/PLAYBOOK.md`](./docs/research/PLAYBOOK.md) | `LIVE PLAYBOOK` | Reusable 4-sub-phase `/teamwork` research & Red-Team workflow for `v1.2+` / `v2` rounds |
 | [`./docs/research/DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) | `LIVE LEDGER` | Compact 1-line index of resolved `AD-1`–`AD-16` / `FORK-1`–`FORK-11` and pending `FORK-12+` slots |
-| [`./docs/blueprints/README.md`](./docs/blueprints/README.md) | `FROZEN v1.0.0` | `v1.0.0/` baseline contracts, reserved `v1.1.0/`, and `DRAFT / NON-BINDING` `v1.2.0/` |
-| [`./docs/research/rounds/r1-r2/README.md`](./docs/research/rounds/r1-r2/README.md) | `FROZEN ARCHIVE` | Historical Round 1–2 research & Red-Team dossiers — read-only provenance; do not append |
+| [`./docs/blueprints/README.md`](./docs/blueprints/README.md) | `FROZEN v1.0.0` | `v1.0.0/` audited contracts, reserved `v1.1.0/`, and `DRAFT` contract-intent `v1.2.0/` |
+| [`./docs/research/rounds/r1-r2/README.md`](./docs/research/rounds/r1-r2/README.md) | `FROZEN ARCHIVE` | Historical Round 1–2 & [`r5`](./docs/research/rounds/r5/README.md) research & Red-Team dossiers — read-only provenance |
 
 ---
 

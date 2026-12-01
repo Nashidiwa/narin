@@ -3,7 +3,7 @@
 > **Status:** `Accepted`  
 > **Date:** `2026-11-28`  
 > **Source ID:** `AD-8` ([`DECISION_FORKS.md`](../research/DECISION_FORKS.md))  
-> **Related:** [`r1-red-team-report.md`](../research/rounds/r1-r2/r1-red-team-report.md#domain-5-quota-telemetry-skew-sleepingquota-thundering-herd--crash-recovery-idempotency) §RT-5.1–§RT-5.2 ([`§RT-6.1`](../research/rounds/r1-r2/r1-red-team-report.md#critical-rt-61--tmpevidence-ram-exhaustion-reboot-wipe--non-root-dmesg-eperm)), [`04a-boot-recovery-outbox-breakers.md`](../blueprints/v1.0.0/04a-boot-recovery-outbox-breakers.md), [`04c-router-council-and-quota.md`](../blueprints/v1.0.0/04c-router-council-and-quota.md#2-quota-pool-rotation--single-slot-limit-1-sleepingquota-wakeup) §2
+> **Related:** [`r1-red-team-report.md`](../research/rounds/r1-r2/r1-red-team-report.md#domain-5-quota-telemetry-skew-sleeping_quota-thundering-herd--crash-recovery-idempotency) §RT-5.1–§RT-5.2 ([`§RT-6.1`](../research/rounds/r1-r2/r1-red-team-report.md#critical-rt-61--tmpevidence-ram-exhaustion-reboot-wipe--non-root-dmesg-eperm)), [`04a-boot-recovery-outbox-breakers.md`](../blueprints/v1.0.0/04a-boot-recovery-outbox-breakers.md), [`04c-router-council-and-quota.md`](../blueprints/v1.0.0/04c-router-council-and-quota.md#2-quota-pool-rotation--single-slot-limit-1-sleeping_quota-wakeup) §2
 
 ## Context
 Workstation clock skew causes premature quota wakeups, waking multiple `SLEEPING_QUOTA` tasks concurrently causes thundering-herd re-exhaustion, unprivileged `dmesg` fails with `EPERM`, and blocking LLM recovery on boot can create infinite crash loops.

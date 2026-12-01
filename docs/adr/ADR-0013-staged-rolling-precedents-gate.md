@@ -3,7 +3,7 @@
 > **Status:** `Accepted` *(User-Approved `FORK-4` Option A)*  
 > **Date:** `2026-11-28`  
 > **Source ID:** `FORK-4` ([`DECISION_FORKS.md`](../research/DECISION_FORKS.md))  
-> **Related:** [`r1-red-team-report.md`](../research/rounds/r1-r2/r1-red-team-report.md#critical-rt-23--md-vs-statedb-split-brain--rolling-precedents-prompt-poisoning) §RT-2.3, [`01-database-schema.md`](../blueprints/v1.0.0/01-database-schema.md), [`03a-frontmatter-and-governance.md`](../blueprints/v1.0.0/03a-frontmatter-and-governance.md#24-principlesmd--staged-proposedprecedents-fork-4-default) §2.4, [`04c-router-council-and-quota.md`](../blueprints/v1.0.0/04c-router-council-and-quota.md#1-hybrid-router-escalateturn-conflict-council--exception-auditor) §1
+> **Related:** [`r1-red-team-report.md`](../research/rounds/r1-r2/r1-red-team-report.md#critical-rt-23--md-vs-statedb-split-brain--rolling-precedents-prompt-poisoning) §RT-2.3, [`01-database-schema.md`](../blueprints/v1.0.0/01-database-schema.md), [`03a-frontmatter-and-governance.md`](../blueprints/v1.0.0/03a-frontmatter-and-governance.md#24-principlesmd--staged-proposed_precedents-fork-4-default) §2.4, [`04c-router-council-and-quota.md`](../blueprints/v1.0.0/04c-router-council-and-quota.md#1-hybrid-router-escalate_turn-conflict-council--exception-auditor) §1
 
 ## Context
 Allowing autonomous LLM turns to append directly to `principles.md` (`Rolling Precedents`) risks persisting prompt injections across restarts, evicting critical safety rules at line 71, and creating Git merge conflicts (`<<<<<<<`).

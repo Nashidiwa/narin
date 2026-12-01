@@ -12,9 +12,11 @@ All Markdown files under `/agents`, `/playbooks`, `/memory`, and `principles.md`
 import { z } from "zod/v4";
 
 const KEBAB_ID_PATTERN = new RegExp("^[a-z0-9][a-z0-9-]{1,63}$");
-const UTC_ISO_PATTERN = new RegExp("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{3})?Z$");
-const MEMORY_TAG_PATTERN = new RegExp("^(project|topic|severity):[a-z0-9_-]+$");
+const UTC_ISO_PATTERN = new RegExp("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$");
+const MEMORY_TAG_PATTERN = new RegExp("^(project|topic|severity):[a-z0-9_-]{1,54}$");
+// Runtime validator checks configured NarinConfig.evidenceDir prefix; template regex reflects default path.
 const EVIDENCE_PATH_PATTERN = new RegExp("^/var/lib/narin/evidence/[a-zA-Z0-9._-]+\\.log$");
+const SINGLE_LINE_RULE_PATTERN = new RegExp("^[^#\\r\\n][^\\r\\n]{9,239}$");
 
 const MEMORY_ID_PATTERN = new RegExp("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$");
 
@@ -73,7 +75,7 @@ export const ProposedPrecedentSchema = z.object({
   proposal_id: z.string().min(1).max(64),
   source_task_id: z.string().min(1).nullable(),
   source_exec_id: z.string().min(1).nullable(),
-  rule_text: z.string().min(10).max(240),
+  rule_text: z.string().regex(SINGLE_LINE_RULE_PATTERN),
   rationale: z.string().min(10).max(400),
   status: z.enum(["PENDING", "APPROVED", "REJECTED"]),
   decided_by: z.string().min(1).nullable(),
@@ -81,10 +83,16 @@ export const ProposedPrecedentSchema = z.object({
   created_at: z.int().min(0)
 }).meta({ id: "ProposedPrecedent", title: "Staged Rolling Precedent" });
 
+export const PrinciplesDocSchema = z.object({
+  coreRulesLines: z.array(z.string().min(1)).min(1),
+  rollingPrecedentsLines: z.array(z.string().min(1)).max(70)
+}).meta({ id: "PrinciplesDoc", title: "principles.md Structure" });
+
 export type AgentFrontmatter = z.infer<typeof AgentFrontmatterSchema>;
 export type PlaybookFrontmatter = z.infer<typeof PlaybookFrontmatterSchema>;
 export type MemoryFrontmatter = z.infer<typeof MemoryFrontmatterSchema>;
 export type ProposedPrecedent = z.infer<typeof ProposedPrecedentSchema>;
+export type PrinciplesDoc = z.infer<typeof PrinciplesDocSchema>;
 ```
 
 ---
@@ -94,7 +102,7 @@ export type ProposedPrecedent = z.infer<typeof ProposedPrecedentSchema>;
 ### 2.1 `/agents/*.md` Template & Sync Invariants
 
 - **Read-Only Tool Lock on `fast`:** `AgentFrontmatterSchema.superRefine` and `04/tool-registry.ts` restrict `default_tier === "fast"` agents exclusively to `search_memory`, `get_status`, `propose_dispatch`, and `escalate_turn`. State-mutating or Antigravity dispatch tools are rejected at parse time and excluded from tool compilation.
-- **Deletion & Corruption Safety (`03/git-sync.ts`):** Setting `enabled: false` or removing `/agents/<id>.md` updates `agents_registry.status = 'disabled'` instead of `DELETE`, preserving foreign keys on `tasks` and `executions`. Invalid YAML/Zod fails the file sync, retains `agents_registry.last_good_json`, and emits a `CRITICAL` alert.
+- **Deletion & Corruption Safety (`03/git-sync.ts`):** Requires `/agents/<id>.md` filename stem to match frontmatter `id`. Setting `enabled: false` or removing `/agents/<id>.md` updates `agents_registry.status = 'disabled'` instead of `DELETE`, preserving foreign keys. Invalid YAML/Zod retains `agents_registry.last_good_json` (without marking `disabled`) and emits `CRITICAL`.
 
 Copy-ready `/agents/liaison.md`:
 
@@ -108,6 +116,7 @@ allowed_tools:
   - search_memory
   - get_status
   - propose_dispatch
+  - escalate_turn
 triggers:
   - discord_mention
   - http_command
@@ -185,8 +194,8 @@ Workstation runner established epoch 4 over `/bridge/ws` and verified local work
 
 ### 2.4 `principles.md` & Staged `proposed_precedents` (`FORK-4` Default)
 
-- **Partitioning & Mutability:** `principles.md` contains strictly `## Core Rules` (20–30 lines, human-only immutable via Git) and `## Rolling Precedents` (capped at `<= 70` non-empty lines).
-- **Staged Governance Gate (`FORK-4`):** Autonomous runtime writes to `principles.md` are banned. Agents and auditors stage candidate rules in SQLite `proposed_precedents` (`status = 'PENDING'`). Only human `/approve precedent <id>` or `POST /api/precedents/:id/approve` appends the bullet under `## Rolling Precedents`, prunes oldest bullets past the 70-line section cap, leaves `## Core Rules` byte-identical, writes via temp-file + `fsyncSync` + `renameSync`, and updates `proposed_precedents.status = 'APPROVED'`.
+- **Partitioning & Mutability:** `principles.md` contains strictly `## Core Rules` (10–30 lines, human-only immutable via Git) and `## Rolling Precedents` (capped at `<= 70` non-empty lines).
+- **Staged Governance Gate (`FORK-4`):** Autonomous runtime writes to `principles.md` are banned. Agents and auditors stage single-line proposals in SQLite `proposed_precedents` (`status = 'PENDING'`). Only human `/approve precedent <id>` or `POST /api/precedents/:id/approve` (rejecting non-`PENDING` rows and deduplicating existing bullets for crash idempotency) appends the bullet under `## Rolling Precedents`, prunes oldest bullets past the 70-line cap, leaves `## Core Rules` byte-identical, writes via temp-file + `fsyncSync` + `renameSync`, and updates `proposed_precedents.status = 'APPROVED'`.
 
 Copy-ready `principles.md` template:
 

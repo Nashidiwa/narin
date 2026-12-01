@@ -24,7 +24,7 @@
    - `quota-pool.ts`: Migrate VPS `QuotaPoolManager` onto injected `QuotaLedgerPort` filtering `account_kind = 'cli_profile'`, scoping `tasks.sleep_scope_key` & `'quota_sleep_alert_active:' || sleepScopeKey`, enforcing `quota_group_id` cooldowns and `min_wake_interval_ms` jittered pacing across `00:00 UTC` / midnight PT resets.
 2. **Setup Wizard & Read-Only SSE Telemetry (`07-optional-packs-setup-ui/`):**
    - `setup-wizard.ts` (`07/setup.ts`): Add ephemeral `@clack/prompts` onboarding for direct `.env` provider `secret_ref` keys (`FORK-11`), optional OpenRouter credits + opt-in `public_ok` `:free` toggle (`FORK-10`), and workstation harness selection (outputting `0600` `.env` placeholders, never writing literal keys into `narin.yaml`).
-   - `dashboard-ui.ts` + `assets/dashboard/i18n/{en,vi}.json`: Surface read-only `quota_windows` (`RPM`/`TPM`/`RPD`/`credits_microusd`) and `account_kind` cooldown state over existing SSE within the `<= 150 KB` asset budget.
+   - `dashboard-ui.ts` + `assets/dashboard/i18n/{en,vi}.json`: Surface read-only `quota_windows` (`RPM`/`TPM`/`RPD`/`credits_microusd`) and `account_kind` cooldown state over existing SSE within the static UI bundle budget (`<= 150 KB` read-only shell / `< 200 KB` with `v1.1.0` interactive liaison).
 
 ---
 
@@ -37,4 +37,4 @@
 2. **Deterministic & Adversarial Test Assertions:**
    - **Multi-CLI Dispatch & Import Isolation:** Verify `runner.ts` dispatches mocked `agy`, `claude_code`, `codex`, and `gemini_cli` runs in isolated worktrees while retaining zero imports from Slices `01`–`04` or `node:sqlite`.
    - **Cross-Chunk Secret Scrubbing:** Inject a split secret token across a `4096`-byte boundary in child `stdout` and in `QuotaExhaustedFrame.error_code`; assert zero secret bytes appear in emitted `JOB_RESULT` or `QUOTA_EXHAUSTED` frames.
-   - **Sleep-Scope Isolation & Pacing:** Exhaust `api_key` pool while `cli_profile` remains `READY`; assert `SLEEPING_QUOTA` wakeup wakes strictly matching `sleep_scope_key` tasks paced by `min_wake_interval_ms`, and `07/dashboard-ui.ts` static bundle stays `<= 150 KB`.
+   - **Sleep-Scope Isolation & Pacing:** Exhaust `api_key` pool while `cli_profile` remains `READY`; assert `SLEEPING_QUOTA` wakeup wakes strictly matching `sleep_scope_key` tasks paced by `min_wake_interval_ms`, and `07/dashboard-ui.ts` static bundle stays within budget (`<= 150 KB` read-only / `< 200 KB` w/ `v1.1.0`).
