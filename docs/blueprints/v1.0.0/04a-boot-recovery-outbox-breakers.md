@@ -1,6 +1,6 @@
 # Blueprint 04a — Boot Crash Recovery Gate, Transactional Outbox & Circuit Breakers
 
-> **Provenance:** Split from legacy `Blueprint 04` (§1, §2, §6) into frozen `v1.0.0` baseline ([`./README.md`](./README.md)). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../roadmap/v1.0.0/02-guardrails-and-recovery.md`](../../roadmap/v1.0.0/02-guardrails-and-recovery.md), and [`./01-database-schema.md`](./01-database-schema.md). Exports shared helpers `stageExecutionAndOutbox` and `recordOutboxAck` referenced by [`./04d-taint-and-prod-deploy.md`](./04d-taint-and-prod-deploy.md) and [`./04e-github-external-pr-gate.md`](./04e-github-external-pr-gate.md).
+> **Provenance:** Split from legacy `Blueprint 04` (§1, §2, §6) into `v1.0.0` baseline ([`./README.md`](./README.md)), amended additively per [`ADR-0028`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../roadmap/v1.0.0/02-guardrails-and-recovery.md`](../../roadmap/v1.0.0/02-guardrails-and-recovery.md), [`../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md), and [`./01-database-schema.md`](./01-database-schema.md). Exports shared helpers `stageExecutionAndOutbox` and `recordOutboxAck` referenced by [`./04d-taint-and-prod-deploy.md`](./04d-taint-and-prod-deploy.md) and [`./04e-github-external-pr-gate.md`](./04e-github-external-pr-gate.md).
 
 ---
 
@@ -312,6 +312,8 @@ export function listUnackedRemoteOutbox(db: DatabaseSync): Array<{
 
 ## 3. Hierarchical Loop Breaker & Pre-Call Budget Breaker (`02-guardrails-and-recovery`)
 
+> **Internal Quota Exemption (`ADR-0028`):** `checkAndRecordLoopBreaker` gates external ingress and boot recovery wakes only; internal `QUOTA_ROTATE_NEXT_ACCOUNT` and `QUOTA_SINGLE_SLOT_WAKEUP` re-dispatches (`04c`) bypass all three scopes (`task`, `fingerprint`, `global`).
+
 ```ts
 import type { DatabaseSync } from "node:sqlite";
 
@@ -432,9 +434,15 @@ export function reconcileBudgetTokens(
   hourEpoch: number,
   reservedTokens: number,
   actualTokens: number | null,
-  nowMs: number
+  nowMs: number,
+  outcome: "completed" | "aborted_pre_response" = "completed"
 ): void {
-  const finalCharge = actualTokens === null ? reservedTokens : Math.max(0, actualTokens);
+  const finalCharge =
+    actualTokens !== null
+      ? Math.max(0, actualTokens)
+      : outcome === "aborted_pre_response"
+        ? 0
+        : reservedTokens;
   const bucketIds = [`${tier}:${hourEpoch}`, `global:${hourEpoch}`];
 
   db.exec("BEGIN IMMEDIATE");

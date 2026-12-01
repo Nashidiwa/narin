@@ -31,7 +31,7 @@
 2. **Slice `04` Modules (`src/slices/04-llm-gateway-and-council/` — 8 modules + co-located tests):**
    - `llm-client.ts` (+ `llm-client.test.ts`): Abort-safe external LLM HTTP client wrapping `LlmTransportPort`:
      - Calls `BudgetBreaker.reserveTokens()` inside `BEGIN IMMEDIATE` prior to HTTP dispatch (`reserved = estimated_prompt_tokens + max_tokens`).
-     - Reconciles `reserved` against actual `input_tokens + output_tokens` on completion; aborted or timed-out streams lacking usage metadata retain the conservative `reserved` charge.
+     - Reconciles `reserved` against actual `input_tokens + output_tokens` on completion, passing `outcome: "aborted_pre_response"` (`0` charge) on pre-response transport failures (`ADR-0028` / `04a:437`) while retaining `reserved` on completed streams lacking usage metadata; propagates synthesized `call_id?` and `provider_meta?` (`02a`).
      - Validates structured LLM responses via `Zod v4` `.safeParse()`; parse failure consumes turn budget and returns typed error without coercing `any`.
    - `tool-registry.ts` (+ `tool-registry.test.ts`): Capability-aware tool compiler generating JSON Schemas via `z.toJSONSchema()` with `.describe()` and `.meta()`:
      - Enforces the **`fast` Capability Lock** for Liaison `fast` turns: compiles strictly read-only tools (`search_memory`, `get_status`, `propose_dispatch`), excludes all state-mutating and Antigravity dispatch tools from tool schemas, and rejects hallucinated restricted tool calls at runtime.
@@ -41,7 +41,7 @@
      - Verifies `agents_registry.status === 'active'` and `LoopBreaker` clearance before inserting `tasks` (`status = 'QUEUED'`, `escalation_count = 0`, `llm_turn_count = 0`, `recovery_attempts = 0`).
    - `turn-runner.ts` (+ `turn-runner.test.ts`): Single-turn execution coordinator:
      - Checks `tasks.llm_turn_count < 4` and `agents_registry.status === 'active'` (breach or `disabled` mid-run transitions `-> QUARANTINED_MANUAL`).
-     - Acquires slot, creates `executions` (`RUNNING`, `idempotency_key = "${exec_id}:${step}"`), invokes `LlmClient` + `ToolRegistry`, dispatches remote Antigravity work via `WorkerBridgePort` + `OutboxDispatcher`, and runs the deterministic **Evidence Gate** (`EvidenceStore.verifyEvidenceHeader()`) before allowing `RUNNING -> COMPLETED`.
+     - Acquires slot, creates `executions` (`RUNNING`, `idempotency_key = "${exec_id}:${step}"`), forwards `tainted_context` and `privacy_tier` into `LlmCompletionRequest` (`ADR-0028` / `04d`), invokes `LlmClient` + `ToolRegistry`, dispatches remote Antigravity work via `WorkerBridgePort` + `OutboxDispatcher`, and runs the deterministic **Evidence Gate** (`EvidenceStore.verifyEvidenceHeader()`) before allowing `RUNNING -> COMPLETED`.
    - `escalation.ts` (+ `escalation.test.ts`): `escalate_turn(reason, target_tier="heavy")` handler enforcing dual independent locks:
      - In-memory per-turn lock (`already_escalated = true`), and
      - Persistent SQLite lock on `tasks` (`escalation_count` with `max_escalations = 1`, `llm_turn_count` with `max_llm_turns_per_task = 4`; reaching `4` turns without terminal state transitions `-> QUARANTINED_MANUAL`).

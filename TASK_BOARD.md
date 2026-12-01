@@ -12,8 +12,8 @@
 | **M2** | Target Architecture & Engineering Conventions | [`./ARCHITECTURE.md`](./ARCHITECTURE.md), [`./CONVENTIONS.md`](./CONVENTIONS.md) | `COMPLETE` |
 | **M3** | Sequential `v1.0.0` & `v1.1.0` Roadmaps & Milestone Index | [`./TASK_BOARD.md`](./TASK_BOARD.md), [`./docs/roadmap/README.md`](./docs/roadmap/README.md), [`./docs/roadmap/v1.0.0/README.md`](./docs/roadmap/v1.0.0/README.md), [Slices `01`–`07` Index](#2-v100-implementation-milestone-index-slices-0107) | `COMPLETE` |
 | **M4** | Versioned Interface Contracts, DDL & Recovery Blueprints | [`./docs/blueprints/README.md`](./docs/blueprints/README.md), [`./docs/blueprints/v1.0.0/README.md`](./docs/blueprints/v1.0.0/README.md), [`./docs/blueprints/v1.1.0/README.md`](./docs/blueprints/v1.1.0/README.md) | `COMPLETE` |
-| **ADRs** | Immutable Architecture Decision Records (`ADR-0001`–`ADR-0024`) | [`./docs/adr/README.md`](./docs/adr/README.md), [`./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md`](./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md) | `COMPLETE` |
-| **Ecosystem Catalog** | Open-Source MCPs, `ToolPackPort` & Agent Skills (`AGPL-3.0 §13`) | [`./docs/catalogs/README.md`](./docs/catalogs/README.md), [`./docs/catalogs/MCP_AND_SKILLS_CATALOG.md`](./docs/catalogs/MCP_AND_SKILLS_CATALOG.md) | `COMPLETE` |
+| **ADRs** | Immutable Architecture Decision Records (`ADR-0001`–`ADR-0030`) | [`./docs/adr/README.md`](./docs/adr/README.md), [`./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md`](./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md) | `COMPLETE` |
+| **Ecosystem Catalog** | Open-Source MCPs, LLM Providers/Harnesses & Skills (`AGPL-3.0 §13`) | [`./docs/catalogs/README.md`](./docs/catalogs/README.md), [`./docs/catalogs/MCP_AND_SKILLS_CATALOG.md`](./docs/catalogs/MCP_AND_SKILLS_CATALOG.md) | `COMPLETE` |
 | **Prod Ops & Security** | 3-Tier OS Separation, `narin-ops`, IMDSv2/SSRF & GitHub Guardrails | [`./docs/ops/README.md`](./docs/ops/README.md), [`./docs/ops/PROD_VPS_AND_GITHUB_SECURITY.md`](./docs/ops/PROD_VPS_AND_GITHUB_SECURITY.md) | `COMPLETE` |
 | **RFCs & Docs Governance** | `v1.1+`/`v2` Proposal Lifecycle, Size Budgets & Split Triggers | [`./docs/rfcs/README.md`](./docs/rfcs/README.md), [`./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md`](./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md), [`./CONVENTIONS.md` §8](./CONVENTIONS.md#8-documentation-scalability-size-budgets--split-thresholds) | `COMPLETE` |
 
@@ -37,20 +37,23 @@ Execution proceeds strictly sequentially along the acyclic downward DAG (`shared
 
 ---
 
-## 3. `v1.1.0` Deferred Milestone Index (Slices `01`–`02`)
+## 3. Deferred Milestone Indexes (`v1.1.0` & `v1.2.0` `RFC-0001`)
 
-Capabilities intentionally deferred beyond `v1.0.0` are indexed in [`./docs/roadmap/v1.1.0/README.md`](./docs/roadmap/v1.1.0/README.md) and ordered below:
+Capabilities deferred beyond `v1.0.0` are indexed in [`./docs/roadmap/v1.1.0/README.md`](./docs/roadmap/v1.1.0/README.md) & [`./docs/roadmap/v1.2.0/README.md`](./docs/roadmap/v1.2.0/README.md):
 
-| Order / Slice | Roadmap Spec | Target Components | Storage Footprint | Prerequisites (DAG) | Status |
+| Release / Slice | Roadmap Spec | Target Components | Storage Footprint | Prerequisites | Status |
 |---|---|---|---|---|---|
-| **01** | [`01-workstation-playwright-e2e.md`](./docs/roadmap/v1.1.0/01-workstation-playwright-e2e.md) | Workstation `@playwright/mcp` E2E offload (`workstation.packs.playwright`, `workstation_e2e_v1_1_0`) | `0` VPS tables (workstation worktree + `<= 2 MB` bounded evidence pointer) | `v1.0.0` Slices `01`–`07` | `DEFERRED` (`v1.1.0`) |
-| **02** | [`02-interactive-web-liaison.md`](./docs/roadmap/v1.1.0/02-interactive-web-liaison.md) | Authenticated Interactive Web Liaison (Caddy+TLS/Tailscale, anti-CSRF, web chat & `/approve`) + optional DuckDuckGo dev adapter | Reuses `outbox_effects`, `tasks`, `proposed_precedents` | `v1.0.0` Slices `01`–`07` & `v1.1.0` Slice `01` | `DEFERRED` (`FORK-9` Option A) |
+| **`v1.1.0` / 01** | [`01-workstation-playwright-e2e.md`](./docs/roadmap/v1.1.0/01-workstation-playwright-e2e.md) | Workstation `@playwright/mcp` E2E (`workstation.packs.playwright`) | `0` VPS tables (`<= 2 MB` pointer) | `v1.0.0` (`01`–`07`) | `DEFERRED` (`v1.1.0`) |
+| **`v1.1.0` / 02** | [`02-interactive-web-liaison.md`](./docs/roadmap/v1.1.0/02-interactive-web-liaison.md) | Interactive Web Liaison (TLS, anti-CSRF, chat & `/approve`) + dev search | Reuses `outbox_effects`/`tasks` | `v1.0.0`, `v1.1.0` `01` | `DEFERRED` (`FORK-9`) |
+| **`v1.2.0` / 01** | [`01-quota-ledger-ssrf-and-migration.md`](./docs/roadmap/v1.2.0/01-quota-ledger-ssrf-and-migration.md) | `src/shared/ssrf.ts`, `QuotaLedgerPort`, `user_version = 2`, env allowlist | `quota_windows`, `sleep_scope_key` | `v1.0.0`, `v1.1.0` | `DEFERRED` (`RFC-0001`) |
+| **`v1.2.0` / 02** | [`02-multi-provider-router-and-compaction.md`](./docs/roadmap/v1.2.0/02-multi-provider-router-and-compaction.md) | `04/providers/` (`schema-normalizer`, OpenRouter), `TypedLlmError`, Stage-0.5 | Uses `QuotaLedgerPort` (`0` new) | `v1.2.0` `01` | `DEFERRED` (`FORK-10`/`11`) |
+| **`v1.2.0` / 03** | [`03-workstation-multi-cli-and-setup.md`](./docs/roadmap/v1.2.0/03-workstation-multi-cli-and-setup.md) | `CliHarnessAdapter` (`agy`/`claude_code`/`codex`/`gemini_cli`), scrubbing, UI | Uses `QuotaLedgerPort` (`0` new) | `v1.2.0` `01`–`02` | `DEFERRED` (`RFC-0001`) |
 
 ---
 
-## 4. Approved Architectural Forks (`FORK-1`..`FORK-9`)
+## 4. Approved Architectural Forks (`FORK-1`..`FORK-11`)
 
-All Round 1 and Round 2 architectural forks are resolved (`0` pending forks). Port interfaces in [`02a-shared-ports.md`](./docs/blueprints/v1.0.0/02a-shared-ports.md#2-srcsharedportsts-typescript-interfaces-fork-1fork-9--runtime-ports) §2 isolate every selection cleanly:
+All Round 1–2 (`FORK-1`–`FORK-9`) and Round 5 (`FORK-10`–`FORK-11`) forks are resolved (`0` pending). Port interfaces in [`02a-shared-ports.md`](./docs/blueprints/v1.0.0/02a-shared-ports.md#2-srcsharedportsts-typescript-interfaces-fork-1fork-9--runtime-ports) §2 & [`RFC-0001`](./docs/rfcs/RFC-0001-multi-provider-router-and-quota-architecture.md) isolate each selection:
 
 | Fork ID | Status | Topic | Approved Selection & ADR | Isolating Boundary (Shared Ports) | Affected Slice |
 |---|---|---|---|---|---|
@@ -62,7 +65,9 @@ All Round 1 and Round 2 architectural forks are resolved (`0` pending forks). Po
 | **FORK-6** | `APPROVED` | Production Promotion Gate Default (`packs.ops_deploy`) | **(A)** Autonomous Staging + Human `/approve deploy <id>` Prod Gate (optional per-app `auto_promote_patch: true`) — `ADR-0021` | `HostOpsShimPort`, `ToolPackPort` | Slices `06`–`07` |
 | **FORK-7** | `APPROVED` | GitHub Automation Identity Model (`packs.github`) | **(A)** Dedicated GitHub App + Optional PAT Fallback + Opt-In Dedicated Bot User Account (`bot_account.enabled: false`, `R2-9` gates) — `ADR-0022` | `GitHubPort`, `ToolPackPort` | Slice `07` |
 | **FORK-8** | `RESOLVED_AUTONOMOUSLY` | Default Web Search Provider (`packs.web`) | **Tavily + Exa Co-Defaults** (`Brave` + remote `SearXNG` selectable; self-hosted SearXNG rejected) — `AD-10` / `ADR-0015` | `SearchProviderPort` | Slice `07` |
-| **FORK-9** | `APPROVED` | Companion Dashboard `v1.0.0` Scope (`ui.dashboard`) | **(A)** CLI Setup Wizard (`@clack/prompts`) + Static `<= 150 KB` EN/VI Guides & Read-Only SSE Micro-UI on `127.0.0.1`/Tailscale (`v1.0.0`), Interactive Web Liaison (`v1.1.0`) — `ADR-0023` | `DashboardUiPort`, `SetupWizard` | `v1.0.0` Slice `07` & `v1.1.0` Slice `02` |
+| **FORK-9** | `APPROVED` | Companion Dashboard `v1.0.0` Scope (`ui.dashboard`) | **(A)** CLI Setup Wizard (`@clack/prompts`) + Static `<= 150 KB` EN/VI Guides & Read-Only SSE Micro-UI on `127.0.0.1`/Tailscale (`v1.0.0`), Interactive Web Liaison (`v1.1.0`) — `ADR-0023` | `DashboardUiPort`, `SetupWizard` | `v1.0.0` `07`, `v1.1.0` `02` |
+| **FORK-10** | `APPROVED` | OpenRouter `:free` & Non-ZDR Policy | **(A)** Opt-In `public_ok`-Only (`allowFreeTier: false` default; banned from tainted/private/Council/Auditor/mutating turns) — `ADR-0029` | `LlmTransportPort` (`privacyPolicy`) | `v1.2.0` `01`–`02` |
+| **FORK-11** | `APPROVED` | Upstream API Key Custody Model | **(A)** Direct Provider Keys in `0600` `.env` Primary + OpenRouter Credits for Overflow — `ADR-0030` | `LlmTransportPort`, `QuotaLedgerPort` | `v1.2.0` `01`–`02` |
 
 ---
 

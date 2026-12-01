@@ -25,8 +25,8 @@
 | [`./ARCHITECTURE.md`](./ARCHITECTURE.md) | `LIVE SPEC` | Target topology, 9-state task machine, recovery gate, data flows, and security boundaries |
 | [`./CONVENTIONS.md`](./CONVENTIONS.md) | `LIVE SPEC` | Node 24/TS/ESM, `Zod v4`, slice DAG, SQLite/I/O, testing, doc budgets, and skill precedence |
 | [`./TASK_BOARD.md`](./TASK_BOARD.md) | `LIVE INDEX` | Active `v1.0.0` slice index (`01`–`07`), `v1.1.0` stubs, resolved forks, and exit gates |
-| [`./docs/roadmap/README.md`](./docs/roadmap/README.md) | `LIVE ROADMAP` | Versioned execution roadmaps ([`v1.0.0/`](./docs/roadmap/v1.0.0/README.md) active; [`v1.1.0/`](./docs/roadmap/v1.1.0/README.md) deferred) |
-| [`./docs/adr/README.md`](./docs/adr/README.md) | `IMMUTABLE REGISTRY` | Accepted Architecture Decision Records (`ADR-0001`–`ADR-0024`; new ADRs start at `ADR-0025`) |
+| [`./docs/roadmap/README.md`](./docs/roadmap/README.md) | `LIVE ROADMAP` | Versioned execution roadmaps ([`v1.0.0/`](./docs/roadmap/v1.0.0/README.md) active; [`v1.1.0/`](./docs/roadmap/v1.1.0/README.md) & [`v1.2.0/`](./docs/roadmap/v1.2.0/README.md) deferred) |
+| [`./docs/adr/README.md`](./docs/adr/README.md) | `IMMUTABLE REGISTRY` | Accepted Architecture Decision Records (`ADR-0001`–`ADR-0030`; new ADRs start at `ADR-0031`) |
 | [`./docs/catalogs/README.md`](./docs/catalogs/README.md) | `LIVE CATALOG` | Ecosystem MCP, search provider, and skill evaluations ([`MCP_AND_SKILLS_CATALOG.md`](./docs/catalogs/MCP_AND_SKILLS_CATALOG.md)) |
 | [`./docs/ops/README.md`](./docs/ops/README.md) | `LIVE RUNBOOK` | Prod VPS hardening, `narin-ops`, SSRF, and GitHub guards ([`PROD_VPS_AND_GITHUB_SECURITY.md`](./docs/ops/PROD_VPS_AND_GITHUB_SECURITY.md)) |
 | [`./docs/rfcs/README.md`](./docs/rfcs/README.md) | `LIVE STAGING` | Multi-slice `v1.1+` / `v2` proposal lifecycle (`RFC-0001+`) before ADR/roadmap decomposition |

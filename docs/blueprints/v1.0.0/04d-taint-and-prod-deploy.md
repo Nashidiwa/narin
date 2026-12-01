@@ -1,6 +1,6 @@
 # Blueprint 04d — `ToolPackPort` Taint Guard, Staging-to-Prod Gate & `30s` Auto-Rollback
 
-> **Provenance:** Split from legacy `Blueprint 04` (§8, §9, §10) into frozen `v1.0.0` baseline ([`./README.md`](./README.md)). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../roadmap/v1.0.0/07-optional-packs-setup-ui.md`](../../roadmap/v1.0.0/07-optional-packs-setup-ui.md), [`../../adr/ADR-0021-prod-promotion-gate.md`](../../adr/ADR-0021-prod-promotion-gate.md), [`./01-database-schema.md`](./01-database-schema.md), [`./02a-shared-ports.md`](./02a-shared-ports.md), and [`./02d-optional-pack-contracts.md`](./02d-optional-pack-contracts.md). References shared outbox helpers (`stageExecutionAndOutbox`, `recordOutboxAck`) from [`./04a-boot-recovery-outbox-breakers.md`](./04a-boot-recovery-outbox-breakers.md); exports `TurnSecurityContext` referenced by [`./04e-github-external-pr-gate.md`](./04e-github-external-pr-gate.md).
+> **Provenance:** Split from legacy `Blueprint 04` (§8, §9, §10) into `v1.0.0` baseline ([`./README.md`](./README.md)), amended additively per [`ADR-0028`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../roadmap/v1.0.0/07-optional-packs-setup-ui.md`](../../roadmap/v1.0.0/07-optional-packs-setup-ui.md), [`../../adr/ADR-0021-prod-promotion-gate.md`](../../adr/ADR-0021-prod-promotion-gate.md), [`../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md), [`./01-database-schema.md`](./01-database-schema.md), [`./02a-shared-ports.md`](./02a-shared-ports.md), and [`./02d-optional-pack-contracts.md`](./02d-optional-pack-contracts.md). References shared outbox helpers (`stageExecutionAndOutbox`, `recordOutboxAck`) from [`./04a-boot-recovery-outbox-breakers.md`](./04a-boot-recovery-outbox-breakers.md); exports `TurnSecurityContext` referenced by [`./04e-github-external-pr-gate.md`](./04e-github-external-pr-gate.md).
 
 ---
 
@@ -127,6 +127,17 @@ export function assertToolExecutionAllowed(
       throw new Error(`SecurityError: TAINTED_CONTEXT_BLOCKED for mutating tool "${descriptor.name}"`);
     }
   }
+}
+
+export function buildTurnLlmPrivacyFields(
+  turnState: TurnSecurityContext,
+  configuredPrivacyTier?: "zdr_strict" | "standard" | "public_ok"
+): { readonly tainted_context: boolean; readonly privacy_tier: "zdr_strict" | "standard" | "public_ok" } {
+  const privacy_tier =
+    turnState.tainted_context || turnState.sourceChannel === "mcp"
+      ? "zdr_strict"
+      : (configuredPrivacyTier ?? "zdr_strict");
+  return { tainted_context: turnState.tainted_context, privacy_tier };
 }
 ```
 

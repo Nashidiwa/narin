@@ -1,6 +1,6 @@
 # Target System Architecture (`narin` — Sentinel Control Plane & Dual-Role MCP Hub)
 
-> **Status & Provenance:** Target architecture synthesized from [`./AGENTS.md`](./AGENTS.md), [`./LICENSE`](./LICENSE), [`./CONVENTIONS.md`](./CONVENTIONS.md), [`./docs/research/README.md`](./docs/research/README.md), [`./docs/research/rounds/r1-r2/README.md`](./docs/research/rounds/r1-r2/README.md), [`./docs/research/DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md), [`./docs/rfcs/README.md`](./docs/rfcs/README.md), [`./docs/adr/README.md`](./docs/adr/README.md), [`./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md`](./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md), [`./docs/blueprints/README.md`](./docs/blueprints/README.md), [`./docs/catalogs/README.md`](./docs/catalogs/README.md), [`./docs/ops/README.md`](./docs/ops/README.md), and [`./docs/roadmap/README.md`](./docs/roadmap/README.md).
+> **Status & Provenance:** Target architecture for `narin` governed by [`AGENTS.md`](./AGENTS.md), [`CONVENTIONS.md`](./CONVENTIONS.md), [`TASK_BOARD.md`](./TASK_BOARD.md), [`RFC-0001`](./docs/rfcs/RFC-0001-multi-provider-router-and-quota-architecture.md), [`ADR Registry`](./docs/adr/README.md) (`ADR-0001`–`ADR-0030`), [`DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md), [`Blueprints`](./docs/blueprints/README.md), [`Catalog`](./docs/catalogs/MCP_AND_SKILLS_CATALOG.md), [`Ops`](./docs/ops/PROD_VPS_AND_GITHUB_SECURITY.md), and [`Roadmaps`](./docs/roadmap/README.md).
 
 ---
 
@@ -102,9 +102,9 @@ Code uses strictly ordered vertical slices (`01`..`07`) over `src/shared/` in an
 
 ---
 
-### 1.3 Configurable Boundary Annotations (`FORK-1`..`FORK-9`)
-Per [`./docs/research/DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) and [`./docs/adr/README.md`](./docs/adr/README.md), `FORK-1`..`FORK-4`, `FORK-6`, `FORK-7` (+ opt-in `bot_account`), and `FORK-9` are **`APPROVED`** (`ADR-0010`..`ADR-0013`, `ADR-0021`..`ADR-0023`), `FORK-5` is **`APPROVED (Conditional Trigger)`** (`ADR-0014`), and `FORK-8` resolved autonomously behind `SearchProviderPort` (`0` pending forks):
-- **Port Isolation ([`02a` §2](./docs/blueprints/v1.0.0/02a-shared-ports.md#2-srcsharedportsts-typescript-interfaces-fork-1fork-9--runtime-ports)):** `WorkerBridgePort` (`FORK-1`), `WorkstationExecutorAdapter`/`AccountCredentialProvider` (`FORK-2`), `ChannelAdapterRegistry` (`FORK-3`), `PrecedentGovernancePort` (`FORK-4`), `HostOpsShimPort` (`FORK-6`: staging + `/approve deploy <id>`), `GitHubPort` (`FORK-7`: App/PAT + opt-in `bot_account`), `SearchProviderPort` (`FORK-8`: Tavily/Exa), and `DashboardUiPort`/`SetupWizard` (`FORK-9`: CLI wizard + `127.0.0.1` EN/VI micro-UI; `v1.1.0` web liaison), over runtime-neutral DDL/states (`FORK-5`).
+### 1.3 Configurable Boundary Annotations (`FORK-1`..`FORK-11`)
+Per [`DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) & [`ADRs`](./docs/adr/README.md), `FORK-1`..`FORK-11` (`ADR-0010`–`ADR-0014`, `ADR-0021`–`ADR-0023`, `ADR-0029`–`ADR-0030`) are resolved (`0` pending):
+- **Ports ([`02a` §2](./docs/blueprints/v1.0.0/02a-shared-ports.md#2-srcsharedportsts-typescript-interfaces-fork-1fork-9--runtime-ports), [`RFC-0001`](./docs/rfcs/RFC-0001-multi-provider-router-and-quota-architecture.md)):** `WorkerBridgePort` (`FORK-1`), `WorkstationExecutorAdapter`/`AccountCredentialProvider` (`FORK-2`), `ChannelAdapterRegistry` (`FORK-3`), `PrecedentGovernancePort` (`FORK-4`), `HostOpsShimPort` (`FORK-6`), `GitHubPort` (`FORK-7`), `SearchProviderPort` (`FORK-8`), `DashboardUiPort`/`SetupWizard` (`FORK-9`), plus `v1.2.0` `QuotaLedgerPort` + `src/shared/ssrf.ts` + `CliHarnessAdapter` + `FORK-10`/`FORK-11` gates (`ADR-0025`–`ADR-0030`), over runtime-neutral DDL/states (`FORK-5`).
 
 ---
 
@@ -123,8 +123,8 @@ Per [`./docs/research/DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) and
 | **CLI Setup Wizard** | `SetupWizard` (`07/setup.ts`) | Ephemeral (`narin init`/`setup`) | `ON` (CLI) | `0 MB` daemon RSS |
 | **Workstation Playwright E2E** | `WorkerBridgePort` (`05/workstation.ts`) | `workstation.packs.playwright` | `OFF` (`v1.1.0`) | `0 MB` VPS (`300 MB–2+ GB` workstation) |
 
-- **Zero-Sidecar Rule (`AD-10`):** Persistent `stdio` MCP sidecars, self-hosted SearXNG, VPS Playwright, and Prometheus/Grafana/Datadog are **banned on the VPS** ([`MCP_AND_SKILLS_CATALOG.md`](./docs/catalogs/MCP_AND_SKILLS_CATALOG.md)).
-- **Round 2 Shared Ports ([`02a` §2](./docs/blueprints/v1.0.0/02a-shared-ports.md#2-srcsharedportsts-typescript-interfaces-fork-1fork-9--runtime-ports)):** `ToolPackPort` (`Zod v4`, `mutating`, `allowedWhenTainted`, stripped from `fast`), `SearchProviderPort` (Tavily/Exa/Brave/remote SearXNG + SSRF pin), `GitHubPort` (RS256 App JWT, PAT, opt-in `bot_account`), `HostOpsShimPort` (`ops.sock`, 6 cmds, `narin.service` excluded), `DashboardUiPort` (`<=150 KB` EN/VI SSE, `127.0.0.1`), `ExecutionSlotLockPort` (`LocalChildRunner`/`packs.web` mutex).
+- **Zero-Sidecar Rule (`AD-10`, `ADR-0025`):** Persistent `stdio` MCP sidecars, VPS router sidecars (`9router`, `LiteLLM`, `OneAPI`, `CLIProxyAPI`), vendor LLM SDKs, self-hosted SearXNG, VPS Playwright, and Prometheus/Grafana/Datadog are **banned on the VPS** ([`MCP_AND_SKILLS_CATALOG.md`](./docs/catalogs/MCP_AND_SKILLS_CATALOG.md)).
+- **Shared Ports ([`02a` §2](./docs/blueprints/v1.0.0/02a-shared-ports.md#2-srcsharedportsts-typescript-interfaces-fork-1fork-9--runtime-ports), `ADR-0028`):** `ToolPackPort` (`Zod v4`, `mutating`, `allowedWhenTainted`), `SearchProviderPort`, `GitHubPort`, `HostOpsShimPort`, `DashboardUiPort`, `ExecutionSlotLockPort`; `02a`/`02c` include optional seams (`call_id?`, `provider_meta?`, `tainted_context?`, `supported_harnesses`, `harness_id`) for `v1.2.0` (`RFC-0001`).
 
 ---
 
@@ -192,20 +192,21 @@ Per [`./docs/research/DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) and
 External side effects (Discord, `dispatch_job`, `narin_ops_action`, `github_external_pr`) use [`04a` §2](./docs/blueprints/v1.0.0/04a-boot-recovery-outbox-breakers.md#2-write-ahead-execution-journal--transactional-outbox): (1) `BEGIN IMMEDIATE` (`synchronous=FULL`) inserts `executions` (`RUNNING`) + `outbox_effects` (`PENDING`, `idempotency_key = "${exec_id}:${step}"`, `external_ack_at = NULL`); (2) external I/O runs outside SQLite tx, then `BEGIN IMMEDIATE` sets `status='ACKED'`, `external_ack_at=vps_now_ms`, `remote_ref`; (3) `external_ack_at IS NOT NULL` never replays, unacked remote jobs invoke `query_job(idempotency_key)`, and unacked notices become `RECOVERED_SUPPRESSED`.
 
 ### 2.3 Hybrid Deterministic Router, `escalate_turn` & Conflict-Only Council
-Per [`04c` §1](./docs/blueprints/v1.0.0/04c-router-council-and-quota.md#1-hybrid-router-escalateturn-conflict-council--exception-auditor):
+Per [`04c` §1](./docs/blueprints/v1.0.0/04c-router-council-and-quota.md#1-hybrid-router-escalateturn-conflict-council--exception-auditor) and [`ADR-0025`](./docs/adr/ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md)–[`ADR-0028`](./docs/adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md):
 - **Stage 0 (0 Tokens):** Handles `/status`, `/run`, `/approve`, `/resume`, `/cancel`, `/quota`, `/about`; **Project Gatekeeper** halts unknown `project_id`s; `croner` probes wake an LLM only on anomaly.
 - **Stage 1 (`fast` Lock & `escalate_turn`):** `fast` Liaison turns compile strictly `FAST_LIAISON_ALLOWED_TOOLS` (`["search_memory", "get_status", "propose_dispatch"]`), excluding all `ToolPackPort` packs and mutating tools. `escalate_turn` enforces per-turn `already_escalated` + `tasks` locks (`max_escalations=1`, `max_llm_turns_per_task=4` -> `QUARANTINED_MANUAL`).
 - **Stage 2 (Auditor & Council):** Auditor wakes solely on probe anomaly, `audit_recovery`, `conflict_detected=true`, or **10% silent-success sampling** (`crypto.randomInt(10)===0`). Council debates only on `conflict_detected=true` (max **2 rounds**, `Zod v4` JSON-diff claims); `VETO_BLOCKING` freezes only the affected `task_id` (`WARN_DEGRADED` is non-blocking).
+- **`v1.2.0` (`RFC-0001`) Router Extension:** Adds zero-dep in-process `LlmTransportPort` adapters (OpenAI/Anthropic/Gemini/OpenAI-compat/OpenRouter; coding CLIs never behind `LlmTransportPort`), Stage-0.5 3-pass planner, pre-first-byte failover, non-destructive compaction, and `reconcileBudgetTokens` `aborted_pre_response` (`04a:437` `v1.0.0` seam).
 
 ### 2.4 Quota Pool Rotation & `SLEEPING_QUOTA` Wakeup
-Per [`04c` §2](./docs/blueprints/v1.0.0/04c-router-council-and-quota.md#2-quota-pool-rotation--single-slot-limit-1-sleepingquota-wakeup): Bridge emits relative `retry_after_ms` (`cooldown_until = vps_now_ms + retry_after_ms + 5000`); opaque errors step `5m -> 15m -> 60m -> 4h` cap (`consecutive_opaque_errors` resets on success). Exhaustion enters `SLEEPING_QUOTA` with 1 coalesced `INFO` alert and 1 `min(cooldown_until)` timer waking **1 task** (`ORDER BY priority ASC, created_at ASC LIMIT 1`, `RT-5.1`).
+Per [`04c` §2](./docs/blueprints/v1.0.0/04c-router-council-and-quota.md#2-quota-pool-rotation--single-slot-limit-1-sleepingquota-wakeup): Bridge emits relative `retry_after_ms` (`cooldown_until = vps_now_ms + retry_after_ms + 5000`); opaque errors step `5m -> 15m -> 60m -> 4h` cap. Exhaustion enters `SLEEPING_QUOTA` with 1 coalesced `INFO` alert and 1 `min(cooldown_until)` timer waking **1 task** (`ORDER BY priority ASC, created_at ASC LIMIT 1`, `RT-5.1`). `v1.0.0` filters `provider = 'antigravity'` and exempts internal quota rotations/wakeups from `LoopBreaker` (`ADR-0028`); `v1.2.0` adds `QuotaLedgerPort`, `quota_windows`, `quota_group_id`, `tasks.sleep_scope_key`, and 7-class `TypedLlmError` (`PRAGMA user_version = 2`).
 
 ### 2.5 Boot Crash Recovery Gate (Synchronous Pre-Trigger Invariant)
 Runs synchronously **before** `croner`, `/mcp`, HTTP, `/bridge/ws`, or Discord ([`04a` §1](./docs/blueprints/v1.0.0/04a-boot-recovery-outbox-breakers.md#1-canonical-task-lifecycle--synchronous-boot-crash-recovery-gate)):
-1. **Unprivileged OOM Check:** Inspect `CLEAN_SHUTDOWN` absence, `heartbeat_liveness`, cgroup v2 `memory.events`, `Result=oom-kill` (no `dmesg`).
-2. **Config & FTS5 Sync:** Run `.md` -> `agents_registry` sync and `/memory` FTS5 micro-batches (`<= 25` files / `<= 512 KB`).
-3. **Active `RUNNING` Scan (`BEGIN IMMEDIATE`):** `0` rows -> clean restart; local `RUNNING` -> `CRASHED_UNKNOWN` (`recovery_attempts <= 1` queues 1 `audit_recovery`; `> 1` -> `QUARANTINED_MANUAL` w/ 0 LLM calls); remote `RUNNING` -> `RECONCILING` (`+900_000 ms`).
-4. **Unlock Triggers & Watchdogs:** Start listeners, `wal_checkpoint` watchdog, and `reconcile_deadline_ms` expiry timer.
+1. **OOM Check:** Inspect `CLEAN_SHUTDOWN` absence, `heartbeat_liveness`, cgroup v2 `memory.events`, `Result=oom-kill` (`dmesg` banned).
+2. **Sync:** Run `.md` -> `agents_registry` sync and `/memory` FTS5 micro-batches (`<= 25` files / `<= 512 KB`).
+3. **Active `RUNNING` Scan (`BEGIN IMMEDIATE`):** `0` rows -> clean; local `RUNNING` -> `CRASHED_UNKNOWN` (`<= 1` queues 1 `audit_recovery`; `> 1` -> `QUARANTINED_MANUAL`, 0 LLM); remote `RUNNING` -> `RECONCILING` (`+900_000 ms`).
+4. **Unlock:** Start listeners, `wal_checkpoint` watchdog, and `reconcile_deadline_ms` expiry timer.
 
 ---
 
@@ -224,40 +225,40 @@ Runs synchronously **before** `croner`, `/mcp`, HTTP, `/bridge/ws`, or Discord (
 | Immutable releases & i18n | `narin-ops` / Assets | `/opt/apps/<app_id>/releases/<sha>` + `guides/{en,vi}/` + `assets/*/i18n/` | Atomic symlink + `30s` rollback; `.env` (`0600`) owned by `app-<name>`; EN/VI isolated. |
 
 ### 3.2 Unidirectional Git `.md` -> SQLite Config Cache Sync
-Verifies `.git/index.lock` absence and zero conflict markers (`<<<<<<<`/`=======`/`>>>>>>>`) in `/agents/*.md`, `/playbooks/*.md`, `principles.md` (excluding `/memory/external/`, `evidence/`, `state.db*`). `Zod v4` errors keep `agents_registry.last_good_json` (`daemon_meta`) + emit `CRITICAL`; deleted agents set `status='disabled'` ([`03a`](./docs/blueprints/v1.0.0/03a-frontmatter-and-governance.md)).
+Checks `.git/index.lock` absence and zero conflict markers in `/agents/*.md`, `/playbooks/*.md`, `principles.md` (excluding `/memory/external/`, `evidence/`, `state.db*`). `Zod v4` errors retain `agents_registry.last_good_json` + emit `CRITICAL`; deleted agents set `status='disabled'` ([`03a`](./docs/blueprints/v1.0.0/03a-frontmatter-and-governance.md)).
 
 ### 3.3 Crash-Safe `/memory` Write & Micro-Batch FTS5 Indexing (`AD-4`)
 - **Zero FTS5 Triggers:** `CREATE TRIGGER` on `memory_files` -> `memory_fts` is banned (`6.35x` penalty).
-- **Atomic & Micro-Batches:** Write temp `.md` + `fsyncSync` + `closeSync` + `renameSync` before `BEGIN IMMEDIATE` (`memory_files.fts_indexed_hash` + `memory_fts`); startup batches cap at **`<= 25` files AND `<= 512 KB` raw text**, yielding via `setImmediate` ([`04b` §2](./docs/blueprints/v1.0.0/04b-evidence-and-memory-sync.md#2-crash-safe-memory-writer--micro-batch-fts5-indexer-03memory-storets)).
-- **Single Connection & 8 PRAGMAs:** 1 `DatabaseSync` (`WAL`, `synchronous=FULL`, `busy_timeout=5000`, `foreign_keys=ON`, `cache_size=-2000`, `temp_store=FILE`, `mmap_size=0`, `journal_size_limit=16777216`) + `wal_checkpoint` watchdog (`-wal > 32 MiB` & `busy===1`).
+- **Atomic & Micro-Batches:** Write temp `.md` + `fsyncSync` + `closeSync` + `renameSync` before `BEGIN IMMEDIATE` (`memory_files.fts_indexed_hash` + `memory_fts`); startup batches cap at **`<= 25` files AND `<= 512 KB`**, yielding via `setImmediate` ([`04b` §2](./docs/blueprints/v1.0.0/04b-evidence-and-memory-sync.md#2-crash-safe-memory-writer--micro-batch-fts5-indexer-03memory-storets)).
+- **Single Connection & 8 PRAGMAs:** 1 `DatabaseSync` (`WAL`, `FULL`, `busy_timeout=5000`, `foreign_keys=ON`, `cache_size=-2000`, `temp_store=FILE`, `mmap_size=0`, `journal_size_limit=16777216`) + `wal_checkpoint` watchdog (`-wal > 32 MiB` & `busy===1`).
 
 ### 3.4 Staged `Rolling Precedents` Flow (`FORK-4` Approved)
-`propose_precedent()` inserts `PENDING` into `proposed_precedents`; only `/approve precedent <id>` updates `## Rolling Precedents` (70-line cap) atomically via `fsyncSync` + `renameSync` ([`03a` §2.4](./docs/blueprints/v1.0.0/03a-frontmatter-and-governance.md#24-principlesmd--staged-proposedprecedents-fork-4-default)).
+`propose_precedent()` inserts `PENDING` into `proposed_precedents`; only `/approve precedent <id>` updates `## Rolling Precedents` (70-line cap) via `fsyncSync` + `renameSync` ([`03a` §2.4](./docs/blueprints/v1.0.0/03a-frontmatter-and-governance.md#24-principlesmd--staged-proposedprecedents-fork-4-default)).
 
 ### 3.5 Streaming 512-Byte Offset-0 3-Line Evidence Pipeline (`AD-6`)
-- `01/evidence-store.ts` opens `/var/lib/narin/evidence/<exec_id>.log` (`O_CREAT|O_RDWR|O_TRUNC`, `0o640`; **`O_APPEND` banned**), reserves a `512`B offset-`0` 3-line header (`exit_code`, `timestamp`, UTF-8 `command`), streams `child-runner.ts` from offset `512` (`2 MiB` cap: `2_096_594` body + `46`B marker), patches bytes `0..63` via positional `fs.writeSync(..., 0)` + `fsyncSync`, and checks `fs.realpathSync()` + non-`PENDING` before `COMPLETED` ([`04b` §1](./docs/blueprints/v1.0.0/04b-evidence-and-memory-sync.md#1-streaming-512-byte-offset-0-evidence-writer--reaper-01evidence-storets)).
+- `01/evidence-store.ts` opens `/var/lib/narin/evidence/<exec_id>.log` (`O_CREAT|O_RDWR|O_TRUNC`, `0o640`; **`O_APPEND` banned**), writes a `512`B offset-`0` 3-line header (`exit_code`, `timestamp`, UTF-8 `command`), streams `child-runner.ts` at offset `512` (`2 MiB` cap: `2_096_594` + `46`B marker), patches bytes `0..63` via `fs.writeSync(..., 0)` + `fsyncSync`, and verifies `realpathSync()` + non-`PENDING` before `COMPLETED` ([`04b` §1](./docs/blueprints/v1.0.0/04b-evidence-and-memory-sync.md#1-streaming-512-byte-offset-0-evidence-writer--reaper-01evidence-storets)).
 
 ---
 
 ## 4. Guardrails, Security & Blast Radius
 
 ### 4.1 Deterministic Circuit Breakers (`AD-5`)
-- **Hierarchical Loop Breaker (`loop_breaker_windows`):** Quarantines `task_id` (`> 5`/10m), blocks cross-retry `(source_channel, dedup_fingerprint, project_id)` (`> 5`/15m), caps global wakes (`20/min`).
+- **Hierarchical Loop Breaker (`loop_breaker_windows`):** Quarantines `task_id` (`> 5`/10m), blocks `(source_channel, dedup_fingerprint, project_id)` retries (`> 5`/15m), caps global wakes (`20/min`); exempts internal quota rotations (`ADR-0028`).
 - **Pre-Call Budget Breaker (`budget_buckets`):** Reserves `estimated_prompt_tokens + max_tokens` in `BEGIN IMMEDIATE` across tier/global hourly buckets and reconciles on completion ([`04a` §3](./docs/blueprints/v1.0.0/04a-boot-recovery-outbox-breakers.md#3-hierarchical-loop-breaker--pre-call-budget-breaker-02-guardrails-and-recovery)).
 
 ### 4.2 Child Process, Disk, Inbound MCP & Bridge Hardening
-- **Local Scripts & Disk:** `spawn(..., { shell: false })`, `ExecutionSlotLockPort` (`max_concurrent_local_scripts=1` shared w/ `packs.web`), `timeout_ms=15_000`, `2 MiB` cap; evidence reaper enforces **14d TTL AND 256 MB FIFO** + `< 10%` `statfs` guard.
+- **Local Scripts & Disk:** `spawn(..., { shell: false })` w/ minimal env allowlist (`ADR-0026`), `ExecutionSlotLockPort` (`max_concurrent_local_scripts=1` shared w/ `packs.web`), `timeout_ms=15_000`, `2 MiB` cap; reaper enforces **14d TTL AND 256 MB FIFO** + `< 10%` `statfs` guard.
 - **Inbound `/mcp` ([`02b` §1](./docs/blueprints/v1.0.0/02b-inbound-mcp-and-http-api.md#1-inbound-streamable-http-mcp-05-mcp-hub-and-quota-poolinbound-mcpts)):** `127.0.0.1`/WG/mTLS; SHA-256 + `timingSafeEqual` Bearer; `read_docs` `realpathSync()` jail (blocks `.env*`, `*.db*`, `*.local.md`, `.git/`); `append_logs` `<= 16 KB` / `30 rpm` to `/memory/external/`.
-- **Outbound `/bridge/ws` ([`02c`](./docs/blueprints/v1.0.0/02c-outbound-bridge-and-workstation.md)):** `15s` ping/pong (`30s` dead), `session_epoch`, `5s`/`15s` lease, `30–60s` heartbeats (`180s` stall), per-`job_id` ledger+worktree, `agy -p --output-format stream-json`, `> 15s` sleep jump check.
+- **Outbound `/bridge/ws` ([`02c`](./docs/blueprints/v1.0.0/02c-outbound-bridge-and-workstation.md)):** `15s` ping/pong (`30s` dead), `session_epoch`, `5s`/`15s` lease, `30–60s` heartbeats (`180s` stall), per-`job_id` worktree, `agy -p` (`v1.2.0`: `claude`/`codex`/`gemini` harnesses + line-buffered scrubbing), `> 15s` sleep jump check. Zero consumer OAuth custody on VPS (`ADR-0025`).
 
 ### 4.3 Host Ops Shim (`narin-ops`) & AGPL-3.0 §13 Compliance (`AD-2`, `AD-9`, `AD-11`)
 - **3-Tier OS Separation & `narin-ops`:** `docker.sock` and `docker-socket-proxy` are **banned**. Tier 1 `narin` calls Tier 2 `narin-ops` (`/run/narin-ops/ops.sock`, `shell: false`) across **6 subcommands** (`status`, `logs --tail <1..200>`, `restart`, `stage-deploy`, `promote-prod` w/ atomic symlink + `30s` rollback, `rollback-prod`); Tier 3 `app-<name>` isolates `0600` `/etc/<app>/.env`; `narin.service` mutation triggers `VETO_BLOCKING` ([`03c`](./docs/blueprints/v1.0.0/03c-systemd-and-narin-ops.md), [`Ops`](./docs/ops/PROD_VPS_AND_GITHUB_SECURITY.md)).
 - **AGPL-3.0 §13:** Exposes `GET /source`, MCP `sourceUrl`, Discord/CLI `/about`; CI allows `MIT`, `ISC`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MPL-2.0`, `GPL-3.0`, `AGPL-3.0`, Public Domain.
 
-### 4.4 Round 2 Security, SSRF, `tainted_context` & Companion UI Guards (`AD-11`–`AD-15`)
-- **`tainted_context` & GitHub ([`04d`](./docs/blueprints/v1.0.0/04d-taint-and-prod-deploy.md), [`04e`](./docs/blueprints/v1.0.0/04e-github-external-pr-gate.md)):** `web_fetch`, GitHub issues/PRs/comments, and `/memory/external/` latch `tainted_context=true` in escaped `<untrusted_external_content>`, blocking mutating tools (`FORK-6` deploy, `FORK-7` GitHub, `propose_precedent`) until `verify_release`/`staging_smoke` or `/approve`. `pull_request_target` on forks is banned; GitHub App RS256 denies `workflows:write`/`administration:write`/`secrets:write`; opt-in `bot_account` (`false` default) requires `/approve github_external_pr <id>`, `cron`/taint bans, rate caps, and pre-push scans.
-- **3-Layer SSRF (`AD-12`):** OCI IMDSv2-only; `nftables` drops `169.254.169.254/32`, link-local, RFC1918, CGNAT, ULA, loopback (isolating `app-*`/`LocalChildRunner` from `narin` `127.0.0.1:8443`); `web_fetch` uses `node:dns` pin, `redirect:"manual"` (3 hops), `1 MB` body / `512 KB` HTML cap.
-- **Wizard, Micro-UI & i18n (`AD-14`, `AD-15`):** `narin init`/`setup` (`@clack/prompts` + `Zod v4`) exits (`0 MB` RSS); `DashboardUiPort` serves `<= 150 KB` static UI + read-only SSE on `127.0.0.1` (`0.0.0.0` rejected); EN/VI isolate under `guides/{en,vi}/` and `assets/{dashboard,setup}/i18n/{en,vi}.json`.
+### 4.4 Round 2 & Round 5 Security, SSRF, `tainted_context` & UI Guards (`AD-11`–`AD-15`, `FORK-10`–`FORK-11`)
+- **`tainted_context` & ZDR ([`04d`](./docs/blueprints/v1.0.0/04d-taint-and-prod-deploy.md), [`04e`](./docs/blueprints/v1.0.0/04e-github-external-pr-gate.md), [`ADR-0027`](./docs/adr/ADR-0027-taint-aware-privacy-routing-and-dag-clean-quota-ledger.md), [`ADR-0029`](./docs/adr/ADR-0029-openrouter-free-tier-public-ok-policy.md)):** External text sets `tainted_context=true` in `<untrusted_external_content>`, blocking mutating tools until verified/approved, and forwards `privacy_tier` in `LlmCompletionRequest`. Non-`public_ok` turns fail closed on ZDR (`zdr: true`, `data_collection: "deny"`, no `plugins[]`); opt-in `:free` accepts strictly `public_ok` turns (`FORK-10`). Direct `0600` `.env` keys sit primary over OpenRouter overflow (`FORK-11`; zero raw keys in `state.db`/`narin.yaml`); fork `pull_request_target` is banned.
+- **3-Layer SSRF (`AD-12`, [`ADR-0026`](./docs/adr/ADR-0026-multi-provider-schema-normalization-error-taxonomy-and-ssrf.md)):** OCI IMDSv2-only; `nftables` drops `169.254.169.254/32` & private CIDRs; `v1.2.0` `src/shared/ssrf.ts` (`maxRedirects: 0`, IP pin) guards Slice `04` LLM `baseUrl` & Slice `07` `web_fetch` (`1 MB`/`512 KB` HTML).
+- **Wizard, Micro-UI & i18n (`AD-14`, `AD-15`):** `narin init`/`setup` (`@clack/prompts` + `Zod v4`) exits (`0 MB` RSS); `DashboardUiPort` serves `<= 150 KB` static UI + SSE on `127.0.0.1` (`0.0.0.0` banned); EN/VI isolate under `guides/{en,vi}/` & `assets/*/i18n/`.
 
 ---
 
@@ -265,10 +266,10 @@ Verifies `.git/index.lock` absence and zero conflict markers (`<<<<<<<`/`=======
 
 | Area / Hub | Target Entrypoint | Routed Scope |
 |---|---|---|
-| **Milestone Index** | [`./TASK_BOARD.md`](./TASK_BOARD.md) | Milestones, `v1.0.0` Slices `01`–`07`, `v1.1.0` slices, `FORK-1`..`FORK-9`, exit gates |
-| **Conventions** | [`./CONVENTIONS.md`](./CONVENTIONS.md) | Node 24/TS/ESM, `Zod v4`, `src/` DAG, SQLite PRAGMAs, tests, §8 doc size/split rules |
-| **Roadmaps** | [`./docs/roadmap/README.md`](./docs/roadmap/README.md), [`v1.0.0`](./docs/roadmap/v1.0.0/README.md), [`v1.1.0`](./docs/roadmap/v1.1.0/README.md) | Ordered slice prerequisites, deliverables, and `#verification` suites |
-| **Blueprints** | [`./docs/blueprints/README.md`](./docs/blueprints/README.md), [`v1.0.0`](./docs/blueprints/v1.0.0/README.md), [`v1.1.0`](./docs/blueprints/v1.1.0/README.md) | Reading Matrix, 14-table DDL (`01`), ports (`02a`–`02d`), configs (`03a`–`03c`), recovery (`04a`–`04e`) |
-| **Research & RFCs** | [`./docs/research/README.md`](./docs/research/README.md), [`DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md), [`./docs/rfcs/README.md`](./docs/rfcs/README.md) | Frozen R1–R2 dossiers (`rounds/r1-r2/`), live fork ledger, `v1.1+`/`v2` RFC staging |
-| **ADRs** | [`./docs/adr/README.md`](./docs/adr/README.md), [`ADR-0024`](./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md) | Immutable `ADR-0001`–`ADR-0024` registry and doc scalability governance |
-| **Catalogs & Ops** | [`./docs/catalogs/README.md`](./docs/catalogs/README.md) ([`Catalog`](./docs/catalogs/MCP_AND_SKILLS_CATALOG.md)), [`./docs/ops/README.md`](./docs/ops/README.md) ([`Ops`](./docs/ops/PROD_VPS_AND_GITHUB_SECURITY.md)) | `ToolPackPort` packs, `AGPL-3.0 §13` licenses, 3-tier OS, `narin-ops`, SSRF, GitHub |
+| **Milestone Index** | [`./TASK_BOARD.md`](./TASK_BOARD.md) | Milestones, `v1.0.0` (`01`–`07`), `v1.1.0` & `v1.2.0` (`RFC-0001`), `FORK-1`..`FORK-11` |
+| **Conventions** | [`./CONVENTIONS.md`](./CONVENTIONS.md) | Node 24/TS/ESM, `Zod v4`, `src/` DAG, SQLite PRAGMAs, tests, §8 doc budgets |
+| **Roadmaps** | [`./docs/roadmap/README.md`](./docs/roadmap/README.md), [`v1.0.0`](./docs/roadmap/v1.0.0/README.md), [`v1.1.0`](./docs/roadmap/v1.1.0/README.md), [`v1.2.0`](./docs/roadmap/v1.2.0/README.md) | Ordered slice prerequisites, deliverables, and `#verification` suites |
+| **Blueprints** | [`./docs/blueprints/README.md`](./docs/blueprints/README.md), [`v1.0.0`](./docs/blueprints/v1.0.0/README.md), [`v1.1.0`](./docs/blueprints/v1.1.0/README.md), [`v1.2.0`](./docs/blueprints/v1.2.0/README.md) | Reading Matrix, 14-table DDL (`01`), ports (`02a`–`02d`), configs (`03a`–`03c`), recovery (`04a`–`04e`) |
+| **Research & RFCs** | [`./docs/research/README.md`](./docs/research/README.md), [`DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md), [`./docs/rfcs/README.md`](./docs/rfcs/README.md) | R1–R2 & R5 dossiers, live fork ledger (`FORK-1`–`FORK-11`), `RFC-0001+` |
+| **ADRs** | [`./docs/adr/README.md`](./docs/adr/README.md), [`ADR-0024`](./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md) | Immutable `ADR-0001`–`ADR-0030` registry and doc scalability governance |
+| **Catalogs & Ops** | [`./docs/catalogs/README.md`](./docs/catalogs/README.md) ([`Catalog`](./docs/catalogs/MCP_AND_SKILLS_CATALOG.md)), [`./docs/ops/README.md`](./docs/ops/README.md) ([`Ops`](./docs/ops/PROD_VPS_AND_GITHUB_SECURITY.md)) | `ToolPackPort` packs, LLM routers/harnesses, `AGPL-3.0 §13`, 3-tier OS, SSRF, GitHub |

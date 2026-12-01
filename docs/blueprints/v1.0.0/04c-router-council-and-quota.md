@@ -1,6 +1,6 @@
 # Blueprint 04c — Hybrid Router, Conflict Council, Auditor & Quota Pool Rotation
 
-> **Provenance:** Split from legacy `Blueprint 04` (§5, §7) into frozen `v1.0.0` baseline ([`./README.md`](./README.md)). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../roadmap/v1.0.0/04-llm-gateway-and-council.md`](../../roadmap/v1.0.0/04-llm-gateway-and-council.md), [`../../roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md`](../../roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md), and [`./01-database-schema.md`](./01-database-schema.md).
+> **Provenance:** Split from legacy `Blueprint 04` (§5, §7) into `v1.0.0` baseline ([`./README.md`](./README.md)), amended additively per [`ADR-0028`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../roadmap/v1.0.0/04-llm-gateway-and-council.md`](../../roadmap/v1.0.0/04-llm-gateway-and-council.md), [`../../roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md`](../../roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md), [`../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md), and [`./01-database-schema.md`](./01-database-schema.md).
 
 ---
 
@@ -209,7 +209,7 @@ export function applyAuditorVerdict(
 
 ## 2. Quota Pool Rotation & Single-Slot `LIMIT 1` `SLEEPING_QUOTA` Wakeup
 
-Account selection runs inside `BEGIN IMMEDIATE` and explicitly transitions an expired `COOLDOWN` account back to `READY` while stamping `last_used_at`. When all accounts are exhausted, tasks transition to `SLEEPING_QUOTA`, at most one coalesced `INFO` notice is emitted per episode via `daemon_meta`, and cooldown timer expiry wakes strictly `1` task (`LIMIT 1`).
+Account selection runs inside `BEGIN IMMEDIATE`, scoped by `provider` (`"antigravity"` default in `v1.0.0`, [`ADR-0028`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md)), explicitly transitioning an expired `COOLDOWN` account back to `READY` while stamping `last_used_at`. When all matching accounts are exhausted, tasks transition to `SLEEPING_QUOTA`, at most one coalesced `INFO` notice is emitted per episode via `daemon_meta`, and cooldown timer expiry wakes strictly `1` task (`LIMIT 1`). Internal `QUOTA_ROTATE_NEXT_ACCOUNT` and `QUOTA_SINGLE_SLOT_WAKEUP` re-dispatches bypass `checkAndRecordLoopBreaker` across all three scopes (`04a` §3).
 
 ```ts
 import type { DatabaseSync } from "node:sqlite";
@@ -222,14 +222,14 @@ export type SelectedAccount = {
   readonly profile_ref: string;
 };
 
-export function selectReadyAccount(db: DatabaseSync, nowMs: number): SelectedAccount | null {
+export function selectReadyAccount(db: DatabaseSync, nowMs: number, provider = "antigravity"): SelectedAccount | null {
   db.exec("BEGIN IMMEDIATE");
   try {
     const candidate = db.prepare(
       "SELECT account_id, label, profile_ref FROM accounts " +
-      "WHERE status = 'READY' OR (status = 'COOLDOWN' AND cooldown_until <= ?) " +
+      "WHERE provider = ? AND (status = 'READY' OR (status = 'COOLDOWN' AND cooldown_until <= ?)) " +
       "ORDER BY priority ASC, last_used_at ASC LIMIT 1"
-    ).get(nowMs) as SelectedAccount | undefined;
+    ).get(provider, nowMs) as SelectedAccount | undefined;
 
     if (!candidate) {
       db.exec("COMMIT");
@@ -322,12 +322,12 @@ export function recordQuotaExhaustion(
   }
 }
 
-export function wakeSingleSleepingTask(db: DatabaseSync, vpsNowMs: number): string | null {
+export function wakeSingleSleepingTask(db: DatabaseSync, vpsNowMs: number, provider = "antigravity"): string | null {
   db.exec("BEGIN IMMEDIATE");
   try {
     const ready = db.prepare(
-      "SELECT account_id FROM accounts WHERE status = 'READY' OR (status = 'COOLDOWN' AND cooldown_until <= ?) LIMIT 1"
-    ).get(vpsNowMs) as { account_id: string } | undefined;
+      "SELECT account_id FROM accounts WHERE provider = ? AND (status = 'READY' OR (status = 'COOLDOWN' AND cooldown_until <= ?)) LIMIT 1"
+    ).get(provider, vpsNowMs) as { account_id: string } | undefined;
     if (!ready) {
       db.exec("COMMIT");
       return null;

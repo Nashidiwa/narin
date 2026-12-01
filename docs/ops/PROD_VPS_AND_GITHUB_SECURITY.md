@@ -67,11 +67,18 @@ Cloud VPS instances (such as Oracle Cloud Infrastructure Always Free / standard 
    - Apply `nftables` `output` hook rules matching `meta skuid { narin, app-* }`:
      - **Drop unconditionally:** `ip daddr 169.254.169.254/32` (IPv4 link-local IMDS) and `ip6 daddr fe80::/10` (IPv6 link-local).
      - **Drop private/internal ranges:** RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`), loopback (`127.0.0.0/8`, `::1/128`), and IPv6 ULA (`fc00::/7`), **except** explicit allowlisted local loopback ports used by `staging_smoke` / `verify_release` health checks. Target `app-*` UIDs and `LocalChildRunner` jobs remain blocked from reaching `narin`'s own `127.0.0.1:8443` listener (`/mcp`, `/api/*`, `/bridge/ws`).
-3. **Layer 3 — Application Plane (`web_fetch` SSRF Guard):**
+3. **Layer 3 — Application Plane (`web_fetch` & `RFC-0001` `src/shared/ssrf.ts` Guard):**
    - Validate target URL scheme (`https:` or `http:` only; reject `file:`, `ftp:`, `gopher:`, `data:`).
-   - Perform **DNS pre-resolution** via `node:dns` (`lookup({ all: true })`), reject any resolved address inside private/loopback/link-local/CGNAT/ULA CIDR blocks, and **pin the validated IP address** for the TCP connection to defeat DNS-rebinding TOCTOU attacks.
-   - Force `fetch(..., { redirect: "manual" })` and re-run full URL + DNS + IP validation on every `3xx` `Location` hop (max 3 hops) so an attacker cannot bounce a clean public URL `302` redirect onto `169.254.169.254`.
-   - Enforce streaming `1 MB` response body cap and `10s` request timeout; tag all fetched output with `tainted_context = true` (`AD-13`).
+   - Perform **DNS pre-resolution** via `node:dns` (`lookup({ all: true })`), reject any resolved address inside private/loopback/link-local/CGNAT/ULA CIDR blocks (normalizing IPv4-mapped IPv6 `::ffff:127.0.0.1` and rejecting `0.0.0.0/8` and `::`), and **pin the validated IP address** for the TCP connection (`node:http`/`node:https` `request({ lookup })` for `v1.2.0` `src/shared/ssrf.ts`) to defeat DNS-rebinding TOCTOU attacks.
+   - Force `redirect: "manual"` (`maxRedirects: 0` on LLM APIs; re-validated `<= 3` hops on `web_fetch`) so an attacker cannot bounce a clean public URL `302` redirect onto `169.254.169.254`.
+   - For `RFC-0001` (`ADR-0026`), custom LLM `baseUrl` values MUST originate from static `narin.yaml` only (default `egressPolicy: "public_https"`); local Ollama/vLLM endpoints require explicit `loopback_allowlisted` or `private_lan_allowlisted` opt-in + matching `nftables` permit rule while unconditionally blocking `169.254.169.254/32`, `fe80::/10`, `0.0.0.0/8`, `::`, and loopback hits to `narin`'s own `cfg.http.port`.
+   - Enforce streaming `1 MB` response body cap and `10s` request timeout on `web_fetch`; tag all fetched output with `tainted_context = true` (`AD-13`).
+
+### 3.1 Multi-Provider Secret Hygiene & Consumer OAuth Isolation (`ADR-0025`–`ADR-0027`, `ADR-0029`–`ADR-0030`)
+- **Direct `.env` Primary & Zero Secrets in SQLite (`FORK-11` / `ADR-0030`):** Direct provider keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, etc.) and overflow `OPENROUTER_API_KEY` reside strictly in `0600` `/etc/narin/.env` and are referenced by env-var name (`secret_ref`). `state.db` stores zero raw keys or OAuth tokens, and `NarinConfigSchema.superRefine` rejects literal key prefixes (`sk-`, `sk-ant-`, `sk-or-`, `AIza`, `gsk_`) in `narin.yaml`.
+- **`LocalChildRunner` Minimal Env Allowlist (`ADR-0026`):** `02/child-runner.ts` spawns allowlisted scripts (`shell: false`) with a minimal env (`PATH`, `LANG`, `HOME=/nonexistent`), stripping all `*API_KEY*`, `*TOKEN*`, `*SECRET*`, and `*PAT*` vars from child processes.
+- **Workstation Consumer OAuth Isolation & Scrubbing (`ADR-0025`):** Consumer subscription CLIs (`agy`, `claude_code`, `codex`, `gemini_cli`) run strictly on the workstation over `/bridge/ws`; VPS OAuth scraping/proxying is banned, and `runner-client.ts` performs line-buffered stdout/stderr + `error_code` secret scrubbing before chunking `JOB_RESULT` / `QUOTA_EXHAUSTED` frames.
+- **ZDR Fail-Closed & `FORK-10` `:free` Gate (`ADR-0027`, `ADR-0029`):** Non-`public_ok` turns (`tainted_context === true`, `mcp`, or private repo/`/memory` context) force ZDR (`zdr: true`, `data_collection: "deny"`, `allow_fallbacks: false`, zero `plugins[]`); opt-in `:free` (`allowFreeTier: false` default) serves strictly `public_ok` turns.
 
 ---
 

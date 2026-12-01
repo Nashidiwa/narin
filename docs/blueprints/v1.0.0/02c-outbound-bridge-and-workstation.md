@@ -1,6 +1,6 @@
 # Blueprint 02c — Outbound Workstation TLS WebSocket Bridge (`/bridge/ws`) & `runner.ts`
 
-> **Provenance:** Split from legacy `Blueprint 02` (§3, §4) into frozen `v1.0.0` baseline ([`./README.md`](./README.md)). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md`](../../roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md), [`../../research/DECISION_FORKS.md`](../../research/DECISION_FORKS.md) (`FORK-1`, `FORK-2`), and [`./02a-shared-ports.md`](./02a-shared-ports.md).
+> **Provenance:** Split from legacy `Blueprint 02` (§3, §4) into `v1.0.0` baseline ([`./README.md`](./README.md)), amended additively per [`ADR-0028`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md`](../../roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md), [`../../research/DECISION_FORKS.md`](../../research/DECISION_FORKS.md) (`FORK-1`, `FORK-2`), [`../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md), and [`./02a-shared-ports.md`](./02a-shared-ports.md).
 
 ---
 
@@ -34,6 +34,7 @@ export const WorkerHelloFrameSchema = z.object({
   session_epoch: z.int().min(1),
   protocol_version: z.literal(1),
   available_accounts: z.array(z.string().min(1)),
+  supported_harnesses: z.array(z.string().min(1)).default(["agy"]),
   multi_profile_supported: z.boolean(),
   sent_at_ms: z.int().min(0)
 });
@@ -58,6 +59,8 @@ export const JobDispatchFrameSchema = z.object({
   project_id: z.string().min(1),
   idempotency_key: z.string().min(1),
   account_id: z.string().min(1),
+  harness_id: z.string().min(1).default("agy"),
+  model_hint: z.string().min(1).optional(),
   prompt: z.string().min(1),
   repo_ref: z.string().min(1),
   permissions_allow: z.array(z.string().min(1)),
@@ -123,6 +126,7 @@ export const QuotaExhaustedFrameSchema = z.object({
   retry_after_ms: z.int().min(0).nullable(),
   opaque_error: z.boolean(),
   error_code: z.string().min(1),
+  error_kind: z.string().min(1).optional(),
   occurred_at_ms: z.int().min(0)
 });
 
@@ -192,6 +196,8 @@ export type BridgeFrame = z.infer<typeof BridgeFrameSchema>;
         "project_id": { "type": "string", "minLength": 1 },
         "idempotency_key": { "type": "string", "minLength": 1 },
         "account_id": { "type": "string", "minLength": 1 },
+        "harness_id": { "type": "string", "minLength": 1, "default": "agy" },
+        "model_hint": { "type": "string", "minLength": 1 },
         "prompt": { "type": "string", "minLength": 1 },
         "repo_ref": { "type": "string", "minLength": 1 },
         "permissions_allow": { "type": "array", "items": { "type": "string", "minLength": 1 } },
@@ -228,6 +234,7 @@ export type BridgeFrame = z.infer<typeof BridgeFrameSchema>;
         "retry_after_ms": { "type": ["integer", "null"], "minimum": 0 },
         "opaque_error": { "type": "boolean" },
         "error_code": { "type": "string", "minLength": 1 },
+        "error_kind": { "type": "string", "minLength": 1 },
         "occurred_at_ms": { "type": "integer", "minimum": 0 }
       }
     },

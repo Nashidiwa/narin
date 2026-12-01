@@ -1,10 +1,10 @@
 # RFC-0001: Multi-Provider LLM Router, Quota Ledger & Smart Routing Architecture
 
 - **RFC ID:** `RFC-0001`
-- **Status:** `Red-Teamed`
-- **Target Version:** `v1.1.0 / v1.2+`
+- **Status:** `Accepted [ADR-0025..ADR-0030]`
+- **Target Version:** `v1.2.0` (`ADR-0028` readiness seams staged for `v1.0.0`)
 - **Lifecycle:** `Draft -> Red-Teamed -> Accepted [ADR-NNNN] / Rejected -> Archived`
-- **Linked ADRs/Forks:** [`ADR-0025`](../adr/ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md), [`ADR-0026`](../adr/ADR-0026-multi-provider-schema-normalization-error-taxonomy-and-ssrf.md), [`ADR-0027`](../adr/ADR-0027-taint-aware-privacy-routing-and-dag-clean-quota-ledger.md), [`ADR-0028`](../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md), [`FORK-10` & `FORK-11`](../research/DECISION_FORKS.md)
+- **Linked ADRs/Forks:** [`ADR-0025`](../adr/ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md), [`ADR-0026`](../adr/ADR-0026-multi-provider-schema-normalization-error-taxonomy-and-ssrf.md), [`ADR-0027`](../adr/ADR-0027-taint-aware-privacy-routing-and-dag-clean-quota-ledger.md), [`ADR-0028`](../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md), [`ADR-0029`](../adr/ADR-0029-openrouter-free-tier-public-ok-policy.md), [`ADR-0030`](../adr/ADR-0030-direct-env-api-keys-and-openrouter-overflow-custody.md), [`FORK-10` & `FORK-11`](../research/DECISION_FORKS.md) (`APPROVED`)
 - **Research Dossier:** [`r5/README.md`](../research/rounds/r5/README.md) | [`multi-provider-router-research.md`](../research/rounds/r5/multi-provider-router-research.md) | [`quota-and-smart-routing-design.md`](../research/rounds/r5/quota-and-smart-routing-design.md) | [`red-team-report.md`](../research/rounds/r5/red-team-report.md)
 
 ---
@@ -81,7 +81,7 @@ Per [`ADR-0028`](../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-g
 2. **`RFC-0001` Migration (`PRAGMA user_version = 2` in `docs/blueprints/v1.1.0/`):**
    - Additive DDL in Slice `01` `migrations.ts`: add nullable `sleep_scope_key TEXT` on `tasks` (storing e.g. `'kind:api_key'`, `'kind:cli_profile'`, or `'provider:<id>'`) with composite index `idx_tasks_sleep_scope ON tasks(status, sleep_scope_key, priority, created_at)`, and scope `daemon_meta` coalesced sleep alert keys per sleep scope (`'quota_sleep_alert_active:' || sleepScopeKey`) so mixed Slice `04` (`api_key`) and Slice `05` (`cli_profile`) exhaustion never causes priority ping-pong starvation or premature alert clearing; add `account_kind`, `quota_group_id`, `secret_ref`, `tier_scope` to `accounts`; create `quota_windows`; widen `executions.execution_kind` (`'remote_workstation'`), `outbox_effects.effect_kind` (`'workstation_dispatch'`), and add `cost_microusd`.
    - Backfill existing `accounts` rows to `account_kind = 'cli_profile'`, `quota_group_id = account_id`, preserving 100% compatibility with `v1.0.0` `state.db` files.
-   - Pending user policy decisions ([`FORK-10` and `FORK-11`](../research/DECISION_FORKS.md)) remain `BLOCKED_ON_USER` before Sub-Phase 3/4 blueprint generation.
+   - User-decision forks [`FORK-10` and `FORK-11`](../research/DECISION_FORKS.md) are resolved (`ADR-0029` Option A: `public_ok`-only `:free`, `ADR-0030` Option A: direct `.env` keys primary + OpenRouter overflow), with sequential execution decomposed into [`docs/roadmap/v1.2.0/`](../roadmap/v1.2.0/README.md).
 
 ---
 

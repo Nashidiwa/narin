@@ -8,8 +8,9 @@
 
 | Version Directory | Status | Scope & Budget Rule | Hub Index |
 |---|---|---|---|
-| **`v1.0.0/`** | `FROZEN BASELINE` | 13 slice-aligned blueprints (`<= 550` lines and `<= 28,672` B each). Additive or breaking evolutions never append to `v1.0.0/`. | [`./v1.0.0/README.md`](./v1.0.0/README.md) |
-| **`v1.1.0/`** | `RESERVED` | Deferred `v1.1.0` contracts (`workstation-playwright-e2e`, `interactive-web-liaison`) & Pass-2 DDL (`PRAGMA user_version >= 2`). | [`./v1.1.0/README.md`](./v1.1.0/README.md) |
+| **`v1.0.0/`** | `FROZEN + ADR-0028 SEAMS` | 13 slice blueprints (`<= 550` lines, `<= 28,672` B); `01` untouched, `02a`/`02c`/`03b`/`04a`/`04c`/`04d` carry [`ADR-0028`](../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md) additive seams. | [`./v1.0.0/README.md`](./v1.0.0/README.md) |
+| **`v1.1.0/`** | `RESERVED` | Deferred `v1.1.0` contracts (`workstation-playwright-e2e`, `interactive-web-liaison`). | [`./v1.1.0/README.md`](./v1.1.0/README.md) |
+| **`v1.2.0/`** | `PLANNED (RFC-0001)` | 3 `RFC-0001` blueprints (`user_version = 2`, `QuotaLedgerPort`, `ssrf.ts`, multi-provider router, multi-CLI scrubbing). | [`./v1.2.0/README.md`](./v1.2.0/README.md) |
 
 - **New Version Rule:** Multi-slice `v1.1+` / `v2` contract evolutions require an accepted proposal in [`../rfcs/README.md`](../rfcs/README.md) + ADR in [`../adr/README.md`](../adr/README.md) before opening or populating a new version directory.
 
@@ -28,3 +29,13 @@ Each vertical slice loads only `2–4` compact blueprints (`<= 28 KB` each) inst
 | **05** ([`05-mcp-hub-and-quota-pool.md`](../roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md)) | [`02a-shared-ports.md`](./v1.0.0/02a-shared-ports.md), [`02b-inbound-mcp-and-http-api.md`](./v1.0.0/02b-inbound-mcp-and-http-api.md), [`02c-outbound-bridge-and-workstation.md`](./v1.0.0/02c-outbound-bridge-and-workstation.md), [`04c-router-council-and-quota.md`](./v1.0.0/04c-router-council-and-quota.md) | 4 | `WorkerBridgePort`/`WorkstationExecutorAdapter`, `/mcp`, `/bridge/ws`, `runner.ts` barrel, Quota Pool |
 | **06** ([`06-channels-scheduler-hardening.md`](../roadmap/v1.0.0/06-channels-scheduler-hardening.md)) | [`02a-shared-ports.md`](./v1.0.0/02a-shared-ports.md), [`02b-inbound-mcp-and-http-api.md`](./v1.0.0/02b-inbound-mcp-and-http-api.md), [`03b-runtime-config-schema.md`](./v1.0.0/03b-runtime-config-schema.md), [`03c-systemd-and-narin-ops.md`](./v1.0.0/03c-systemd-and-narin-ops.md) | 4 | `ChannelAdapterPort`/`HostOpsShimPort`, `http-api.ts`, `narin.yaml`, `narin.service` + `narin-ops` |
 | **07** ([`07-optional-packs-setup-ui.md`](../roadmap/v1.0.0/07-optional-packs-setup-ui.md)) | [`02d-optional-pack-contracts.md`](./v1.0.0/02d-optional-pack-contracts.md), [`03b-runtime-config-schema.md`](./v1.0.0/03b-runtime-config-schema.md), [`04d-taint-and-prod-deploy.md`](./v1.0.0/04d-taint-and-prod-deploy.md), [`04e-github-external-pr-gate.md`](./v1.0.0/04e-github-external-pr-gate.md) | 4 | `ToolPackPort` schemas, `packs.*`/`ui.dashboard`/`setup` config, `tainted_context`/deploy, `FORK-7` external PR |
+
+---
+
+## 3. `v1.2.0` (`RFC-0001`) Reading Matrix
+
+| Slice (`docs/roadmap/v1.2.0/`) | Blueprints to Load (`docs/blueprints/v1.2.0/` + `v1.0.0/`) | Count | Primary Contracts Covered |
+|---|---|---:|---|
+| **01** ([`01-quota-ledger-ssrf-and-migration.md`](../roadmap/v1.2.0/01-quota-ledger-ssrf-and-migration.md)) | [`01-quota-ledger-ssrf-and-v2-ddl.md`](./v1.2.0/01-quota-ledger-ssrf-and-v2-ddl.md), [`02a-shared-ports.md`](./v1.0.0/02a-shared-ports.md), [`03b-runtime-config-schema.md`](./v1.0.0/03b-runtime-config-schema.md) | 3 | `user_version = 2` DDL, `QuotaLedgerPort`, `src/shared/ssrf.ts`, `LocalChildRunner` env allowlist, `FORK-10`/`11` config |
+| **02** ([`02-multi-provider-router-and-compaction.md`](../roadmap/v1.2.0/02-multi-provider-router-and-compaction.md)) | [`02-multi-provider-router-and-compaction.md`](./v1.2.0/02-multi-provider-router-and-compaction.md), [`04c-router-council-and-quota.md`](./v1.0.0/04c-router-council-and-quota.md), [`04d-taint-and-prod-deploy.md`](./v1.0.0/04d-taint-and-prod-deploy.md) | 3 | `schema-normalizer.ts`, 7-class `TypedLlmError`, Stage-0.5 planner, pre-first-byte failover, non-destructive compaction |
+| **03** ([`03-workstation-multi-cli-and-setup.md`](../roadmap/v1.2.0/03-workstation-multi-cli-and-setup.md)) | [`03-workstation-multi-cli-and-scrubbing.md`](./v1.2.0/03-workstation-multi-cli-and-scrubbing.md), [`02c-outbound-bridge-and-workstation.md`](./v1.0.0/02c-outbound-bridge-and-workstation.md) | 2 | `CliHarnessAdapter` registry, line-buffered `/bridge/ws` scrubbing, `QuotaPool` pacing, setup `.env` & SSE telemetry |

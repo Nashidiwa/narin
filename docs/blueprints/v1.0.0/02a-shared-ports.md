@@ -1,6 +1,6 @@
 # Blueprint 02a — Validation Standard & Shared Port Interfaces (`src/shared/ports.ts`)
 
-> **Provenance:** Split from legacy `Blueprint 02` (§1, §5) into frozen `v1.0.0` baseline ([`./README.md`](./README.md)). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md) (§1.2–§1.4, §2.4), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md) (§1.4, §2, §3.2), [`../../roadmap/v1.0.0/01-runtime-and-storage.md`](../../roadmap/v1.0.0/01-runtime-and-storage.md), [`../../roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md`](../../roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md), [`../../roadmap/v1.0.0/07-optional-packs-setup-ui.md`](../../roadmap/v1.0.0/07-optional-packs-setup-ui.md), [`../../adr/ADR-0021-prod-promotion-gate.md`](../../adr/ADR-0021-prod-promotion-gate.md), [`../../adr/ADR-0022-github-identity-and-bot-account.md`](../../adr/ADR-0022-github-identity-and-bot-account.md), [`../../adr/ADR-0023-companion-dashboard-v1-scope.md`](../../adr/ADR-0023-companion-dashboard-v1-scope.md), and [`../../research/DECISION_FORKS.md`](../../research/DECISION_FORKS.md).
+> **Provenance:** Split from legacy `Blueprint 02` (§1, §5) into `v1.0.0` baseline ([`./README.md`](./README.md)), amended additively per [`ADR-0028`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md) (§1.2–§1.4, §2.4), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md) (§1.4, §2, §3.2), [`../../roadmap/v1.0.0/01-runtime-and-storage.md`](../../roadmap/v1.0.0/01-runtime-and-storage.md), [`../../roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md`](../../roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md), [`../../roadmap/v1.0.0/07-optional-packs-setup-ui.md`](../../roadmap/v1.0.0/07-optional-packs-setup-ui.md), [`../../adr/ADR-0021-prod-promotion-gate.md`](../../adr/ADR-0021-prod-promotion-gate.md), [`../../adr/ADR-0022-github-identity-and-bot-account.md`](../../adr/ADR-0022-github-identity-and-bot-account.md), [`../../adr/ADR-0023-companion-dashboard-v1-scope.md`](../../adr/ADR-0023-companion-dashboard-v1-scope.md), [`../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md), and [`../../research/DECISION_FORKS.md`](../../research/DECISION_FORKS.md).
 
 ---
 
@@ -30,6 +30,8 @@ export type BridgeDispatchRequest = {
   readonly permissions_allow: readonly string[];
   readonly timeout_ms: number;
   readonly stream_idle_timeout_ms: number;
+  readonly harness_id?: string;
+  readonly model_hint?: string;
 };
 
 export type BridgeHeartbeatEvent = {
@@ -65,6 +67,7 @@ export type BridgeQuotaEvent = {
   readonly retry_after_ms: number | null;
   readonly opaque_error: boolean;
   readonly error_code: string;
+  readonly error_kind?: string;
   readonly occurred_at_ms: number;
 };
 
@@ -115,8 +118,8 @@ export interface WorkstationExecutorAdapter {
 export interface AccountCredentialProvider {
   supportsMultiProfile(): boolean;
   getActiveProfile(): string;
-  prepareProfile(accountId: string): Promise<{ readonly profileRef: string; readonly envOverrides: Record<string, string> }>;
-  listProfiles(): readonly string[];
+  prepareProfile(accountId: string, provider?: string): Promise<{ readonly profileRef: string; readonly envOverrides: Record<string, string> }>;
+  listProfiles(provider?: string): readonly string[];
 }
 
 // FORK-3: Liaison Channel Adapter Boundary
@@ -183,20 +186,67 @@ export interface PrecedentGovernancePort {
   listPendingPrecedents(): readonly PrecedentRecord[];
 }
 
-// Slice 04 LLM Transport Port
+// Slice 04 LLM Transport Port (with ADR-0028 backward-compatible seams)
+export type LlmPrivacyTier = "zdr_strict" | "standard" | "public_ok";
+
+export type LlmTransportErrorKind =
+  | "TRANSIENT_RATE_LIMIT"
+  | "PROVIDER_OVERLOADED"
+  | "DAILY_QUOTA_EXHAUSTED"
+  | "BILLING_EXHAUSTED"
+  | "AUTH_INVALID"
+  | "SCHEMA_OR_CONTEXT_ERROR"
+  | "NETWORK_TRANSIENT";
+
+export type LlmTransportError = {
+  readonly kind: LlmTransportErrorKind;
+  readonly provider_id: string;
+  readonly endpoint_id?: string;
+  readonly http_status: number | null;
+  readonly retry_after_ms: number | null;
+  readonly reset_at_ms: number | null;
+  readonly pre_first_byte: boolean;
+  readonly message: string;
+};
+
+export type LlmConversationMessage = {
+  readonly role: "user" | "assistant" | "tool";
+  readonly content: string;
+  readonly tool_call_id?: string;
+  readonly provider_meta?: Record<string, unknown>;
+};
+
 export type LlmCompletionRequest = {
   readonly tier: "fast" | "medium" | "heavy";
   readonly system_prompt: string;
   readonly user_prompt: string;
+  readonly messages?: readonly LlmConversationMessage[];
   readonly tools: readonly { readonly name: string; readonly description: string; readonly inputSchema: Record<string, unknown> }[];
   readonly max_tokens: number;
   readonly response_schema?: z.ZodType;
+  readonly model_hint?: string;
+  readonly endpoint_id?: string;
+  readonly privacy_tier?: LlmPrivacyTier;
+  readonly tainted_context?: boolean;
+  readonly idempotency_key?: string;
 };
 
 export type LlmCompletionResult = {
   readonly raw_text: string;
   readonly parsed_json: unknown;
-  readonly tool_calls: readonly { readonly name: string; readonly arguments: unknown }[];
+  readonly tool_calls: readonly {
+    readonly call_id?: string;
+    readonly name: string;
+    readonly arguments: unknown;
+    readonly provider_meta?: Record<string, unknown>;
+  }[];
+  readonly provider_meta?: Record<string, unknown>;
+  readonly provider_id?: string;
+  readonly model_id?: string;
+  readonly endpoint_id?: string;
+  readonly account_id?: string;
+  readonly latency_ms?: number;
+  readonly cost_microusd?: number;
   readonly input_tokens: number | null;
   readonly output_tokens: number | null;
   readonly finish_reason: "stop" | "tool_calls" | "length" | "aborted";

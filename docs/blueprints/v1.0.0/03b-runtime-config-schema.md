@@ -1,6 +1,6 @@
 # Blueprint 03b — Runtime Configuration (`NarinConfigSchema` & `narin.yaml`)
 
-> **Provenance:** Split from legacy `Blueprint 03` (§3) into frozen `v1.0.0` baseline ([`./README.md`](./README.md)). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../roadmap/v1.0.0/06-channels-scheduler-hardening.md`](../../roadmap/v1.0.0/06-channels-scheduler-hardening.md), [`../../roadmap/v1.0.0/07-optional-packs-setup-ui.md`](../../roadmap/v1.0.0/07-optional-packs-setup-ui.md), [`../../adr/ADR-0021-prod-promotion-gate.md`](../../adr/ADR-0021-prod-promotion-gate.md), [`../../adr/ADR-0022-github-identity-and-bot-account.md`](../../adr/ADR-0022-github-identity-and-bot-account.md), [`../../adr/ADR-0023-companion-dashboard-v1-scope.md`](../../adr/ADR-0023-companion-dashboard-v1-scope.md), and [`../../research/DECISION_FORKS.md`](../../research/DECISION_FORKS.md).
+> **Provenance:** Split from legacy `Blueprint 03` (§3) into `v1.0.0` baseline ([`./README.md`](./README.md)), amended additively per [`ADR-0028`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md). Synthesized from [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../roadmap/v1.0.0/06-channels-scheduler-hardening.md`](../../roadmap/v1.0.0/06-channels-scheduler-hardening.md), [`../../roadmap/v1.0.0/07-optional-packs-setup-ui.md`](../../roadmap/v1.0.0/07-optional-packs-setup-ui.md), [`../../adr/ADR-0021-prod-promotion-gate.md`](../../adr/ADR-0021-prod-promotion-gate.md), [`../../adr/ADR-0022-github-identity-and-bot-account.md`](../../adr/ADR-0022-github-identity-and-bot-account.md), [`../../adr/ADR-0023-companion-dashboard-v1-scope.md`](../../adr/ADR-0023-companion-dashboard-v1-scope.md), [`../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md), and [`../../research/DECISION_FORKS.md`](../../research/DECISION_FORKS.md).
 
 ---
 
@@ -85,7 +85,18 @@ export const NarinConfigSchema = z.object({
       medium: z.int().min(1000),
       heavy: z.int().min(1000)
     }),
-    globalHourlyTokenLimit: z.int().min(1000)
+    globalHourlyTokenLimit: z.int().min(1000),
+    defaultEndpoint: z.string().min(1).optional(),
+    privacyPolicy: z.object({
+      allowFreeTier: z.boolean().default(false),
+      defaultPrivacyTier: z.enum(["zdr_strict", "standard", "public_ok"]).default("zdr_strict")
+    }).optional(),
+    endpoints: z.record(z.string().min(1), z.object({
+      provider: z.string().min(1),
+      baseUrl: z.url().optional(),
+      secretRef: z.string().min(1).optional(),
+      privacyTier: z.enum(["zdr_strict", "standard", "public_ok"]).default("zdr_strict")
+    })).optional()
   }),
   loopBreaker: z.object({
     taskMaxWakes: z.int().default(5),
@@ -288,6 +299,16 @@ export const NarinConfigSchema = z.object({
         code: "custom",
         path: ["packs", "github", "bot_account", "username"],
         message: "bot_account.username is required when bot_account.enabled is true"
+      });
+    }
+  }
+  const FORBIDDEN_KEY_PREFIXES = ["sk-", "sk-ant-", "sk-or-", "AIza", "gsk_"] as const;
+  for (const [epKey, ep] of Object.entries(cfg.llm.endpoints ?? {})) {
+    if (ep.secretRef && FORBIDDEN_KEY_PREFIXES.some((prefix) => ep.secretRef!.startsWith(prefix))) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["llm", "endpoints", epKey, "secretRef"],
+        message: "Literal API keys are forbidden in narin.yaml; specify an env variable name in secretRef"
       });
     }
   }

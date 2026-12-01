@@ -36,15 +36,15 @@
    - `src/shared/clock.ts`: `Clock` interface (`nowMs()`, `nowIsoUtc()`), `SystemClock`, `TestClock`.
    - `src/shared/types.ts`: `TaskStatus` `as const` object and `TaskStatusSchema` covering the exact **9 canonical task states** (`QUEUED`, `RUNNING`, `SLEEPING_QUOTA`, `RECONCILING`, `CRASHED_UNKNOWN`, `QUARANTINED_MANUAL`, `VETO_BLOCKING`, `COMPLETED`, `FAILED`), `ExecutionKind` (`local_turn | local_script | remote_antigravity | audit_recovery`), `ExecutionStatus`, `AgentTier` (`fast | medium | heavy`), `AccountStatus` (`READY | COOLDOWN | DISABLED`), `OutboxStatus`, `AuditorVerdictSeverity` (`VETO_BLOCKING | WARN_DEGRADED` — explicitly NOT a task state), and `generateUuidV7(nowMs)`.
    - `src/shared/errors.ts`: `NarinError` base class and typed subclasses (`ValidationError`, `StorageError`, `SqliteBusyError`, `EvidenceError`, `DiskSpaceError`, `PathTraversalError`, `SecurityError`, `BudgetExceededError`, `LoopBreakerError`, `GuardrailError`).
-   - `src/shared/config.ts`: `NarinConfigSchema` (`Zod v4` with `.meta({ id: "NarinConfig", title: "Narin Runtime Configuration" })`), locking defaults: `stateDir: "/var/lib/narin"`, `dbPath: "/var/lib/narin/state.db"`, `evidenceDir: "/var/lib/narin/evidence"`, `evidenceMaxBytes: 2_097_152`, `evidenceMaxDiskBytes: 268_435_456`, `evidenceTtlDays: 14`, `minFreeDiskPercent: 10`, `walWarnBytes: 33_554_432`, `localScriptTimeoutMs: 15_000`, `maxConcurrentLocalScripts: 1`, `reconcileDeadlineMs: 900_000`, `maxEscalations: 1`, `maxLlmTurnsPerTask: 4`.
+   - `src/shared/config.ts`: `NarinConfigSchema` (`Zod v4` with `.meta({ id: "NarinConfig", title: "Narin Runtime Configuration" })`), locking defaults: `stateDir: "/var/lib/narin"`, `dbPath: "/var/lib/narin/state.db"`, `evidenceDir: "/var/lib/narin/evidence"`, `evidenceMaxBytes: 2_097_152`, `evidenceMaxDiskBytes: 268_435_456`, `evidenceTtlDays: 14`, `minFreeDiskPercent: 10`, `walWarnBytes: 33_554_432`, `localScriptTimeoutMs: 15_000`, `maxConcurrentLocalScripts: 1`, `reconcileDeadlineMs: 900_000`, `maxEscalations: 1`, `maxLlmTurnsPerTask: 4`; plus `ADR-0028` additive optional `llm.defaultEndpoint?` / `privacyPolicy?` / `endpoints?` and `superRefine` literal key prefix ban (`sk-`, `sk-ant-`, `sk-or-`, `AIza`, `gsk_`).
    - `src/shared/logger.ts`: `Logger` interface (`debug`, `info`, `warn`, `error`, `critical`) and `createRedactingLogger` scrubbing Bearer tokens, API keys, and `.env`-formatted secrets.
    - `src/shared/sqlite.ts`: Narrow `WriteTx`, `ReadTx`, and `DbSession` (`withWriteTx<T>`, `withReadTx<T>`) port interfaces requiring strictly synchronous callbacks.
    - `src/shared/ports.ts`: `FORK-1..4` and runtime isolation port interfaces:
      - `WorkerBridgePort` (`FORK-1`: `dispatchJob`, `queryJob`, `onHeartbeat`, `onComplete`),
-     - `WorkstationExecutorAdapter` and `AccountCredentialProvider` (`FORK-2`),
+     - `WorkstationExecutorAdapter` and `AccountCredentialProvider` (`FORK-2`, w/ `ADR-0028` optional `provider?` filter),
      - `ChannelAdapterPort` and `ChannelAdapterRegistry` (`FORK-3`),
      - `PrecedentGovernancePort` (`FORK-4`),
-     - `LlmTransportPort` and `HostOpsShimPort`.
+     - `LlmTransportPort` (w/ `ADR-0028` optional `call_id?`, `provider_meta?`, `tainted_context?`, `privacy_tier?`, `LlmTransportError`) and `HostOpsShimPort`.
    - `src/shared/index.ts`: Sole public barrel for `src/shared/`, plus `src/shared/shared.test.ts`.
 
 3. **Slice `01` Modules (`src/slices/01-runtime-and-storage/` — 7 modules + co-located tests):**

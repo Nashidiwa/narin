@@ -29,13 +29,13 @@
      - Serializes execution via an async mutex enforcing **`max_concurrent_local_scripts = 1`** (bounding worst-case burst `185 + 8 + 40 = 233 MB < MemoryMax=256M`).
      - Spawns `child_process.spawn(cmd, args, { shell: false, stdio: ["ignore", "pipe", "pipe"] })`, streams `stdout`/`stderr` chunks directly into `evidenceStore.openWriter(execId, cmdLine)` starting at byte offset `512`, terminates via `SIGTERM` -> `2_000 ms` grace -> `SIGKILL` on `timeout_ms = 15_000` or `2_096_594`-byte body cap breach (`2_097_152` total bytes including `46`-byte truncation marker), and calls `finalize(exitCode, clock.nowIsoUtc())`.
    - `loop-breaker.ts` (+ `loop-breaker.test.ts`): `createLoopBreaker({ session, clock, logger })`:
-     - Atomic `BEGIN IMMEDIATE` evaluation across 3 hierarchical windows in `loop_breaker_windows`:
+     - Atomic `BEGIN IMMEDIATE` evaluation across 3 hierarchical windows in `loop_breaker_windows` (external ingress and recovery wakes ONLY; internal `QUOTA_ROTATE_NEXT_ACCOUNT` and `QUOTA_SINGLE_SLOT_WAKEUP` re-dispatches bypass all 3 scopes per [`ADR-0028`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md)):
        1. Per-`task_id`: trips at `> 5` wakes per `10 min`, transitioning `task_id -> QUARANTINED_MANUAL`.
        2. Cross-retry `(source_channel, dedup_fingerprint, project_id)`: trips at `> 5` wakes per `15 min`, blocking retry-minted fresh `task_id`s.
        3. Global rate cap: `> 20` wakes per `1 min`, deferring non-P0 tasks and emitting a `CRITICAL` alert.
    - `budget-breaker.ts` (+ `budget-breaker.test.ts`): `createBudgetBreaker({ session, clock, tierHourlyLimits, globalHourlyLimit, logger })`:
      - `reserveTokens({ tier, estimatedPromptTokens, maxTokens })`: inside `withWriteTx` prior to any LLM HTTP call, deducts `reserved = estimatedPromptTokens + maxTokens` from both per-tier (`fast`/`medium`/`heavy`) and global `budget_buckets` (`hour_epoch`); throws `BudgetExceededError` + emits `CRITICAL` alert on breach.
-     - `reconcileTokens({ reservationId, actualInputTokens, actualOutputTokens })`: adjusts bucket usage to actual tokens on clean completion; aborted/timed-out streams lacking usage metadata retain the conservative `reserved` charge.
+     - `reconcileTokens({ reservationId, actualInputTokens, actualOutputTokens, outcome })`: adjusts bucket usage to actual tokens on clean completion; accepts `outcome: "completed" | "aborted_pre_response"` (`ADR-0028` `04a:437` fix), charging `0` (releasing `reserved`) on `"aborted_pre_response"` when `actualTokens === null` while retaining `reserved` on `"completed"` streams missing usage metadata.
    - `outbox.ts` (+ `outbox.test.ts`): `createOutboxDispatcher({ session, clock, logger })`:
      - Validates payloads with `OutboxPayloadSchema` (`Zod v4`) and enforces deterministic `idempotency_key = "${exec_id}:${step}"`.
      - Step 1 (`stageEffect`): inside `withWriteTx`, inserts `executions` (`RUNNING`) and `outbox_effects` (`PENDING`, `external_ack_at = NULL`).

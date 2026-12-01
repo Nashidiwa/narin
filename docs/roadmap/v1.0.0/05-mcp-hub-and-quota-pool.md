@@ -30,7 +30,7 @@
    - `accounts`, `tasks`, `executions`, `outbox_effects`, `daemon_meta` (plus isolated workstation-local ledger in `runner-client.ts`).
 
 2. **Slice `05` Modules & Workstation Entrypoint (`src/slices/05-mcp-hub-and-quota-pool/` — 8 modules + `src/app/runner.ts` + co-located tests):**
-   - `bridge-schemas.ts` (+ `bridge-schemas.test.ts`): `Zod v4` bridge control-frame and tool schemas importing strictly `zod/v4`.
+   - `bridge-schemas.ts` (+ `bridge-schemas.test.ts`): `Zod v4` bridge control-frame and tool schemas importing strictly `zod/v4` (including `ADR-0028` optional/defaulted `supported_harnesses.default(["agy"])`, `harness_id.default("agy")`, `model_hint?`, and `error_kind?`).
    - `auth.ts` (+ `auth.test.ts`): Scoped Bearer token verifier (`read_only`, `append_only`, `bridge_worker`):
      - Compares SHA-256 token digests strictly via `crypto.timingSafeEqual`.
      - Enforces per-token sliding/fixed-window rate limiting (`<= 30 rpm` for `append_logs`).
@@ -44,10 +44,10 @@
      - Enforces 2-phase leased claim (`5s` `DELIVERED` ACK + `15s` `EXEC_STARTED` lease) and `30–60s` heartbeats (`180s` stall timeout).
      - Records `outbox_effects` ACK (`external_ack_at`) via Slice `02`, dispatches `QUERY_JOB(idempotency_key)` on reconnect for `RECONCILING` tasks before `reconcile_deadline_ms` expiry, and streams incoming `JOB_RESULT` artifacts into `/var/lib/narin/evidence/<exec_id>.log` via Slice `01` `EvidenceStore` (512-byte offset-`0` header + `fsyncSync`) prior to Evidence Gate verification.
    - `quota-pool.ts` (+ `quota-pool.test.ts`): Account pool & `SLEEPING_QUOTA` coordinator:
-     - Selects next account via `SELECT * FROM accounts WHERE status = 'READY' OR (status = 'COOLDOWN' AND cooldown_until <= :now) ORDER BY priority ASC, last_used_at ASC LIMIT 1`.
+     - Selects next account scoped to `provider = 'antigravity'` (`ADR-0028` / `04c:229`: `WHERE provider = 'antigravity' AND (status = 'READY' OR (status = 'COOLDOWN' AND cooldown_until <= :now)) ORDER BY priority ASC, last_used_at ASC LIMIT 1`).
      - Computes `cooldown_until = vps_now_ms + retry_after_ms + 5000` strictly from relative `retry_after_ms` (zero workstation clock trust).
      - Steps opaque rate-limit errors along `5m (300_000) -> 15m (900_000) -> 60m (3_600_000) -> 4h (14_400_000 cap)` via `accounts.consecutive_opaque_errors`, resetting to `0` on clean completion.
-     - **Single-Slot Serialized Wakeup (`RT-5.1`):** On `min(cooldown_until)` timer expiry, transitions strictly `1` task (`ORDER BY priority ASC, created_at ASC LIMIT 1`) from `SLEEPING_QUOTA -> QUEUED`; subsequent sleeping tasks pop only after lease acquisition succeeds, with at most `1` coalesced `INFO` alert per exhaustion episode.
+     - **Single-Slot Serialized Wakeup (`RT-5.1`):** On `min(cooldown_until)` timer expiry (`provider = 'antigravity'`), transitions strictly `1` task (`ORDER BY priority ASC, created_at ASC LIMIT 1`) from `SLEEPING_QUOTA -> QUEUED` bypassing `LoopBreaker` (`ADR-0028`); subsequent sleeping tasks pop only after lease acquisition succeeds, with at most `1` coalesced `INFO` alert per exhaustion episode.
    - `runner-client.ts` (+ `runner-client.test.ts`): Workstation execution engine implementing `WorkstationExecutorAdapter` and `AccountCredentialProvider` (`FORK-2` Default, graceful fallback to single-account `(C)`):
      - Persists `RECEIVED` into a workstation-local idempotency ledger keyed by `idempotency_key` + `job_id` before spawning.
      - Creates an isolated Git worktree per `job_id`, invokes headless `agy -p --output-format stream-json` with `permissions.allow` + stream-output progress timeout, answers `QUERY_JOB`, and detects OS sleep clock jumps (`delta > 15_000 ms` -> `PAUSED_SLEEP` / abort).

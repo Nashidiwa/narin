@@ -1,6 +1,6 @@
 # Blueprints — `v1.0.0` Frozen Baseline
 
-> **Hub & Provenance:** Frozen `v1.0.0` implementation contracts (`<= 550` lines and `<= 28,672` B per file). Up: [`../README.md`](../README.md), [`../../roadmap/v1.0.0/README.md`](../../roadmap/v1.0.0/README.md), [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md).
+> **Hub & Provenance:** `v1.0.0` implementation contracts (`<= 550` lines and `<= 28,672` B per file; `02a`, `02c`, `03b`, `04a`, `04c`, `04d` carry additive readiness seams per [`ADR-0028`](../../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md), while `01-database-schema.md` stays untouched). Up: [`../README.md`](../README.md), [`../../roadmap/v1.0.0/README.md`](../../roadmap/v1.0.0/README.md), [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md).
 
 ---
 
