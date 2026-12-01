@@ -13,10 +13,10 @@
 2. **Upstream Code Dependencies:**
    - `src/shared/index.ts` and public `index.ts` barrels of Slices `01` through `05` (`01-runtime-and-storage`, `02-guardrails-and-recovery`, `03-governance-and-memory`, `04-llm-gateway-and-council`, `05-mcp-hub-and-quota-pool`).
 3. **Runtime, Package & Hardening Invariants:**
-   - Add AGPL-3.0-compatible runtime dependencies `croner` and cache-trimmed `oceanic.js` (or minimal `ws` + `discord-api-types`) to `package.json`. **Unconfigured `discord.js` is explicitly banned.**
+   - Add AGPL-3.0-compatible runtime dependencies `croner` and cache-trimmed `oceanic.js` (`MIT`, installed with `--omit=optional`) to `package.json`. **Unconfigured `discord.js` is explicitly banned.**
    - Node 24 V8 flags `--max-old-space-size=128 --optimize-for-size` MUST be passed directly on the `node` CLI (`ExecStart=/usr/bin/node --max-old-space-size=128 --optimize-for-size dist/app/daemon.js` and `... --test`); never place `--optimize-for-size` in `NODE_OPTIONS`.
-   - Both `/var/run/docker.sock` and `docker-socket-proxy` are **prohibited**; host container ops route strictly through `narin-ops`.
-   - Single `DatabaseSync` ownership: `src/app/cli.ts` communicates with the running daemon via the authenticated `127.0.0.1` HTTP API rather than opening a competing writer connection against `/var/lib/narin/state.db`.
+   - Both `/var/run/docker.sock` and `docker-socket-proxy` are **prohibited**, and `sudo -n` is **prohibited** under `NoNewPrivileges=yes`; host ops route strictly over `/run/narin-ops/ops.sock` (`narin-ops.socket` / `narin-ops.service`).
+   - Single `DatabaseSync` ownership: `src/app/cli.ts` communicates with the running daemon strictly via the authenticated `127.0.0.1` HTTP API (zero direct `01`–`05` or `node:sqlite` imports, preserving `07/setup.ts` zero-DB isolation).
 
 ---
 
@@ -26,31 +26,32 @@
    - Operational owner of `schedules` (`next_run_at`, deterministic probe schedules).
 
 2. **Slice `06` Modules (`src/slices/06-channels-scheduler-hardening/` — 6 modules + co-located tests):**
-   - `discord-adapter.ts` (+ `discord-adapter.test.ts`): Implements `ChannelAdapterPort` (`FORK-3` Default) using cache-trimmed `oceanic.js` (or minimal `ws` + `discord-api-types`):
+   - `discord-adapter.ts` (+ `discord-adapter.test.ts`): Implements `ChannelAdapterPort` (`FORK-3` Default) using cache-trimmed `oceanic.js` (`--omit=optional`):
      - Minimal Gateway Intents with `collectionLimits` set to `0` across messages, members, users, presences, threads, emojis, stickers, and voice states.
+     - Enforces `channels.discord.allowedUserIds` / `allowedGuildIds` authorization on `/approve`, `/resume`, and `/cancel`.
      - Supports `channels.discord.enabled = false` disable toggle (`~25–40 MB` RSS savings).
      - Enforces `OutboxDispatcher` coalescing for `SLEEPING_QUOTA` `INFO` alerts and exposes `/about` returning the AGPL-3.0 §13 Corresponding Source link.
-   - `http-api.ts` (+ `http-api.test.ts`): Shared `node:http` server bound strictly to `127.0.0.1` or WireGuard/mTLS (`0.0.0.0` plain HTTP rejected):
+   - `http-api.ts` (+ `http-api.test.ts`): Shared `node:http` server bound strictly to loopback (`127.0.0.1`, `::1`, `localhost`) when `!tls.enabled`:
      - Mounts Slice `05` `McpHttpRouter` (`/mcp`) and WebSocket upgrade (`/bridge/ws`).
-     - Exposes authenticated HTTP Liaison API (`/api/commands` including `/approve deploy <id>` and `/approve github_external_pr <id>`, `/api/status`, `/api/tasks`, `/api/precedents/:id/approve`) validated via `Zod v4` `.safeParse()` (mapping invalid inputs to HTTP `400`).
-     - Mounts optional read-only `DashboardUiPort` routes when registered by `daemon.ts` (`ui.dashboard.enabled = true`, lazy-loaded from Slice `07`).
+     - Exposes authenticated HTTP Liaison API requiring **`operator_admin`** Bearer scope on mutating `POST /api/commands` (`run`, `approve`, `resume`, `cancel`) and `POST /api/precedents/:id/approve` (stamping actor from `token.id`) and `read_only` on `GET /api/status`, `/api/tasks`, validated via `Zod v4` `.safeParse()` (HTTP `400`).
+     - Mounts optional read-only `DashboardUiPort` routes when registered by `daemon.ts` (`ui.dashboard.enabled = true`, enforcing peer-IP loopback/Tailscale checks and `maxSseClients <= 8`).
      - Exposes public `GET /source` returning the AGPL-3.0 §13 Corresponding Source URL, version/commit metadata, and license notice.
-   - `cli-adapter.ts` (+ `cli-adapter.test.ts`): Structured command parser and operator dispatcher (`/status`, `/run`, `/approve`, `/resume`, `/cancel`, `/quota`, `/about`) supporting HTTP client mode against `127.0.0.1` `http-api.ts` and deterministic routing to `HybridRouter` / `PrecedentGovernancePort`.
+   - `cli-adapter.ts` (+ `cli-adapter.test.ts`): Pure HTTP-client command dispatcher (`/status`, `/run`, `/approve`, `/resume`, `/cancel`, `/quota`, `/about`) talking to `127.0.0.1` `http-api.ts` (never importing Slices `01`–`05` or `node:sqlite`), while daemon-side `http-api.ts` invokes `HybridRouter` / `PrecedentGovernancePort`.
    - `scheduler.ts` (+ `scheduler.test.ts`): `croner` + SQLite `schedules` (`next_run_at`) coordinator:
      - Runs `0`-token deterministic health probes (HTTP checks, `ops-shim` logs, disk %, cgroup v2 `memory.events`), waking `04/AuditorService` **only** on probe failure or anomaly.
      - Schedules periodic `01/WalWatchdog` checkpoints, `01/EvidenceStore` 14-day / 256 MiB FIFO reaping, `10s` `/var/lib/narin/heartbeat_liveness` updates, `05/QuotaPoolManager` `SLEEPING_QUOTA` `LIMIT 1` wakeup ticks, and `02/enforceReconcileDeadlines()` (`RECONCILING -> QUARANTINED_MANUAL`).
-   - `ops-shim.ts` (+ `ops-shim.test.ts`): Implements `HostOpsShimPort` executing the 6 allowlisted `narin-ops` subcommands (`status`, `logs --tail <1..200>`, `restart`, `stage-deploy`, `promote-prod`, `rollback-prod`) over a restricted Unix socket or `sudo -n /usr/local/bin/narin-ops` with `shell: false`, explicit arg arrays, bounded output, zero `Config.Env` exposure, and hard rejection of `narin.service` on all autonomous mutating subcommands (`restart`, `stage-deploy`, `promote-prod`, `rollback-prod`).
+   - `ops-shim.ts` (+ `ops-shim.test.ts`): Implements `HostOpsShimPort` executing the 6 allowlisted `narin-ops` subcommands (`status`, `logs --tail <1..200>`, `restart`, `stage-deploy`, `promote-prod`, `rollback-prod`) strictly over `/run/narin-ops/ops.sock` (`shell: false`, zero `sudo -n`, zero `Config.Env` exposure, single-line validation + `--` markers, hard rejection of `narin.service` / `narin-ops.service` on all autonomous mutating subcommands).
    - `index.ts`: Public Slice `06` barrel exporting `ChannelAdapterRegistry`, `DiscordAdapter`, `HttpApiServer`, `CliAdapter`, `CronScheduler`, and `OpsShimClient`.
 
-3. **Composition Roots & Hardening Artifacts (`src/app/` + host/CI templates):**
-   - `src/app/daemon.ts` (+ `src/app/daemon.e2e.test.ts`): VPS `systemd` entrypoint wiring:
-     1. `NarinConfigSchema` validation and Slices `01`–`06` construction (plus conditional dynamic `await import(...)` of enabled Slice `07` `ToolPackPort` packs and `DashboardUiPort`).
+3. **Composition Roots & Hardening Artifacts (`src/app/`, `deploy/`, `scripts/`):**
+   - `src/app/daemon.ts` (+ `src/app/daemon.e2e.test.ts`): VPS `systemd` entrypoint accepting optional injected loader hooks (`loadOptionalPacks?`, `loadSetupWizard?` defaulting to no-ops in Slice `06` so `tsc` passes with zero Slice `07` module specifiers until Slice `07` wires literal `await import(...)`):
+     1. `NarinConfigSchema` validation and Slices `01`–`06` construction (plus invoking injected optional pack / `DashboardUiPort` loaders).
      2. Late-bound `WorkerBridgePort` wiring (`04` <- `05`, preserving zero `04 -> 05` module import).
      3. **Synchronous Pre-Trigger Boot Crash Recovery Gate** (`02/runBootRecoveryGate` + `03/ConfigSyncService` + `03/MemoryStore.reconcileStartupMicroBatches`) **before** starting `http-api`, `outbound-bridge`, `discord-adapter`, or `scheduler`.
      4. Signal handlers for `SIGHUP` (safe config/agent reload) and `SIGTERM`/`SIGINT` (`02/ShutdownHandler` writing `/var/lib/narin/CLEAN_SHUTDOWN`).
-   - `src/app/cli.ts`: Thin operator CLI composition root delegating to `06/cli-adapter.ts` and conditionally lazy-importing `07/setup.ts` (`zero-DB` barrel) for `narin init` / `narin setup`.
-   - `narin.service`: Hardened `systemd` unit template (`User=narin`, `DynamicUser=no`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `ProtectKernelLogs=yes`, `StateDirectory=narin`, `ReadWritePaths=/var/lib/narin`, `MemoryHigh=200M`, `MemoryMax=256M`, `ExecStart=/usr/bin/node --max-old-space-size=128 --optimize-for-size dist/app/daemon.js`).
-   - `narin-ops` policy/template and CI dependency license checker enforcing strictly `MIT`, `ISC`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MPL-2.0`, `GPL-3.0`, `AGPL-3.0`, and Public Domain (`Unlicense` / `CC0-1.0`).
+   - `src/app/cli.ts`: Thin zero-DB operator CLI composition root delegating to `06/cli-adapter.ts` and accepting an optional `loadSetupWizard?` hook (wired to `await import("../slices/07-optional-packs-setup-ui/setup.ts")` in Slice `07`).
+   - `deploy/narin.service`, `deploy/narin-ops.socket`, `deploy/narin-ops.service`, `deploy/narin-ops-allowlist.example.json`: Hardened `systemd` units (`SupplementaryGroups=narin-ops`, `EnvironmentFile=/etc/narin/.env`, `ReadWritePaths=/var/lib/narin /run/narin-ops`, `MemoryMax=256M`, `ExecStart=/usr/bin/node --max-old-space-size=128 --optimize-for-size /opt/narin/dist/app/daemon.js`) and Tier 2 Unix socket daemon (`src/app/narin-ops-daemon.ts` or `ops/` entrypoint).
+   - `scripts/check-licenses.mjs`: CI dependency license checker enforcing strictly `MIT`, `ISC`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MPL-2.0`, `GPL-3.0`, `AGPL-3.0`, and Public Domain (`Unlicense` / `CC0-1.0`).
 
 4. **Ordered Implementation Sub-Steps:**
    1. Implement `ops-shim.ts` (`HostOpsShimPort`) and `narin-ops` allowlist policy.
@@ -74,5 +75,5 @@
    - **Discord Cache & Toggle:** Verify `discord.js` absent from `package.json`/lockfile, verify `collectionLimits` equals `0` across all entity caches, and verify `channels.discord.enabled = false` bypasses gateway connection cleanly.
    - **AGPL-3.0 §13 Endpoints:** `GET /source` returns HTTP `200` with Corresponding Source URL and AGPL-3.0 notice; Discord `/about`, CLI `/about`, and MCP `sourceUrl` metadata report the identical configured source URL.
    - **0-Token `croner` Probes:** Healthy HTTP/disk/cgroup probes trigger `0` LLM calls; simulated probe anomaly invokes `04/AuditorService`.
-   - **`narin-ops` Allowlist:** Non-allowlisted service names, shell metacharacters, commands outside the 6 allowlisted subcommands (`status`, `logs --tail <1..200>`, `restart`, `stage-deploy`, `promote-prod`, `rollback-prod`), or any autonomous mutating call targeting `narin.service` fail pre-spawn with `SecurityError`/`ValidationError`.
+   - **`narin-ops` Allowlist & HTTP Guards:** Non-allowlisted service names, newline/multichar injection, commands outside the 6 allowlisted subcommands, or any autonomous mutating call targeting `narin.service` / `narin-ops.service` fail pre-dispatch (`SecurityError`/`ValidationError`); `append_only` tokens fail `POST /api/commands` (`403`), `/dashboard/*` rejects non-loopback/non-Tailscale peers even under TLS, and `src/app/cli.ts` imports zero `01`–`05` or `node:sqlite` modules.
    - **Full Daemon E2E Smoke (`daemon.e2e.test.ts`):** Boots `daemon.ts` in an isolated temp dir with mocked ports -> confirms Boot Recovery Gate converts pre-seeded `RUNNING` local/remote tasks to `CRASHED_UNKNOWN`/`RECONCILING` before HTTP/WS listeners accept traffic -> verifies Tier-0 `/status` (`0` LLM tokens) -> verifies single-turn LLM + 512-byte Evidence Gate `COMPLETED` -> verifies `SLEEPING_QUOTA` `LIMIT 1` wakeup -> verifies `reconcile_deadline_ms` expiry -> `QUARANTINED_MANUAL` -> verifies `GET /source` -> verifies `SIGTERM` writes `CLEAN_SHUTDOWN` -> asserts `process.memoryUsage().rss < 185 * 1024 * 1024` and clean `git status --porcelain`.

@@ -23,6 +23,7 @@ export const EVIDENCE_DISK_CAP_BYTES = 268_435_456; // 256 MiB
 
 const EXIT_CODE_LINE_RE = new RegExp("^exit_code:\\s*(-?\\d+)\\s*$");
 const UTC_ISO_LINE_RE = new RegExp("^timestamp:\\s*(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{3})?Z)\\s*$");
+const EXEC_ID_RE = new RegExp("^[A-Za-z0-9._-]+$");
 
 export type EvidenceWriterState = {
   readonly fd: number;
@@ -67,22 +68,34 @@ export function openEvidenceWriter(
   startedIsoUtc: string,
   command: string
 ): EvidenceWriterState {
-  const stats = fs.statfsSync(evidenceDir);
+  if (!EXEC_ID_RE.test(execId)) {
+    throw new Error(`ValidationError: invalid execId "${execId}"`);
+  }
+  const realDir = fs.realpathSync(evidenceDir);
+  const stats = fs.statfsSync(realDir);
   const freePercent = (Number(stats.bavail) / Math.max(1, Number(stats.blocks))) * 100;
   if (freePercent < 10) {
-    reapEvidenceStore(evidenceDir, Date.now());
-    const afterStats = fs.statfsSync(evidenceDir);
+    reapEvidenceStore(realDir, Date.now(), true);
+    const afterStats = fs.statfsSync(realDir);
     const afterPercent = (Number(afterStats.bavail) / Math.max(1, Number(afterStats.blocks))) * 100;
     if (afterPercent < 10) {
       throw new Error(`DiskSpaceError: free space ${afterPercent.toFixed(2)}% below 10% threshold`);
     }
   }
 
-  const filePath = path.join(evidenceDir, `${execId}.log`);
-  const flags = fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_TRUNC;
+  const filePath = path.resolve(realDir, `${execId}.log`);
+  if (!filePath.startsWith(realDir + path.sep)) {
+    throw new Error(`PathTraversalError: "${filePath}" escapes ${realDir}`);
+  }
+  const flags = fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW;
   const fd = fs.openSync(filePath, flags, 0o640);
-  const headerBuf = buildInitialHeader512(startedIsoUtc, command);
-  fs.writeSync(fd, headerBuf, 0, HEADER_BYTES, 0);
+  try {
+    const headerBuf = buildInitialHeader512(startedIsoUtc, command);
+    fs.writeSync(fd, headerBuf, 0, HEADER_BYTES, 0);
+  } catch (err) {
+    fs.closeSync(fd);
+    throw err;
+  }
 
   return {
     fd,
@@ -131,15 +144,19 @@ export function finalizeEvidenceWriter(
   if (state.closed) {
     return;
   }
+  const safeCode = Number.isInteger(exitCode) ? String(exitCode).slice(0, 12) : "1";
   const patchBuf = Buffer.alloc(PATCH_BYTES, 0x20);
-  const line1 = `exit_code: ${String(exitCode).padEnd(12, " ")}\n`;
+  const line1 = `exit_code: ${safeCode.padEnd(12, " ")}\n`;
   const line2 = `timestamp: ${finishedIsoUtc.slice(0, 28).padEnd(28, " ")}\n`;
   patchBuf.write(line1, 0, "ascii");
   patchBuf.write(line2, 24, "ascii");
-  fs.writeSync(state.fd, patchBuf, 0, PATCH_BYTES, 0);
-  fs.fsyncSync(state.fd);
-  fs.closeSync(state.fd);
-  state.closed = true;
+  try {
+    fs.writeSync(state.fd, patchBuf, 0, PATCH_BYTES, 0);
+    fs.fsyncSync(state.fd);
+  } finally {
+    fs.closeSync(state.fd);
+    state.closed = true;
+  }
 }
 
 export function verifyEvidenceHeader(
@@ -151,12 +168,12 @@ export function verifyEvidenceHeader(
   if (!resolved.startsWith(allowedRoot + path.sep)) {
     throw new Error(`PathTraversalError: "${candidatePath}" escapes ${allowedRoot}`);
   }
-  const stat = fs.statSync(resolved);
-  if (stat.size < HEADER_BYTES) {
-    throw new Error(`EvidenceError: file size ${stat.size} < 512 bytes`);
-  }
-  const fd = fs.openSync(resolved, fs.constants.O_RDONLY);
+  const fd = fs.openSync(resolved, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size < HEADER_BYTES) {
+      throw new Error(`EvidenceError: invalid file or size ${stat.size} < 512 bytes`);
+    }
     const buf = Buffer.alloc(HEADER_BYTES);
     const bytesRead = fs.readSync(fd, buf, 0, HEADER_BYTES, 0);
     if (bytesRead < HEADER_BYTES) {
@@ -179,13 +196,17 @@ export function verifyEvidenceHeader(
   }
 }
 
-export function reapEvidenceStore(evidenceDir: string, nowMs: number): number {
+export function reapEvidenceStore(evidenceDir: string, nowMs: number, emergencyReclaim = false): number {
   const entries = fs.readdirSync(evidenceDir, { withFileTypes: true })
     .filter((d) => d.isFile() && d.name.endsWith(".log"))
-    .map((d) => {
+    .flatMap((d) => {
       const fullPath = path.join(evidenceDir, d.name);
-      const st = fs.statSync(fullPath);
-      return { fullPath, size: st.size, mtimeMs: st.mtimeMs };
+      try {
+        const st = fs.statSync(fullPath);
+        return [{ fullPath, size: st.size, mtimeMs: st.mtimeMs }];
+      } catch {
+        return [];
+      }
     })
     .sort((a, b) => a.mtimeMs - b.mtimeMs);
 
@@ -195,10 +216,15 @@ export function reapEvidenceStore(evidenceDir: string, nowMs: number): number {
   for (const item of entries) {
     const expired = nowMs - item.mtimeMs > EVIDENCE_TTL_MS;
     const overCap = totalBytes > EVIDENCE_DISK_CAP_BYTES;
-    if (expired || overCap) {
-      fs.unlinkSync(item.fullPath);
-      totalBytes -= item.size;
-      removed++;
+    const freeLow = emergencyReclaim && Number(fs.statfsSync(evidenceDir).bavail) / Math.max(1, Number(fs.statfsSync(evidenceDir).blocks)) < 0.10;
+    if (expired || overCap || freeLow) {
+      try {
+        fs.unlinkSync(item.fullPath);
+        totalBytes -= item.size;
+        removed++;
+      } catch {
+        // Ignore ENOENT on concurrent unlink
+      }
     }
   }
   return removed;
@@ -237,10 +263,19 @@ export function writeMemoryFileAtomic(
   db: DatabaseSync,
   memoryRoot: string,
   entry: MemoryIndexEntry,
-  serializedMarkdown: string
+  serializedMarkdown: string,
+  exclusive = false
 ): { readonly contentHash: string; readonly byteSize: number } {
-  const cleanRel = entry.relPath.startsWith("/memory/") ? entry.relPath.slice(8) : entry.relPath;
-  const absTarget = path.resolve(memoryRoot, cleanRel);
+  const realRoot = fs.realpathSync(memoryRoot);
+  const cleanRel = entry.relPath.replace(/^\/+/, "").replace(/^memory\//, "");
+  const absTarget = path.resolve(realRoot, cleanRel);
+  if (!absTarget.startsWith(realRoot + path.sep)) {
+    throw new Error(`PathTraversalError: "${entry.relPath}" escapes ${realRoot}`);
+  }
+  if (exclusive && fs.existsSync(absTarget)) {
+    throw new Error(`ConflictError: memory log "${entry.relPath}" already exists`);
+  }
+  fs.mkdirSync(path.dirname(absTarget), { recursive: true });
   const tmpPath = `${absTarget}.tmp.${crypto.randomUUID()}`;
   const rawBuf = Buffer.from(serializedMarkdown, "utf8");
   const contentHash = crypto.createHash("sha256").update(rawBuf).digest("hex");
@@ -249,10 +284,15 @@ export function writeMemoryFileAtomic(
   try {
     fs.writeSync(fd, rawBuf, 0, rawBuf.length, 0);
     fs.fsyncSync(fd);
-  } finally {
+  } catch (err) {
     fs.closeSync(fd);
+    try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw err;
   }
+  fs.closeSync(fd);
   fs.renameSync(tmpPath, absTarget);
+  const dirFd = fs.openSync(path.dirname(absTarget), fs.constants.O_RDONLY);
+  try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
 
   upsertMemoryBatch(db, [{ ...entry, contentHash, byteSize: rawBuf.length }]);
   return { contentHash, byteSize: rawBuf.length };
@@ -269,7 +309,8 @@ export function upsertMemoryBatch(
       "INSERT INTO memory_files (file_id, path, title, project_id, source, tags_json, evidence_path, verdict_severity, fts_indexed_hash, byte_size, created_at, updated_at) " +
       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
       "ON CONFLICT(path) DO UPDATE SET " +
-      "title = excluded.title, tags_json = excluded.tags_json, evidence_path = excluded.evidence_path, " +
+      "title = excluded.title, project_id = excluded.project_id, source = excluded.source, " +
+      "tags_json = excluded.tags_json, evidence_path = excluded.evidence_path, " +
       "verdict_severity = excluded.verdict_severity, fts_indexed_hash = excluded.fts_indexed_hash, " +
       "byte_size = excluded.byte_size, updated_at = excluded.updated_at"
     );
@@ -304,13 +345,16 @@ export function upsertMemoryBatch(
 
 export async function reconcileMemoryMicroBatches(
   db: DatabaseSync,
-  dirtyEntries: ReadonlyArray<MemoryIndexEntry & { readonly contentHash: string; readonly byteSize: number }>
+  dirtyPaths: Iterable<string>,
+  loadEntry: (filePath: string) => (MemoryIndexEntry & { readonly contentHash: string; readonly byteSize: number }) | null
 ): Promise<number> {
   let batch: Array<MemoryIndexEntry & { readonly contentHash: string; readonly byteSize: number }> = [];
   let batchBytes = 0;
   let totalIndexed = 0;
 
-  for (const item of dirtyEntries) {
+  for (const filePath of dirtyPaths) {
+    const item = loadEntry(filePath);
+    if (!item) continue;
     const wouldExceedCount = batch.length >= FTS_BATCH_MAX_FILES;
     const wouldExceedBytes = batch.length > 0 && batchBytes + item.byteSize > FTS_BATCH_MAX_BYTES;
     if (wouldExceedCount || wouldExceedBytes) {

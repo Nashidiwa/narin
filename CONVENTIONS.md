@@ -52,101 +52,51 @@
 Use `z.toJSONSchema(schema)` for `@modelcontextprotocol/server` v2 tool `inputSchema`/`outputSchema` and config export. Attach `.describe("...")` and `.meta({ id, title })`. Derive types exclusively via `export type X = z.infer<typeof XSchema>;`.
 
 ### 2.3 Trust Boundary Parsing Rules
-Call `.safeParse()` (never `.parse()`) on all external inputs, mapping errors to `ValidationError`. `JSON.parse(...) as T` and `yaml.parse(...) as T` are banned. **7 Boundaries:** (1) Inbound `/mcp` & HTTP (`-32602`/`400`); (2) `/bridge/ws` frames; (3) YAML/`narin.yaml` via `yaml` (`ISC`) + `.safeParse()` (preserving `last_good_json`; `superRefine` bans literal API key prefixes `sk-`, `sk-ant-`, `sk-or-`, `AIza`, `gsk_`, [`ADR-0026`](./docs/adr/ADR-0026-multi-provider-schema-normalization-error-taxonomy-and-ssrf.md)); (4) LLM outputs (strip `<think>...</think>` prior to `.safeParse()`; non-mutating provider compiler per `ADR-0026`); (5) Outbound channels; (6) `ToolPackPort` (`tainted_context=true` + escaped `</untrusted_external_content>`); (7) Wizard (`0.0.0.0` ban) & `DashboardUiPort`.
+Call `.safeParse()` (never `.parse()`) on all external inputs (`ValidationError`). `JSON.parse(...) as T` and `yaml.parse(...) as T` are banned. **7 Boundaries:** (1) Inbound `/mcp` & HTTP (`64 KB` stream cap, `-32602`/`400`); (2) `/bridge/ws` (`2.5 MiB` `maxPayload`); (3) `narin.yaml` via `yaml` (`ISC`) + `.safeParse()` (`^[A-Z_][A-Z0-9_]{1,63}$` POSIX env-var allowlist on `*EnvVar`/`secretRef`, `z.url({ protocol: /^https?$/ })`); (4) LLM outputs (strip `<think>...</think>` prior to `.safeParse()`); (5) Outbound channels; (6) `ToolPackPort` (`tasks.tainted_context=1` + escaped `</untrusted_external_content>`); (7) Wizard (loopback-only plain HTTP) & `DashboardUiPort`.
 
 ---
 
 ## 3. Vertical-Slice Module Organization (`M2 -> M3` Contract)
 
-Every slice under `src/slices/` maps **1:1** to [`./ARCHITECTURE.md`](./ARCHITECTURE.md), [`./docs/roadmap/v1.0.0/README.md`](./docs/roadmap/v1.0.0/README.md), and [`./docs/roadmap/v1.1.0/README.md`](./docs/roadmap/v1.1.0/README.md).
+Every `v1.0.0` slice under `src/slices/` maps **1:1** to [`./ARCHITECTURE.md`](./ARCHITECTURE.md) and [`./docs/roadmap/v1.0.0/README.md`](./docs/roadmap/v1.0.0/README.md) (`v1.1.0`/`v1.2.0` extend existing slices).
 
 ### 3.1 Concrete Directory & File Tree
 ```text
 src/
-├── shared/ # Pure cross-cutting primitives (0 SQL DDL, 0 domain logic)
+├── shared/ # Pure cross-cutting primitives (0 SQL DDL, 0 domain logic; 9 files)
 │   ├── clock.ts # Clock, SystemClock, TestClock
-│   ├── config.ts # Constants & Zod v4 NarinConfigSchema
+│   ├── config.ts # Constants & Zod v4 NarinConfigSchema (w/ llm.tiers & repoDir)
 │   ├── errors.ts # Typed NarinError hierarchy
 │   ├── logger.ts # Secret-redacting JSON logger
-│   ├── ports.ts # WorkerBridge, ToolPack, HostOps, Dashboard, SlotLock ports
+│   ├── ports.ts # Bridge, ToolPack, HostOps, Dashboard, SlotLock, Egress ports
 │   ├── sqlite.ts # WriteTx / ReadTx / DbSession interfaces
+│   ├── ssrf.ts # Canonical IPv4/IPv6 CIDR guard & request({ lookup }) IP pin
 │   ├── types.ts # 9 TaskStatus constants & branded IDs
 │   └── index.ts # Sole public barrel for slices & app
 ├── slices/
-│   ├── 01-runtime-and-storage/ # Slice 01: runtime & storage
-│   │   ├── db.ts # Single DatabaseSync, PRAGMAs, BEGIN IMMEDIATE
-│   │   ├── migrations.ts # Forward-only DDL (14 canonical tables)
-│   │   ├── wal-watchdog.ts # wal_checkpoint & >32 MiB busy watchdog
-│   │   ├── evidence-store.ts # /var/lib/narin/evidence 512B header, 14d/256MB, <10% statfs
-│   │   ├── cgroup-telemetry.ts # cgroup v2 memory.events & 10s heartbeat_liveness
-│   │   ├── repositories.ts # Core CRUD repos (projects..daemon_meta)
-│   │   └── index.ts # Public Slice 01 barrel
-│   ├── 02-guardrails-and-recovery/ # Slice 02: guardrails, outbox & recovery
-│   │   ├── child-runner.ts # Streaming spawn(), ExecutionSlotLockPort (1x/15s, 2 MiB)
-│   │   ├── loop-breaker.ts # Channel+fingerprint+project, task_id & global caps
-│   │   ├── budget-breaker.ts # Pre-call token reservation & reconciliation
-│   │   ├── outbox.ts # Transactional outbox idempotency_key (exec_id:step)
-│   │   ├── boot-recovery.ts # Sync boot gate (CRASHED_UNKNOWN / RECONCILING)
-│   │   ├── shutdown.ts # SIGTERM/SIGINT CLEAN_SHUTDOWN & drain
-│   │   └── index.ts # Public Slice 02 barrel
-│   ├── 03-governance-and-memory/ # Slice 03: governance & crash-safe memory
-│   │   ├── frontmatter-schemas.ts # Zod v4 schemas (agents, playbooks, memory, principles)
-│   │   ├── git-sync.ts # One-way Git .md -> SQLite, clean-Git gate, disabled mark
-│   │   ├── principles.ts # Core Rules + proposed_precedents gate
-│   │   ├── memory-store.ts # Atomic .md write + memory_files/memory_fts + micro-batch
-│   │   ├── memory-search.ts # FTS5 BM25 + tag-filtered search
-│   │   ├── doc-reader.ts # fs.realpathSync() root-jailed doc reader
-│   │   └── index.ts # Public Slice 03 barrel
-│   ├── 04-llm-gateway-and-council/ # Slice 04: router, gateway & council
-│   │   ├── llm-client.ts # Abort-safe LLM client + budget reservation hook
-│   │   ├── tool-registry.ts # Capability compiler (FAST_LIAISON_ALLOWED_TOOLS & taint)
-│   │   ├── hybrid-router.ts # Deterministic 0-token router + Project Gatekeeper
-│   │   ├── turn-runner.ts # Single-turn execution + taint + Evidence Gate
-│   │   ├── escalation.ts # escalate_turn (memory + persistent count<=1)
-│   │   ├── council-debate.ts # Conflict-only 2-round JSON-diff debate
-│   │   ├── auditor.ts # Exception-only Auditor, 10% sample, VETO_BLOCKING
-│   │   └── index.ts # Public Slice 04 barrel
-│   ├── 05-mcp-hub-and-quota-pool/ # Slice 05: dual-role MCP, bridge & quota (8 files)
-│   │   ├── bridge-schemas.ts # Zod v4 bridge frame schemas (zod/v4 only)
-│   │   ├── auth.ts # timingSafeEqual scoped Bearer tokens & 30 rpm cap
-│   │   ├── inbound-mcp.ts # Streamable HTTP /mcp + /memory/external/ 16 KB cap
-│   │   ├── outbound-bridge.ts # Outbound TLS WS /bridge/ws, session_epoch, 5s/15s lease
-│   │   ├── quota-pool.ts # Relative retry_after_ms, backoff, LIMIT 1 wakeup
-│   │   ├── runner-client.ts # Workstation agy -p, worktree, ledger, sleep detect
-│   │   ├── workstation.ts # Zero-VPS-import barrel for src/app/runner.ts
-│   │   └── index.ts # Public Slice 05 VPS barrel
-│   ├── 06-channels-scheduler-hardening/ # Slice 06: channels, cron & ops shim
-│   │   ├── discord-adapter.ts # Cache-trimmed oceanic.js / ws + /about
-│   │   ├── http-api.ts # HTTP Liaison API + GET /source + DashboardUiPort mount
-│   │   ├── cli-adapter.ts # Local CLI commands (/status../about)
-│   │   ├── scheduler.ts # croner + next_run_at 0-token probes & GC ticks
-│   │   ├── ops-shim.ts # HostOpsShimPort client (6 cmds; narin.service ban)
-│   │   └── index.ts # Public Slice 06 barrel
-│   └── 07-optional-packs-setup-ui/ # Slice 07: lazy optional packs, UI & setup
-│       ├── web-pack.ts # SearchProviderPort + web_fetch (512 KB HTML, SSRF)
-│       ├── github-pack.ts # GitHubPort (RS256 App JWT, PAT, opt-in bot_account)
-│       ├── ops-deploy-pack.ts # stage/promote/rollback, verify_release, staging_smoke
-│       ├── dashboard-ui.ts # DashboardUiPort (<=150 KB static, i18n, read-only SSE)
-│       ├── setup-wizard.ts # @clack/prompts + Zod v4 wizard (shared/yaml/clack only)
-│       ├── setup.ts # Zero-DB barrel for src/app/cli.ts
-│       └── index.ts # Lazy-load registry for daemon.ts
-└── app/ # Thin composition roots
-    ├── daemon.ts # systemd daemon (+ lazy await import(".../07-.../index.ts"))
-    ├── cli.ts # Operator CLI (+ lazy await import(".../07-.../setup.ts"))
-    └── runner.ts # Workstation CLI (shared + 05/workstation.ts ONLY)
+│   ├── 01-runtime-and-storage/ # db, migrations, wal-watchdog, evidence-store, cgroup-telemetry, repositories, index
+│   ├── 02-guardrails-and-recovery/ # child-runner, loop-breaker, budget-breaker, outbox, boot-recovery, shutdown, index
+│   ├── 03-governance-and-memory/ # frontmatter-schemas, git-sync, principles, memory-store, memory-search, doc-reader, index
+│   ├── 04-llm-gateway-and-council/ # llm-client, tool-registry, hybrid-router, turn-runner, escalation, council-debate, auditor, index
+│   ├── 05-mcp-hub-and-quota-pool/ # bridge-schemas, auth (operator_admin), inbound-mcp, outbound-bridge, quota-pool, runner-client, workstation, index
+│   ├── 06-channels-scheduler-hardening/ # discord-adapter, http-api, cli-adapter (HTTP client), scheduler, ops-shim, index
+│   └── 07-optional-packs-setup-ui/ # web-pack, github-pack, ops-deploy-pack, dashboard-ui, setup-wizard, setup, index
+└── app/ # Thin composition roots (daemon.ts, cli.ts, runner.ts, narin-ops-daemon.ts)
+deploy/ # narin.service, narin-ops.socket, narin-ops.service, narin-ops-allowlist.example.json
+scripts/ # check-licenses.mjs
 ```
 
 ### 3.2 Strict Cross-Slice Dependency DAG Rules
-1. **Downward DAG:** `src/shared/` imports only `node:*` and `zod/v4`. `0N-*/` imports only `shared/index.ts` and `0M-*/index.ts` (`M < N`). `daemon.ts` lazy-loads `07/index.ts`; `cli.ts` lazy-loads `07/setup.ts`; `runner.ts` imports only `shared/index.ts` + `05/workstation.ts` (never `05/index.ts`).
-2. **Zero Horizontal/Upward/Deep Imports:** Deep cross-slice imports are banned; upward calls use `src/shared/ports.ts` (including `QuotaLedgerPort` in `v1.2.0`, preventing `04 -> 05` imports per [`ADR-0027`](./docs/adr/ADR-0027-taint-aware-privacy-routing-and-dag-clean-quota-ledger.md)).
-3. **Single SQLite Ownership (`M1 Invariant #5`):** Only `01/db.ts` (plus isolated workstation ledger or `*.test.ts` temp fixtures) calls `new DatabaseSync(...)`; Slices `02..07` use Slice `01` repos/`withWriteTx`/`withReadTx` (zero raw secrets in `state.db`: `secret_ref`/`profile_ref` only).
-4. **Fork Port Isolation (`FORK-1`..`FORK-11`):** [`02a-shared-ports.md` §2](./docs/blueprints/v1.0.0/02a-shared-ports.md#2-srcsharedportsts-typescript-interfaces-fork-1fork-9--runtime-ports) & [`ADR-0028`](./docs/adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md)–[`ADR-0030`](./docs/adr/ADR-0030-direct-env-api-keys-and-openrouter-overflow-custody.md) isolate `WorkerBridgePort`, `WorkstationExecutorAdapter`, `AccountCredentialProvider`, `ChannelAdapterRegistry`, `PrecedentGovernancePort`, `SearchProviderPort`, `HostOpsShimPort`, `GitHubPort`, `DashboardUiPort`, `ExecutionSlotLockPort`, and `LlmTransportPort` (zero vendor LLM SDKs or VPS router sidecars per [`ADR-0025`](./docs/adr/ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md)).
+1. **Downward DAG:** `src/shared/` imports only `node:*` and `zod/v4`. `0N-*/` imports only `shared/index.ts` and `0M-*/index.ts` (`M < N`). Slice `06` `daemon.ts`/`cli.ts` use injected optional loader hooks (zero `07/` specifiers until Slice `07` wires `await import(...)`). `runner.ts` imports strictly `shared/index.ts` + `05/workstation.ts` (never `05/index.ts`); `cli.ts` imports zero `01`–`05`/`node:sqlite`.
+2. **Zero Horizontal/Upward/Deep Imports:** Deep cross-slice imports are banned; upward calls use `src/shared/ports.ts`.
+3. **Single SQLite Ownership (`M1 Invariant #5`):** Only `01/db.ts` (plus isolated workstation ledger or `*.test.ts` temp fixtures) calls `new DatabaseSync(...)` (zero raw secrets in `state.db`).
+4. **Fork Port Isolation (`FORK-1`..`FORK-11`):** [`02a-shared-ports.md` §2](./docs/blueprints/v1.0.0/02a-shared-ports.md#2-srcsharedportsts-typescript-interfaces-fork-1fork-9--runtime-ports) isolates all port contracts (zero vendor LLM SDKs or VPS router sidecars per [`ADR-0025`](./docs/adr/ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md)).
 
 ### 3.3 Optional Pack, Security & Isolation Rules (`AD-10`–`AD-14`, `ADR-0026`–`ADR-0029`)
-1. **`ToolPackPort` & `fast` Lock:** Static `07/*` imports in `01`–`06`/`daemon.ts` are banned (`await import(...)` only); `04/tool-registry.ts` strips packs from `FAST_LIAISON_ALLOWED_TOOLS` ([`02d`](./docs/blueprints/v1.0.0/02d-optional-pack-contracts.md)).
-2. **`tainted_context` & ZDR (`R2-1`, `FORK-10`):** Monotonic `tainted_context=true` wraps external text in `<untrusted_external_content>`, blocks `mutating && !allowedWhenTainted` tools ([`04d`](./docs/blueprints/v1.0.0/04d-taint-and-prod-deploy.md), [`04e`](./docs/blueprints/v1.0.0/04e-github-external-pr-gate.md)), and forces fail-closed ZDR (`zdr:true`, `data_collection:"deny"`; `:free` restricted to opt-in `public_ok` turns per `ADR-0029`). Fork `pull_request_target` is banned.
-3. **SSRF, `ExecutionSlotLockPort` & Child Env:** `web_fetch` (`1 MB`/`512 KB` HTML, `10s`, 3 hops) and `v1.2.0` `src/shared/ssrf.ts` (`maxRedirects: 0`, IP pinning) enforce DNS CIDR rejection; `02/child-runner.ts` shares `ExecutionSlotLockPort` and passes a minimal env allowlist stripping `*API_KEY*`/`*TOKEN*`/`*SECRET*`/`*PAT*`.
-4. **`narin-ops` Allowlist:** 6 commands (`status`, `logs --tail <1..200>`, `restart`, `stage-deploy`, `promote-prod`, `rollback-prod`) via `shell: false`; `narin.service` autonomous mutation is banned ([`03c` §2](./docs/blueprints/v1.0.0/03c-systemd-and-narin-ops.md#2-narin-ops-host-operations-shim-allowlist-policy-6-subcommands), [`PROD_VPS_AND_GITHUB_SECURITY.md`](./docs/ops/PROD_VPS_AND_GITHUB_SECURITY.md)).
+1. **`ToolPackPort` & `fast` Lock:** Static `07/*` imports in `01`–`06`/`daemon.ts` are banned (`await import(...)` only); `04/tool-registry.ts` locks `fast` turns to `["search_memory", "get_status", "propose_dispatch", "escalate_turn"]` ([`02d`](./docs/blueprints/v1.0.0/02d-optional-pack-contracts.md)).
+2. **`tainted_context` & ZDR (`R2-1`, `FORK-10`):** Monotonic `tasks.tainted_context=1` wraps external text in `<untrusted_external_content>`, blocks `mutating && !allowedWhenTainted` tools until human `/approve` (`verify_release` never globally clears taint), and bans fork `pull_request_target` ([`04d`](./docs/blueprints/v1.0.0/04d-taint-and-prod-deploy.md), [`04e`](./docs/blueprints/v1.0.0/04e-github-external-pr-gate.md)).
+3. **SSRF, `ExecutionSlotLockPort` & Child Env:** `src/shared/ssrf.ts` (`node:http`/`node:https` IP pin, canonical IPv4/IPv6 CIDR block, TLS SNI, decompressed cap) guards `web_fetch` (`1 MB`/`512 KB` HTML, `10s`, 3 hops); `02/child-runner.ts` shares `ExecutionSlotLockPort` and passes `PATH`/`LANG`/`HOME=/nonexistent` stripping secret vars.
+4. **`narin-ops.socket` Allowlist:** 6 subcommands (`status`, `logs --tail <1..200>`, `restart`, `stage-deploy`, `promote-prod`, `rollback-prod`) over `/run/narin-ops/ops.sock` (`shell: false`, `--`, root-owned `/etc/narin-ops/allowlist.json`; `sudo -n` and `narin.service` mutation banned per [`03c`](./docs/blueprints/v1.0.0/03c-systemd-and-narin-ops.md), [`PROD_VPS_AND_GITHUB_SECURITY.md`](./docs/ops/PROD_VPS_AND_GITHUB_SECURITY.md)).
 
 ---
 
@@ -176,10 +126,10 @@ src/
 ## 5. Discord, Host Hardening & Memory Conventions
 
 ### 5.1 Discord Client Constraints (`FORK-3` Approved)
-Unconfigured `discord.js` is banned (`80–200+ MB` bloat). Use cache-trimmed `oceanic.js` (`collectionLimits = 0`) or `ws` + `discord-api-types`; coalesce `SLEEPING_QUOTA` `INFO` alerts and expose `/about` with the AGPL-3.0 §13 source URL.
+Unconfigured `discord.js` is banned (`80–200+ MB` bloat). Use cache-trimmed `oceanic.js` (`collectionLimits = 0`, installed via `--omit=optional`); coalesce `SLEEPING_QUOTA` `INFO` alerts and expose `/about` with the AGPL-3.0 §13 source URL.
 
 ### 5.2 Heap, `systemd` & Cgroup v2 Discipline (`M1 Invariant #3`)
-`ExecStart=/usr/bin/node --max-old-space-size=128 --optimize-for-size dist/app/daemon.js` (`NODE_OPTIONS` excludes `--optimize-for-size`). `narin.service` sets `User=narin`, `DynamicUser=no`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `ProtectKernelLogs=yes`, `StateDirectory=narin`, `ReadWritePaths=/var/lib/narin`, `MemoryHigh=200M`, `MemoryMax=256M` ([`03c` §1](./docs/blueprints/v1.0.0/03c-systemd-and-narin-ops.md#1-systemd-unit-narinservice--node-24-v8-flag-split)). Inspect cgroup v2 `memory.events`, `Result=oom-kill`, `heartbeat_liveness`, and `CLEAN_SHUTDOWN` (`dmesg` banned).
+`ExecStart=/usr/bin/node --max-old-space-size=128 --optimize-for-size /opt/narin/dist/app/daemon.js` (`NODE_OPTIONS` excludes `--optimize-for-size`). `narin.service` sets `User=narin`, `SupplementaryGroups=narin-ops`, `EnvironmentFile=/etc/narin/.env`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `ProtectKernelLogs=yes`, `ReadWritePaths=/var/lib/narin /run/narin-ops`, `MemoryHigh=200M`, `MemoryMax=256M` ([`03c` §1](./docs/blueprints/v1.0.0/03c-systemd-and-narin-ops.md#1-systemd-unit-narinservice--node-24-v8-flag-split)). Inspect cgroup v2 `memory.events`, `Result=oom-kill`, `heartbeat_liveness`, and `CLEAN_SHUTDOWN` (`dmesg` banned).
 
 ---
 
@@ -235,18 +185,18 @@ Aligned 1:1 with [`ADR-0024`](./docs/adr/ADR-0024-documentation-scalability-and-
 ### 8.1 Hard Size & Line Budgets
 - **Global `docs/**/*.md` Ceiling:** Every file under `docs/` MUST remain **`<= 46,080` bytes** (`45 KiB` single-read cap).
 - **Root Documents:** `README.md` `<= 16,384` B (`<= 120` NE lines); `ARCHITECTURE.md` `<= 32,768` B (`<= 280` NE); `CONVENTIONS.md` `<= 28,672` B (`<= 280` NE); `TASK_BOARD.md` `<= 15,360` B (`<= 120` NE target, `200` NE hard cap).
-- **Per-Folder Hubs (`docs/<area>/README.md`):** `<= 100` NE lines (`<= 80` NE for `roadmap/`, `roadmap/v1.0.0/`, `rfcs/`, `catalogs/`, `ops/`; `<= 60` NE for `roadmap/v1.1.0/`, `blueprints/v1.1.0/`, `research/rounds/r1-r2/`). Hubs hold navigation/indexes/Reading Matrices only—never exclusive normative invariants.
+- **Per-Folder Hubs (`docs/<area>/README.md`):** `<= 100` NE lines (`<= 80` NE for `roadmap/`, `roadmap/v1.0.0/`, `roadmap/v1.2.0/`, `rfcs/`, `catalogs/`, `ops/`; `<= 60` NE for `roadmap/v1.1.0/`, `blueprints/v1.1.0/`, `blueprints/v1.2.0/`, `research/rounds/r1-r2/`, `research/rounds/r5/`). Hubs hold navigation/indexes/Reading Matrices only—never exclusive normative invariants.
 - **Versioned Blueprints (`docs/blueprints/v1.0.0/*.md`):** `<= 550` lines and `<= 28,672` B each (`01-database-schema.md` kept atomic for DDL); slice consumption routes via [`docs/blueprints/README.md` §2](./docs/blueprints/README.md#2-v100-slice-0107-reading-matrix) (`2–4` files/slice).
 
 ### 8.2 Versioned Blueprints, Research Freeze, Ledger Compaction & RFC Lifecycle
-- `docs/blueprints/` separates frozen `v1.0.0/` from reserved additive/Pass-2 DDL `v1.1.0/`; opening new version dirs requires an accepted RFC + ADR.
-- `docs/research/rounds/<round>/` freezes completed rounds (`r1-r2/` immutable, `< 40,960` B). [`DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) compacts resolved `AD-*`/`FORK-*` rows into 1-line ADR links (preserving fork `Rejected Alternatives`), leaving only pending `FORK-10+` expanded until ADR sign-off.
-- [`TASK_BOARD.md`](./TASK_BOARD.md) retains granular slice rows strictly for the active release (`v1.0.0`) plus next-release stubs (`v1.1.0`); upon `COMPLETE` sign-off, compact the finished slice table into one `Completed Releases` row linking `docs/roadmap/<version>/README.md` and `docs/blueprints/<version>/README.md`.
-- [`docs/adr/README.md`](./docs/adr/README.md) keeps `ADR-0001`–`ADR-0024` flat while `<= 45` ADRs and `<= 60` NE lines; above either threshold, split into `Active (by Domain)` vs. `Superseded & Conditional` (`<= 100` NE), archiving `> 85` active ADRs into `docs/adr/archive-0001-0050.md`.
+- `docs/blueprints/` separates `v1.0.0/` (frozen baseline + controlled [`ADR-0028`](./docs/adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md) & security errata) from reserved `v1.1.0/` and `DRAFT / NON-BINDING` `v1.2.0/`.
+- `docs/research/rounds/<round>/` freezes completed rounds (`r1-r2/` and `r5/` immutable, `< 40,960` B). [`DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md) compacts resolved `AD-*`/`FORK-*` rows into 1-line ADR links (preserving `Rejected Alternatives`), leaving pending `FORK-12+` expanded until ADR sign-off.
+- [`TASK_BOARD.md`](./TASK_BOARD.md) retains granular slice rows strictly for the active release (`v1.0.0`) plus deferred stubs (`v1.1.0`/`v1.2.0`), compacting completed releases into 1 summary row upon `COMPLETE` sign-off.
+- [`docs/adr/README.md`](./docs/adr/README.md) keeps `ADR-0001`–`ADR-0030` (`ADR-0031+` next) flat while `<= 45` ADRs and `<= 60` NE lines; above either threshold, split into `Active (by Domain)` vs. `Superseded & Conditional` (`<= 100` NE), archiving `> 85` active ADRs into `docs/adr/archive-0001-0050.md`.
 - [`docs/rfcs/README.md`](./docs/rfcs/README.md) stages multi-slice `v1.1+` / `v2` proposals as `RFC-XXXX-kebab-title.md` (`Draft -> Red-Teamed -> Accepted [ADR-NNNN] / Rejected -> Archived`).
 
 ### 8.3 Deterministic `docs/catalogs/` & `docs/ops/` Split Thresholds & Locked Taxonomy
-Keep `MCP_AND_SKILLS_CATALOG.md` (`16.3 KB`) and `PROD_VPS_AND_GITHUB_SECURITY.md` (`18.0 KB`) unified until **ANY** trigger fires:
+Keep `MCP_AND_SKILLS_CATALOG.md` (`21,455 B` / `60` NE) and `PROD_VPS_AND_GITHUB_SECURITY.md` (`22,698 B` / `105` NE) unified until **ANY** trigger fires:
 - **Size/Line Trigger (Both):** `> 400` NE lines OR `> 28,672` bytes (`28 KB`) — post-split child files `<= 350` lines and `<= 25 KB`.
 - **Catalog Breadth (`docs/catalogs/`):** `>= 25` evaluated candidates OR `>= 12` comparison rows in one category OR `>= 2` divergent review cadences.
 - **Ops Breadth (`docs/ops/`):** `>= 3` distinct runbooks (`>= 120` lines each) OR `>= 2` cloud providers beyond OCI.

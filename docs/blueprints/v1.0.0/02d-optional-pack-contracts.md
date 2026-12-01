@@ -15,7 +15,9 @@ import { z } from "zod/v4";
 
 const SERVICE_OR_APP_PATTERN = new RegExp("^[a-z0-9][a-z0-9_.-]{0,63}$");
 const SHA256_HEX_PATTERN = new RegExp("^[a-f0-9]{64}$");
-const GITHUB_OWNER_REPO_PATTERN = new RegExp("^[A-Za-z0-9_.-]{1,100}$");
+const GIT_SHA_PATTERN = new RegExp("^[a-f0-9]{40}(?:[a-f0-9]{24})?$");
+const GITHUB_OWNER_PATTERN = new RegExp("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$");
+const GITHUB_REPO_PATTERN = new RegExp("^(?!\\.{1,2}$)[A-Za-z0-9_.-]{1,100}$");
 const EVIDENCE_PATH_PATTERN = new RegExp("^/var/lib/narin/evidence/[a-zA-Z0-9._-]+\\.log$");
 
 // --- packs.web ---
@@ -36,8 +38,8 @@ export const WebSearchOutputSchema = z.object({
 }).meta({ id: "WebSearchOutput", title: "web_search Output" });
 
 export const WebFetchInputSchema = z.object({
-  url: z.url().describe("Public https/http URL validated via DNS pre-resolution and IP pinning"),
-  max_html_bytes: z.int().min(1024).max(524_288).default(524_288).describe("Hard HTML cap before DOM readability parse")
+  url: z.url({ protocol: /^https?$/ }).describe("Public https/http URL validated via DNS pre-resolution and IP pinning"),
+  max_html_bytes: z.int().min(4096).max(524_288).default(524_288).describe("Hard HTML cap before DOM readability parse")
 }).meta({ id: "WebFetchInput", title: "web_fetch Input" });
 
 export const WebFetchOutputSchema = z.object({
@@ -65,8 +67,8 @@ export const GitHubSearchReposOutputSchema = z.object({
 }).meta({ id: "GitHubSearchReposOutput", title: "github_search_repos Output" });
 
 export const GitHubReadThreadInputSchema = z.object({
-  owner: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Repository owner"),
-  repo: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Repository name"),
+  owner: z.string().regex(GITHUB_OWNER_PATTERN).describe("Repository owner"),
+  repo: z.string().regex(GITHUB_REPO_PATTERN).describe("Repository name"),
   number: z.int().min(1).describe("Issue or pull request number")
 }).meta({ id: "GitHubReadThreadInput", title: "github_read_thread Input" });
 
@@ -83,12 +85,13 @@ export const GitHubReadThreadOutputSchema = z.object({
 }).meta({ id: "GitHubReadThreadOutput", title: "github_read_thread Output" });
 
 export const GitHubCreatePrInputSchema = z.object({
-  owner: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Installed repository owner"),
-  repo: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Installed repository name"),
+  owner: z.string().regex(GITHUB_OWNER_PATTERN).describe("Installed repository owner"),
+  repo: z.string().regex(GITHUB_REPO_PATTERN).describe("Installed repository name"),
   base_branch: z.string().min(1).max(128).describe("Protected target branch"),
   head_branch: z.string().min(1).max(128).describe("Feature source branch"),
   title: z.string().min(1).max(200).describe("Pull request title"),
-  body: z.string().min(1).max(16_384).describe("Pull request summary body")
+  body: z.string().min(1).max(16_384).describe("Pull request summary body"),
+  files: z.array(z.object({ path: z.string().min(1), content_utf8: z.string() })).min(1).max(64).describe("Changed files committed to head_branch")
 }).meta({ id: "GitHubCreatePrInput", title: "github_create_pr Input" });
 
 export const GitHubCreatePrOutputSchema = z.object({
@@ -97,8 +100,8 @@ export const GitHubCreatePrOutputSchema = z.object({
 }).meta({ id: "GitHubCreatePrOutput", title: "github_create_pr Output" });
 
 export const GitHubProposeExternalForkPrInputSchema = z.object({
-  upstream_owner: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Third-party upstream repository owner"),
-  upstream_repo: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Third-party upstream repository name"),
+  upstream_owner: z.string().regex(GITHUB_OWNER_PATTERN).describe("Third-party upstream repository owner"),
+  upstream_repo: z.string().regex(GITHUB_REPO_PATTERN).describe("Third-party upstream repository name"),
   base_branch: z.string().min(1).max(128).describe("Target upstream branch"),
   head_branch: z.string().min(1).max(128).describe("Bot fork feature branch name"),
   title: z.string().min(1).max(200).describe("Proposed external PR title"),
@@ -115,15 +118,15 @@ export const GitHubProposeExternalForkPrOutputSchema = z.object({
 }).meta({ id: "GitHubProposeExternalForkPrOutput", title: "github_propose_external_fork_pr Output" });
 
 export const GitHubMergePrInputSchema = z.object({
-  owner: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Installed repository owner"),
-  repo: z.string().regex(GITHUB_OWNER_REPO_PATTERN).describe("Installed repository name"),
+  owner: z.string().regex(GITHUB_OWNER_PATTERN).describe("Installed repository owner"),
+  repo: z.string().regex(GITHUB_REPO_PATTERN).describe("Installed repository name"),
   pr_number: z.int().min(1).describe("Pull request number"),
   merge_method: z.enum(["squash", "merge", "rebase"]).default("squash").describe("Merge strategy")
 }).meta({ id: "GitHubMergePrInput", title: "github_merge_pr Input" });
 
 export const GitHubMergePrOutputSchema = z.object({
   merged: z.boolean(),
-  sha: z.string().regex(SHA256_HEX_PATTERN).or(z.string().min(7).max(64))
+  sha: z.string().regex(GIT_SHA_PATTERN)
 }).meta({ id: "GitHubMergePrOutput", title: "github_merge_pr Output" });
 
 // --- packs.ops_deploy ---
@@ -152,7 +155,9 @@ export const OpsLogsOutputSchema = z.object({
 
 export const OpsStageDeployInputSchema = z.object({
   app_id: z.string().regex(SERVICE_OR_APP_PATTERN).refine((v) => v !== "narin.service" && v !== "narin", "narin.service cannot be autonomously deployed").describe("Allowlisted managed application ID"),
-  artifact_sha256: z.string().regex(SHA256_HEX_PATTERN).describe("Immutable SHA-256 release digest")
+  artifact_sha256: z.string().regex(SHA256_HEX_PATTERN).describe("Immutable SHA-256 release digest"),
+  evidence_path: z.string().regex(EVIDENCE_PATH_PATTERN).describe("Verified 512-byte offset-0 release test evidence path"),
+  is_patch_release: z.boolean().default(false).describe("True only for bounded patch releases eligible for auto_promote_patch")
 }).meta({ id: "OpsStageDeployInput", title: "ops_stage_deploy Input" });
 
 export const OpsStageDeployOutputSchema = z.object({
@@ -165,8 +170,8 @@ export const OpsStageDeployOutputSchema = z.object({
 }).meta({ id: "OpsStageDeployOutput", title: "ops_stage_deploy Output" });
 
 export const OpsPromoteProdInputSchema = z.object({
-  app_id: z.string().regex(SERVICE_OR_APP_PATTERN).refine((v) => v !== "narin.service" && v !== "narin", "narin.service cannot be autonomously promoted").describe("Allowlisted managed application ID"),
-  artifact_sha256: z.string().regex(SHA256_HEX_PATTERN).describe("Staged SHA-256 release digest"),
+  app_id: z.string().regex(SERVICE_OR_APP_PATTERN).refine((v) => v !== "narin.service" && v !== "narin", "narin.service cannot be autonomously promoted").describe("Allowlisted managed application ID (cross-checked against outbox_effects.payload_json)"),
+  artifact_sha256: z.string().regex(SHA256_HEX_PATTERN).describe("Staged SHA-256 release digest (cross-checked against outbox_effects.payload_json)"),
   outbox_id: z.string().min(1).describe("Approved outbox_effects identifier")
 }).meta({ id: "OpsPromoteProdInput", title: "ops_promote_prod Input" });
 
@@ -186,6 +191,18 @@ export const OpsRollbackProdOutputSchema = z.object({
   active_sha256: z.string().nullable(),
   rolled_back: z.boolean()
 }).meta({ id: "OpsRollbackProdOutput", title: "ops_rollback_prod Output" });
+
+export const StagingSmokeInputSchema = z.object({
+  app_id: z.string().regex(SERVICE_OR_APP_PATTERN).describe("Allowlisted managed application ID"),
+  artifact_sha256: z.string().regex(SHA256_HEX_PATTERN).describe("Staged SHA-256 release digest")
+}).meta({ id: "StagingSmokeInput", title: "staging_smoke Input" });
+
+export const StagingSmokeOutputSchema = z.object({
+  app_id: z.string(),
+  artifact_sha256: z.string().regex(SHA256_HEX_PATTERN),
+  smoke_passed: z.boolean(),
+  evidence_path: z.string().regex(EVIDENCE_PATH_PATTERN)
+}).meta({ id: "StagingSmokeOutput", title: "staging_smoke Output" });
 
 export const VerifyReleaseInputSchema = z.object({
   app_id: z.string().regex(SERVICE_OR_APP_PATTERN).describe("Allowlisted managed application ID"),
@@ -228,7 +245,7 @@ export const VerifyReleaseOutputSchema = z.object({
   "required": ["url"],
   "properties": {
     "url": { "type": "string", "format": "uri" },
-    "max_html_bytes": { "type": "integer", "minimum": 1024, "maximum": 524288, "default": 524288 }
+    "max_html_bytes": { "type": "integer", "minimum": 4096, "maximum": 524288, "default": 524288 }
   }
 }
 ```

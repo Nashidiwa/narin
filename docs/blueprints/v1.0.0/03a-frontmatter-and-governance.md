@@ -16,10 +16,13 @@ const UTC_ISO_PATTERN = new RegExp("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?
 const MEMORY_TAG_PATTERN = new RegExp("^(project|topic|severity):[a-z0-9_-]+$");
 const EVIDENCE_PATH_PATTERN = new RegExp("^/var/lib/narin/evidence/[a-zA-Z0-9._-]+\\.log$");
 
+const MEMORY_ID_PATTERN = new RegExp("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$");
+
 export const FAST_LIAISON_ALLOWED_TOOLS = [
   "search_memory",
   "get_status",
-  "propose_dispatch"
+  "propose_dispatch",
+  "escalate_turn"
 ] as const;
 
 const FAST_READ_ONLY_TOOL_SET = new Set<string>(FAST_LIAISON_ALLOWED_TOOLS);
@@ -34,13 +37,13 @@ export const AgentFrontmatterSchema = z.object({
   enabled: z.boolean(),
   version: z.int().min(1)
 }).superRefine((val, ctx) => {
-  if (val.role === "liaison" && val.default_tier === "fast") {
+  if (val.default_tier === "fast") {
     for (const tool of val.allowed_tools) {
       if (!FAST_READ_ONLY_TOOL_SET.has(tool)) {
         ctx.addIssue({
           code: "custom",
           path: ["allowed_tools"],
-          message: `Tool "${tool}" is forbidden on fast liaison agents; only read-only tools are permitted`
+          message: `Tool "${tool}" is forbidden on fast tier agents; only read-only tools and escalate_turn are permitted`
         });
       }
     }
@@ -58,7 +61,7 @@ export const PlaybookFrontmatterSchema = z.object({
 }).meta({ id: "PlaybookFrontmatter", title: "/playbooks/*.md Frontmatter" });
 
 export const MemoryFrontmatterSchema = z.object({
-  id: z.string().min(1).max(80),
+  id: z.string().regex(MEMORY_ID_PATTERN),
   timestamp: z.string().regex(UTC_ISO_PATTERN),
   tags: z.array(z.string().regex(MEMORY_TAG_PATTERN)).min(1),
   source: z.enum(["council", "local_script", "mcp_external", "human"]),
@@ -90,7 +93,7 @@ export type ProposedPrecedent = z.infer<typeof ProposedPrecedentSchema>;
 
 ### 2.1 `/agents/*.md` Template & Sync Invariants
 
-- **Read-Only Tool Lock on `fast`:** `AgentFrontmatterSchema.superRefine` and `04/tool-registry.ts` restrict `default_tier === "fast"` Liaison agents exclusively to `search_memory`, `get_status`, and `propose_dispatch`. State-mutating or Antigravity dispatch tools are rejected at parse time and excluded from tool compilation.
+- **Read-Only Tool Lock on `fast`:** `AgentFrontmatterSchema.superRefine` and `04/tool-registry.ts` restrict `default_tier === "fast"` agents exclusively to `search_memory`, `get_status`, `propose_dispatch`, and `escalate_turn`. State-mutating or Antigravity dispatch tools are rejected at parse time and excluded from tool compilation.
 - **Deletion & Corruption Safety (`03/git-sync.ts`):** Setting `enabled: false` or removing `/agents/<id>.md` updates `agents_registry.status = 'disabled'` instead of `DELETE`, preserving foreign keys on `tasks` and `executions`. Invalid YAML/Zod fails the file sync, retains `agents_registry.last_good_json`, and emits a `CRITICAL` alert.
 
 Copy-ready `/agents/liaison.md`:

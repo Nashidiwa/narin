@@ -146,6 +146,25 @@ export function runBootRecoveryGate(
       }
     }
 
+    const midDispatch = db.prepare(
+      "SELECT outbox_id, exec_id, task_id FROM outbox_effects WHERE status = 'DISPATCHING' AND external_ack_at IS NULL"
+    ).all() as Array<{ outbox_id: string; exec_id: string; task_id: string }>;
+
+    for (const row of midDispatch) {
+      recoveredCount++;
+      db.prepare("UPDATE outbox_effects SET status = 'FAILED', updated_at = ? WHERE outbox_id = ?").run(nowMs, row.outbox_id);
+      db.prepare(
+        "UPDATE executions SET status = 'CRASHED_UNKNOWN', error_code = 'BOOT_MID_DISPATCH_AMBIGUOUS', finished_at = ? WHERE exec_id = ? AND status = 'RUNNING'"
+      ).run(nowMs, row.exec_id);
+      db.prepare(
+        "UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = 'BOOT_MID_DISPATCH_AMBIGUOUS', updated_at = ? WHERE task_id = ?"
+      ).run(nowMs, row.task_id);
+    }
+
+    db.prepare(
+      "UPDATE budget_buckets SET reserved_tokens = 0, updated_at = ? WHERE reserved_tokens > 0"
+    ).run(nowMs);
+
     db.prepare(
       "UPDATE outbox_effects SET status = 'RECOVERED_SUPPRESSED', updated_at = ? " +
       "WHERE status = 'PENDING' AND external_ack_at IS NULL AND effect_kind IN ('discord_notice', 'http_callback')"
@@ -224,14 +243,11 @@ export function stageExecutionAndOutbox(
 ): { readonly idempotencyKey: string } {
   const idempotencyKey = `${input.execId}:${input.step}`;
   const initialStatus = input.status ?? "PENDING";
-  const isAwaitingApproval = initialStatus === "AWAITING_APPROVAL";
-  const initialExecStatus = isAwaitingApproval ? "COMPLETED" : "RUNNING";
-  const initialFinishedAt = isAwaitingApproval ? input.nowMs : null;
   db.exec("BEGIN IMMEDIATE");
   try {
     db.prepare(
       "INSERT INTO executions (exec_id, task_id, agent_id, account_id, execution_kind, step, idempotency_key, status, started_at, finished_at) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      "VALUES (?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, NULL)"
     ).run(
       input.execId,
       input.taskId,
@@ -240,9 +256,7 @@ export function stageExecutionAndOutbox(
       input.executionKind,
       input.step,
       idempotencyKey,
-      initialExecStatus,
-      input.nowMs,
-      initialFinishedAt
+      input.nowMs
     );
 
     db.prepare(
@@ -259,28 +273,55 @@ export function stageExecutionAndOutbox(
   }
 }
 
+export function claimPendingOutbox(
+  db: DatabaseSync,
+  outboxId: string,
+  expectedKind: OutboxEffectKind,
+  nowMs: number
+): boolean {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const res = db.prepare(
+      "UPDATE outbox_effects SET status = 'DISPATCHING', updated_at = ? " +
+      "WHERE outbox_id = ? AND status = 'PENDING' AND external_ack_at IS NULL AND effect_kind = ?"
+    ).run(nowMs, outboxId, expectedKind);
+    db.exec("COMMIT");
+    return Number(res.changes) === 1;
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
 export function recordOutboxAck(
   db: DatabaseSync,
   idempotencyKey: string,
   remoteRef: string,
-  nowMs: number
+  nowMs: number,
+  opts: { readonly completeExecution?: boolean; readonly completeTask?: boolean } = {}
 ): void {
   db.exec("BEGIN IMMEDIATE");
   try {
     const outbox = db.prepare(
-      "SELECT exec_id FROM outbox_effects WHERE idempotency_key = ? AND external_ack_at IS NULL"
-    ).get(idempotencyKey) as { exec_id: string } | undefined;
+      "SELECT exec_id, task_id FROM outbox_effects WHERE idempotency_key = ? AND external_ack_at IS NULL AND status IN ('PENDING', 'DISPATCHING')"
+    ).get(idempotencyKey) as { exec_id: string; task_id: string } | undefined;
 
     db.prepare(
       "UPDATE outbox_effects SET status = 'ACKED', external_ack_at = ?, remote_ref = ?, updated_at = ? " +
-      "WHERE idempotency_key = ? AND external_ack_at IS NULL"
+      "WHERE idempotency_key = ? AND external_ack_at IS NULL AND status IN ('PENDING', 'DISPATCHING')"
     ).run(nowMs, remoteRef, nowMs, idempotencyKey);
 
-    if (outbox) {
+    if (outbox && opts.completeExecution) {
       db.prepare(
         "UPDATE executions SET status = 'COMPLETED', finished_at = COALESCE(finished_at, ?) " +
         "WHERE exec_id = ? AND status = 'RUNNING'"
       ).run(nowMs, outbox.exec_id);
+    }
+    if (outbox && opts.completeTask) {
+      db.prepare(
+        "UPDATE tasks SET status = 'COMPLETED', completed_at = COALESCE(completed_at, ?), updated_at = ? " +
+        "WHERE task_id = ? AND status = 'RUNNING'"
+      ).run(nowMs, nowMs, outbox.task_id);
     }
     db.exec("COMMIT");
   } catch (err) {
@@ -335,45 +376,51 @@ export function checkAndRecordLoopBreaker(
 
   db.exec("BEGIN IMMEDIATE");
   try {
-    for (const w of windows) {
+    const updates = windows.map((w) => {
       const existing = db.prepare(
         "SELECT window_start_ms, wake_count FROM loop_breaker_windows WHERE window_key = ?"
       ).get(w.key) as { window_start_ms: number; wake_count: number } | undefined;
-
       const expired = !existing || input.nowMs - existing.window_start_ms >= w.durationMs;
       const nextCount = expired ? 1 : existing.wake_count + 1;
       const windowStart = expired ? input.nowMs : existing.window_start_ms;
       const tripped = nextCount > w.limit;
+      return { w, windowStart, nextCount, tripped };
+    });
 
-      db.prepare(
-        "INSERT INTO loop_breaker_windows (window_key, scope_type, source_channel, dedup_fingerprint, project_id, task_id, window_start_ms, window_duration_ms, wake_count, tripped_at, updated_at) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
-        "ON CONFLICT(window_key) DO UPDATE SET " +
-        "window_start_ms = excluded.window_start_ms, wake_count = excluded.wake_count, " +
-        "tripped_at = excluded.tripped_at, updated_at = excluded.updated_at"
-      ).run(
-        w.key,
-        w.scope,
-        w.scope === "fingerprint" ? input.sourceChannel : null,
-        w.scope === "fingerprint" ? input.dedupFingerprint : null,
-        w.scope === "global" ? null : input.projectId,
-        w.scope === "task" ? input.taskId : null,
-        windowStart,
-        w.durationMs,
-        nextCount,
-        tripped ? input.nowMs : null,
+    const trippedItem = updates.find((u) => u.tripped);
+    const toPersist = trippedItem && trippedItem.w.scope === "global" ? [trippedItem] : updates;
+    const upsertStmt = db.prepare(
+      "INSERT INTO loop_breaker_windows (window_key, scope_type, source_channel, dedup_fingerprint, project_id, task_id, window_start_ms, window_duration_ms, wake_count, tripped_at, updated_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(window_key) DO UPDATE SET " +
+      "window_start_ms = excluded.window_start_ms, wake_count = excluded.wake_count, " +
+      "tripped_at = excluded.tripped_at, updated_at = excluded.updated_at"
+    );
+
+    for (const u of toPersist) {
+      upsertStmt.run(
+        u.w.key,
+        u.w.scope,
+        u.w.scope === "fingerprint" ? input.sourceChannel : null,
+        u.w.scope === "fingerprint" ? input.dedupFingerprint : null,
+        u.w.scope === "global" ? null : input.projectId,
+        u.w.scope === "task" ? input.taskId : null,
+        u.windowStart,
+        u.w.durationMs,
+        u.nextCount,
+        u.tripped ? input.nowMs : null,
         input.nowMs
       );
+    }
 
-      if (tripped) {
-        if (w.scope === "task" || w.scope === "fingerprint") {
-          db.prepare(
-            "UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = ?, updated_at = ? WHERE task_id = ?"
-          ).run(`LOOP_BREAKER_${w.scope.toUpperCase()}`, input.nowMs, input.taskId);
-        }
-        db.exec("COMMIT");
-        return { allowed: false, trippedScope: w.scope };
+    if (trippedItem) {
+      if (trippedItem.w.scope === "task" || trippedItem.w.scope === "fingerprint") {
+        db.prepare(
+          "UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = ?, updated_at = ? WHERE task_id = ?"
+        ).run(`LOOP_BREAKER_${trippedItem.w.scope.toUpperCase()}`, input.nowMs, input.taskId);
       }
+      db.exec("COMMIT");
+      return { allowed: false, trippedScope: trippedItem.w.scope };
     }
 
     db.exec("COMMIT");

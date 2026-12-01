@@ -12,7 +12,7 @@
   - The `< 1 GB RAM` VPS budget (`systemd` `MemoryHigh=200M`, `MemoryMax=256M`, `--max-old-space-size=128 --optimize-for-size`);
   - The `AGPL-3.0 §13` compliance obligations and CI dependency license allowlist (`MIT`, `ISC`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MPL-2.0`, `GPL-3.0`, `AGPL-3.0`, Public Domain);
   - Deterministic security and blast-radius controls (least-privilege host isolation, SSRF egress blocking, `tainted_context` quarantine, and human approval gates).
-- **Immutable Archive & Size Boundaries:** Never append to frozen [`./rounds/r1-r2/README.md`](./rounds/r1-r2/README.md) (`docs/research/rounds/r1-r2/`) or frozen [`../blueprints/README.md`](../blueprints/README.md) (`docs/blueprints/v1.0.0/`). All generated documentation must obey [`../../CONVENTIONS.md`](../../CONVENTIONS.md) §6.1 (100% pure technical English, hyperlink committed files only, format uncreated template paths as inline code) and §8 (`<= 46,080` bytes per file under `docs/`).
+- **Immutable Archive & Size Boundaries:** Never append to frozen [`./rounds/r1-r2/README.md`](./rounds/r1-r2/README.md) (`docs/research/rounds/r1-r2/`) or [`./rounds/r5/README.md`](./rounds/r5/README.md). Updates to [`../blueprints/README.md`](../blueprints/README.md) (`docs/blueprints/v1.0.0/`) are prohibited outside controlled additive amendments explicitly authorized by [`../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md`](../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md) or pre-implementation security errata. All generated documentation must obey [`../../CONVENTIONS.md`](../../CONVENTIONS.md) §6.1 (100% pure technical English, hyperlink committed files only, format uncreated template paths as inline code) and §8 (`<= 46,080` bytes per file under `docs/`).
 
 ---
 
@@ -24,7 +24,7 @@ Execute exploratory research rounds in the following strict order:
    - Stage multi-slice `v1.2+` / `v2` proposals via [`../rfcs/README.md`](../rfcs/README.md) (`docs/rfcs/RFC-XXXX-kebab-title.md`) and record round exploration dossiers under `docs/research/rounds/<round>/` (creating a `README.md` hub once the round freezes).
    - Investigate competing technical approaches across storage, IPC/MCP transport, agent state machines, crash recovery, quota pooling, optional `ToolPackPort` extensions, ecosystem skills, and deployment security.
    - Assign a dedicated **Red-Team / Skeptic** role within `/teamwork` to actively attack both initial baselines and newly proposed designs against VPS `< 1 GB RAM` limits, SQLite concurrency locks, network drops, runaway LLM/token loops, SSRF, `tainted_context` escalation, and credential blast radius.
-   - Log every decision (**adopted, modified, or rejected**) with technical trade-offs, stage unresolved forks in [`./DECISION_FORKS.md`](./DECISION_FORKS.md), and mint immutable Architecture Decision Records (`ADR-0025+`) in [`../adr/README.md`](../adr/README.md).
+   - Log every decision (**adopted, modified, or rejected**) with technical trade-offs, stage unresolved forks in [`./DECISION_FORKS.md`](./DECISION_FORKS.md), and mint immutable Architecture Decision Records (`ADR-0031+`) in [`../adr/README.md`](../adr/README.md).
 2. **Sub-Phase 2 — Target Architecture, Conventions & Domain Docs:**
    - Synthesize accepted architectural changes into [`../../ARCHITECTURE.md`](../../ARCHITECTURE.md) (component boundaries, state machines, data flows, failure recovery; `<= 32,768` B, `<= 280` NE lines).
    - Update [`../../CONVENTIONS.md`](../../CONVENTIONS.md) with coding, `Zod v4` validation, vertical-slice DAG, SQLite/I/O, testing, `.agents/skills/` precedence, and Markdown standards (`<= 28,672` B, `<= 280` NE lines).
@@ -43,6 +43,6 @@ Execute exploratory research rounds in the following strict order:
 
 Whenever an exploratory research stream encounters an ambiguous technical fork requiring human judgment:
 
-1. Stage the fork in [`./DECISION_FORKS.md`](./DECISION_FORKS.md) §3 (`FORK-10+`) marked with `` `BLOCKED_ON_USER` `` status, documenting at least two candidate options, explicit pros/cons, and a recommended default.
+1. Stage the fork in [`./DECISION_FORKS.md`](./DECISION_FORKS.md) §3 (`FORK-12+`) marked with `` `BLOCKED_ON_USER` `` status, documenting at least two candidate options, explicit pros/cons, and a recommended default.
 2. **Do NOT halt unrelated research streams.** Continue advancing all unblocked modules, evaluations, and sub-phases until every active stream either completes or reaches its own decision fork.
 3. Present all accumulated open forks together in a single consolidated brief for human sign-off; once approved, record the immutable ADR in [`../adr/README.md`](../adr/README.md) and compact the resolved fork into a 1-line index row in [`./DECISION_FORKS.md`](./DECISION_FORKS.md) §2.

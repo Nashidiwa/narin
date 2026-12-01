@@ -25,11 +25,11 @@ Execution proceeds strictly sequentially along the acyclic downward DAG (`shared
 
 | Order / Slice | Roadmap Spec | Target Components | Owned SQLite Tables | Prerequisites (DAG) | Status |
 |---|---|---|---|---|---|
-| **01** | [`01-runtime-and-storage.md`](./docs/roadmap/v1.0.0/01-runtime-and-storage.md) | Package manifest, TypeScript configs, shared kernel (`8` modules), Slice `01` runtime & storage (`7` modules) | `projects`, `tasks`, `executions`, `accounts`, `daemon_meta` (plus `PRAGMA user_version` DDL for all `14` canonical tables) | `M1`–`M4` specs; Node `>= 24.0.0` | `PLANNED` |
+| **01** | [`01-runtime-and-storage.md`](./docs/roadmap/v1.0.0/01-runtime-and-storage.md) | Package manifest, TypeScript configs, shared kernel (`9` modules w/ `ssrf.ts`), Slice `01` runtime & storage (`7` modules) | `projects`, `tasks`, `executions`, `accounts`, `daemon_meta` (plus `PRAGMA user_version` DDL for all `14` canonical tables) | `M1`–`M4` specs; Node `>= 24.0.0` | `PLANNED` |
 | **02** | [`02-guardrails-and-recovery.md`](./docs/roadmap/v1.0.0/02-guardrails-and-recovery.md) | Slice `02` guardrails, outbox & boot recovery (`7` modules) | `outbox_effects`, `loop_breaker_windows`, `budget_buckets` | Slice `01` | `PLANNED` |
 | **03** | [`03-governance-and-memory.md`](./docs/roadmap/v1.0.0/03-governance-and-memory.md) | Slice `03` governance, precedents & crash-safe memory (`7` modules) | `agents_registry`, `proposed_precedents`, `memory_files`, `memory_fts` | Slices `01`–`02` | `PLANNED` (`FORK-4` approved) |
 | **04** | [`04-llm-gateway-and-council.md`](./docs/roadmap/v1.0.0/04-llm-gateway-and-council.md) | Slice `04` LLM gateway, hybrid router, `tainted_context` & council (`8` modules) | `council_debates` | Slices `01`–`03` | `PLANNED` |
-| **05** | [`05-mcp-hub-and-quota-pool.md`](./docs/roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md) | Slice `05` MCP hub, bridge, quota pool & `workstation.ts` / `bridge-schemas.ts` parity (`8` modules) + workstation `runner` entrypoint | Operates on `accounts`, `tasks`, `executions`, `outbox_effects` via `01`/`02` ports | Slices `01`–`04` | `PLANNED` (`FORK-1`, `FORK-2` approved) |
+| **05** | [`05-mcp-hub-and-quota-pool.md`](./docs/roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md) | Slice `05` MCP hub, bridge, quota pool & `workstation.ts` / `bridge-schemas.ts` parity (`8` modules) + workstation `runner` entrypoint | Operates on `accounts`, `tasks`, `executions`, `outbox_effects`, `daemon_meta` via `01`/`02` ports | Slices `01`–`04` | `PLANNED` (`FORK-1`, `FORK-2` approved) |
 | **06** | [`06-channels-scheduler-hardening.md`](./docs/roadmap/v1.0.0/06-channels-scheduler-hardening.md) | Slice `06` channels, scheduler, 6-subcommand `ops-shim` & hardening (`6` modules), `daemon` & `cli` entrypoints, `narin.service` | `schedules` | Slices `01`–`05` | `PLANNED` (`FORK-3`, `FORK-5` approved) |
 | **07** | [`07-optional-packs-setup-ui.md`](./docs/roadmap/v1.0.0/07-optional-packs-setup-ui.md) | Slice `07` optional `ToolPackPort` packs (`web`, `github`, `ops_deploy`), `DashboardUiPort`, `@clack/prompts` setup wizard (`7` modules) | Reuses `outbox_effects`, `executions`, `daemon_meta`, `schedules` (`0` new tables) | Slices `01`–`06` | `PLANNED` (`FORK-6`, `FORK-7`, `FORK-9` approved) |
 
@@ -39,7 +39,7 @@ Execution proceeds strictly sequentially along the acyclic downward DAG (`shared
 
 ## 3. Deferred Milestone Indexes (`v1.1.0` & `v1.2.0` `RFC-0001`)
 
-Capabilities deferred beyond `v1.0.0` are indexed in [`./docs/roadmap/v1.1.0/README.md`](./docs/roadmap/v1.1.0/README.md) & [`./docs/roadmap/v1.2.0/README.md`](./docs/roadmap/v1.2.0/README.md):
+Capabilities deferred beyond `v1.0.0` are indexed in [`./docs/roadmap/v1.1.0/README.md`](./docs/roadmap/v1.1.0/README.md) & [`./docs/roadmap/v1.2.0/README.md`](./docs/roadmap/v1.2.0/README.md) (`docs/blueprints/v1.2.0/` remains `DRAFT / NON-BINDING` until `v1.0.0` + `v1.1.0` ship):
 
 | Release / Slice | Roadmap Spec | Target Components | Storage Footprint | Prerequisites | Status |
 |---|---|---|---|---|---|

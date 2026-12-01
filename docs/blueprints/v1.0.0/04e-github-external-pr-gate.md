@@ -6,34 +6,53 @@
 
 ## 1. Outbound External-PR `/approve github_external_pr <id>` State Machine (`FORK-7` `bot_account` & `R2-9`)
 
-Opt-in Dedicated Bot User Account mode (`packs.github.bot_account.enabled: false` by default; [`../../adr/ADR-0022-github-identity-and-bot-account.md`](../../adr/ADR-0022-github-identity-and-bot-account.md)) enforces explicit human-prompt provenance, hard rejection of `cron` and `tainted_context` execution turns, hourly/daily `outbox_effects` rate limits, deterministic secret/workflow diff scanning, and mandatory `/approve github_external_pr <id>` gating prior to external fork push or PR opening.
+Opt-in Dedicated Bot User Account mode (`packs.github.bot_account.enabled: false` by default; [`../../adr/ADR-0022-github-identity-and-bot-account.md`](../../adr/ADR-0022-github-identity-and-bot-account.md)) enforces explicit human-prompt provenance, hard rejection of `cron`/`recovery`/`mcp` turns, staging-only `AWAITING_APPROVAL` (flagged `staged_while_tainted`) during user-initiated tainted research turns, rolling hourly/daily `outbox_effects` rate limits re-verified at approval time, deterministic secret/workflow/symlink diff scanning across `title`/`body`/`unifiedDiff`, and mandatory `/approve github_external_pr <id>` gating prior to external fork push or PR opening.
 
 ```ts
 import type { DatabaseSync } from "node:sqlite";
+import path from "node:path";
 
 const SECRET_DIFF_PATTERNS: ReadonlyArray<{ readonly label: string; readonly regex: RegExp }> = [
-  { label: "classic_github_pat", regex: new RegExp("ghp_[A-Za-z0-9]{20,}") },
+  { label: "classic_github_pat", regex: new RegExp("gh[pous]_[A-Za-z0-9]{20,}") },
   { label: "fine_grained_github_pat", regex: new RegExp("github_pat_[A-Za-z0-9_]{20,}") },
+  { label: "provider_api_key", regex: new RegExp("\\b(?:sk-ant-|sk-or-|sk-|AIza|gsk_)[A-Za-z0-9_-]{8,}") },
   { label: "aws_access_key", regex: new RegExp("AKIA[0-9A-Z]{16}") },
   { label: "private_key_header", regex: new RegExp("-----BEGIN [A-Z ]*PRIVATE KEY-----") }
 ];
 
-const FORBIDDEN_DIFF_PATH_RE = new RegExp("^(?:\\+\\+\\+|diff --git)\\s+.*(?:\\.env|\\.github/workflows/)", "m");
+const FORBIDDEN_PATH_RE = new RegExp("(?:^|/)(?:\\.env(?:\\.|$)|\\.github/(?:workflows|actions)/)");
 
 export function scanExternalPrDiff(
-  diffText: string,
+  input: { readonly title: string; readonly body: string; readonly unifiedDiff: string },
   maxDiffBytes: number
 ): { readonly passed: true; readonly diffBytes: number } {
-  const diffBytes = Buffer.byteLength(diffText, "utf8");
+  const diffBytes = Buffer.byteLength(input.unifiedDiff, "utf8");
   if (diffBytes === 0 || diffBytes > maxDiffBytes) {
     throw new Error(`ValidationError: external PR diff size ${diffBytes} exceeds limit ${maxDiffBytes}`);
   }
-  if (FORBIDDEN_DIFF_PATH_RE.test(diffText)) {
-    throw new Error("SecurityError: external PR diff touches forbidden .env or .github/workflows path");
+  for (const line of input.unifiedDiff.split("\n")) {
+    if (line.startsWith("new file mode 120000")) {
+      throw new Error("SecurityError: symlinks are forbidden in external PR diffs");
+    }
+    if (line.startsWith("diff --git ") || line.startsWith("+++ ") || line.startsWith("--- ")) {
+      if (line.includes("\"") || line.includes("\\")) {
+        throw new Error("SecurityError: quoted or escaped paths are forbidden in external PR diffs");
+      }
+      const tokens = line.split(/\s+/).slice(1);
+      for (const rawTok of tokens) {
+        if (rawTok === "/dev/null" || rawTok === "--git") continue;
+        const stripped = rawTok.replace(/^[ab]\//, "");
+        const norm = path.posix.normalize(stripped);
+        if (norm.startsWith("..") || norm.includes("/../") || FORBIDDEN_PATH_RE.test(norm)) {
+          throw new Error(`SecurityError: forbidden or traversing diff path "${rawTok}"`);
+        }
+      }
+    }
   }
+  const combined = `${input.title}\n${input.body}\n${input.unifiedDiff}`;
   for (const rule of SECRET_DIFF_PATTERNS) {
-    if (rule.regex.test(diffText)) {
-      throw new Error(`SecurityError: secret signature (${rule.label}) detected in external PR diff`);
+    if (rule.regex.test(combined)) {
+      throw new Error(`SecurityError: secret signature (${rule.label}) detected in external PR payload`);
     }
   }
   return { passed: true, diffBytes };
@@ -77,22 +96,18 @@ export function proposeExternalForkPr(
   if (turnState.isScheduledCron || turnState.sourceChannel === "cron" || turnState.sourceChannel === "recovery" || turnState.sourceChannel === "mcp") {
     throw new Error("SecurityError: external fork/PR creation is banned on cron, recovery, and mcp channels");
   }
-  if (turnState.tainted_context) {
-    throw new Error("SecurityError: TAINTED_CONTEXT_BLOCKED cannot stage outbound external PR directly");
-  }
   if (!turnState.userIntentProvenance) {
     throw new Error("SecurityError: explicit user-intent provenance is required for external fork/PR staging");
   }
 
-  const utcHourStartMs = nowMs - (nowMs % 3_600_000);
-  const utcDayStartMs = nowMs - (nowMs % 86_400_000);
   const counts = db.prepare(
     "SELECT " +
-    "count(*) FILTER (WHERE updated_at >= ?) AS hourly_pr_count, " +
-    "count(*) AS daily_pr_count " +
+    "count(*) FILTER (WHERE updated_at >= ? AND status IN ('PENDING', 'DISPATCHING', 'ACKED')) AS hourly_pr_count, " +
+    "count(*) FILTER (WHERE status IN ('PENDING', 'DISPATCHING', 'ACKED')) AS daily_pr_count, " +
+    "count(*) FILTER (WHERE status = 'AWAITING_APPROVAL') AS awaiting_count " +
     "FROM outbox_effects " +
-    "WHERE effect_kind = 'github_external_pr' AND status IN ('PENDING', 'ACKED') AND updated_at >= ?"
-  ).get(utcHourStartMs, utcDayStartMs) as { hourly_pr_count: number; daily_pr_count: number };
+    "WHERE effect_kind = 'github_external_pr' AND updated_at >= ?"
+  ).get(nowMs - 3_600_000, nowMs - 86_400_000) as { hourly_pr_count: number; daily_pr_count: number; awaiting_count: number };
 
   if (counts.hourly_pr_count >= gh.bot_account.max_external_prs_per_hour) {
     throw new Error("RateLimitError: max_external_prs_per_hour exceeded");
@@ -100,8 +115,14 @@ export function proposeExternalForkPr(
   if (counts.daily_pr_count >= gh.bot_account.max_external_prs_per_day) {
     throw new Error("RateLimitError: max_external_prs_per_day exceeded");
   }
+  if (counts.awaiting_count >= gh.bot_account.max_external_prs_per_day) {
+    throw new Error("RateLimitError: awaiting approval queue cap exceeded");
+  }
 
-  const scan = scanExternalPrDiff(input.unifiedDiff, gh.bot_account.max_diff_bytes);
+  const scan = scanExternalPrDiff(
+    { title: input.title, body: input.body, unifiedDiff: input.unifiedDiff },
+    gh.bot_account.max_diff_bytes
+  );
   const payloadJson = JSON.stringify({
     upstream_owner: input.upstreamOwner,
     upstream_repo: input.upstreamRepo,
@@ -111,6 +132,7 @@ export function proposeExternalForkPr(
     body: input.body,
     unified_diff: input.unifiedDiff,
     diff_bytes: scan.diffBytes,
+    staged_while_tainted: turnState.tainted_context,
     user_intent_provenance: turnState.userIntentProvenance
   });
 
@@ -157,6 +179,9 @@ export async function dispatchApprovedExternalForkPr(
   if (!row || row.effect_kind !== "github_external_pr" || row.status !== "PENDING" || row.external_ack_at !== null) {
     throw new Error(`ApprovalError: outbox ${outboxId} is not an approved pending github_external_pr`);
   }
+  if (!claimPendingOutbox(db, outboxId, "github_external_pr", nowMs)) {
+    throw new Error(`IdempotencyError: outbox ${outboxId} already claimed or dispatched`);
+  }
 
   let result: { readonly htmlUrl: string };
   try {
@@ -182,20 +207,10 @@ export async function dispatchApprovedExternalForkPr(
     throw err;
   }
 
-  recordOutboxAck(db, row.idempotency_key, result.htmlUrl, nowMs);
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    db.prepare(
-      "UPDATE executions SET status = 'COMPLETED', finished_at = ? WHERE exec_id = ?"
-    ).run(nowMs, row.exec_id);
-    db.prepare(
-      "UPDATE tasks SET status = 'COMPLETED', completed_at = ?, updated_at = ? WHERE task_id = ? AND status = 'RUNNING'"
-    ).run(nowMs, nowMs, row.task_id);
-    db.exec("COMMIT");
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
+  recordOutboxAck(db, row.idempotency_key, result.htmlUrl, nowMs, {
+    completeExecution: true,
+    completeTask: true
+  });
   return { htmlUrl: result.htmlUrl, outboxId: row.outbox_id };
 }
 ```

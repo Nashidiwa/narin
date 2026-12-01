@@ -89,10 +89,21 @@ export type BridgeQueryJobResult = {
   readonly responded_at_ms: number;
 };
 
+export type BridgeExecStartedEvent = {
+  readonly job_id: string;
+  readonly exec_id: string;
+  readonly idempotency_key: string;
+  readonly account_id: string;
+  readonly worktree_path: string;
+  readonly started_at_ms: number;
+};
+
 // FORK-1: VPS <-> Workstation NAT Traversal Boundary
 export interface WorkerBridgePort {
   dispatchJob(req: BridgeDispatchRequest): Promise<{ readonly deliveredAtMs: number; readonly workerId: string }>;
+  abortJob(jobId: string, reason: string): Promise<void>;
   queryJob(idempotencyKey: string, jobId: string): Promise<BridgeQueryJobResult>;
+  onExecStarted(cb: (event: BridgeExecStartedEvent) => void): () => void;
   onHeartbeat(cb: (event: BridgeHeartbeatEvent) => void): () => void;
   onComplete(cb: (event: BridgeCompletionEvent) => void): () => void;
   onQuotaExhausted(cb: (event: BridgeQuotaEvent) => void): () => void;
@@ -254,6 +265,31 @@ export type LlmCompletionResult = {
 
 export interface LlmTransportPort {
   completeTurn(request: LlmCompletionRequest, signal: AbortSignal): Promise<LlmCompletionResult>;
+}
+
+// Slice 01 Shared SSRF-Hardened Egress Port (src/shared/ssrf.ts)
+export type SsrfHttpRequestOptions = {
+  readonly url: string;
+  readonly method: "GET" | "POST";
+  readonly headers?: Record<string, string>;
+  readonly body?: string;
+  readonly maxRedirects: number;
+  readonly maxBodyBytes: number;
+  readonly maxDecompressedBytes: number;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+};
+
+export type SsrfResponseStream = {
+  readonly finalUrl: string;
+  readonly status: number;
+  readonly headers: Record<string, string | string[] | undefined>;
+  readonly bodyBuffer: Buffer;
+  readonly truncated: boolean;
+};
+
+export interface SafeEgressClient {
+  fetchSafe(opts: SsrfHttpRequestOptions): Promise<SsrfResponseStream>;
 }
 
 // Slice 02 Mutual-Exclusion Execution Slot Lock (shared between LocalChildRunner and packs.web DOM parsing)

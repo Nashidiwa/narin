@@ -1,6 +1,6 @@
-# Round 5 Research Dossier (`Sub-Phase 1`: Multi-Provider Router, Quota & Smart Routing)
+# Round 5 Research Dossier (`FROZEN`: Multi-Provider Router, Quota & Smart Routing)
 
-> **Status:** `SUB-PHASE 1 COMPLETE` (Exploratory Research, Red-Team Critique & `RFC-0001` Proposal; stopped before Sub-Phases 2-4 per [`PLAYBOOK.md`](../../PLAYBOOK.md)). Up: [`../../README.md`](../../README.md) | Fork Ledger: [`../../DECISION_FORKS.md`](../../DECISION_FORKS.md) | RFC Hub: [`../../../rfcs/README.md`](../../../rfcs/README.md) | ADR Hub: [`../../../adr/README.md`](../../../adr/README.md).
+> **Status:** `FROZEN (Sub-Phases 1–4 Complete)` (`RFC-0001` `Accepted [ADR-0025..ADR-0030]`, `FORK-10` & `FORK-11` resolved; downstream `docs/blueprints/v1.2.0/` remains `DRAFT / NON-BINDING` until `v1.0.0` + `v1.1.0` ship). Up: [`../../README.md`](../../README.md) | Fork Ledger: [`../../DECISION_FORKS.md`](../../DECISION_FORKS.md) | RFC Hub: [`../../../rfcs/README.md`](../../../rfcs/README.md) | ADR Hub: [`../../../adr/README.md`](../../../adr/README.md).
 
 ---
 
@@ -14,11 +14,11 @@
 
 ---
 
-## 2. Linked RFC, ADRs & Pending Decision Forks
+## 2. Linked RFC, ADRs & Resolved Decision Forks
 
 | Artifact | Role in Round 5 Output |
 |---|---|
-| [`RFC-0001`](../../../rfcs/RFC-0001-multi-provider-router-and-quota-architecture.md) | Multi-slice `v1.1.0` / `v1.2+` proposal (`Status: Red-Teamed`) specifying in-process `LlmTransportPort` adapters, `QuotaLedgerPort`, `PRAGMA user_version = 2` DDL, Stage-0.5 routing, and `/bridge/ws` multi-CLI harnesses |
+| [`RFC-0001`](../../../rfcs/RFC-0001-multi-provider-router-and-quota-architecture.md) | Multi-slice `v1.2.0` proposal (`Status: Accepted [ADR-0025..ADR-0030]`) specifying in-process `LlmTransportPort` adapters, `QuotaLedgerPort`, `PRAGMA user_version = 2` DDL, Stage-0.5 routing, and `/bridge/ws` multi-CLI harnesses |
 | [`ADR-0025`](../../../adr/ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md) | Hybrid in-process `LlmTransportPort` router + Workstation `/bridge/ws` CLI isolation (rejects VPS router sidecars, vendor SDKs, and VPS consumer OAuth custody) |
 | [`ADR-0026`](../../../adr/ADR-0026-multi-provider-schema-normalization-error-taxonomy-and-ssrf.md) | Provider-specific schema/stream normalization, 7-class `TypedLlmError`, pre-first-byte fallback invariant, shared `src/shared/ssrf.ts` (`maxRedirects: 0`), and `LocalChildRunner` env allowlist |
 | [`ADR-0027`](../../../adr/ADR-0027-taint-aware-privacy-routing-and-dag-clean-quota-ledger.md) | Fail-closed `tainted_context` / `privacy_tier` routing (`zdr: true`, `data_collection: "deny"`), DAG-clean `QuotaLedgerPort`, zero-secret SQLite refs, and non-destructive compaction |

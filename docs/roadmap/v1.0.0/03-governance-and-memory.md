@@ -14,7 +14,7 @@
 3. **Package, Runtime & DAG Rules:**
    - Add runtime dependency `"yaml"` (`ISC` license, AGPL-3.0 compatible) to `package.json`. Parse frontmatter via `yaml` + `Zod v4` `.safeParse()`; `yaml.parse(...) as T` casts are prohibited.
    - Execute tests and runtime checks with `--max-old-space-size=128 --optimize-for-size` directly on the `node` CLI (`NODE_OPTIONS` excludes `--optimize-for-size`).
-   - Strict downward DAG: Slice `03` imports strictly `../../shared/index.ts`, `../01-runtime-and-storage/index.ts`, `../02-guardrails-and-recovery/index.ts`, `node:*`, `zod/v4`, and `yaml` (zero imports from Slices `04`–`06`, zero `new DatabaseSync(...)`, zero FTS5 `CREATE TRIGGER` statements).
+   - Strict downward DAG: Slice `03` imports strictly `../../shared/index.ts`, `../01-runtime-and-storage/index.ts`, `../02-guardrails-and-recovery/index.ts`, `node:*`, `zod/v4`, and `yaml` (zero imports from Slices `04`–`07`, zero `new DatabaseSync(...)`, zero FTS5 `CREATE TRIGGER` statements).
 
 ---
 
@@ -41,8 +41,8 @@
      - `rejectPrecedent(proposalId, decidedBy)`, `listPendingPrecedents()`.
    - `memory-store.ts` (+ `memory-store.test.ts`): `createMemoryStore({ memoryRoot, session, clock, logger })`:
      - **Crash-Safe Single-File Write (`M1 Invariant #4`):** Validates via `MemoryFrontmatterSchema`, writes sibling temp file (`/memory/<subdir>/<file>.md.tmp.<uuid>`), calls `fs.fsyncSync(fd)` + `fs.closeSync(fd)` + atomic `fs.renameSync(tmpPath, targetPath)`, computes SHA-256 `contentHash`, and inside a single `withWriteTx` (`BEGIN IMMEDIATE`) upserts `memory_files` (`path`, `tags_json`, `source`, `project_id`, `evidence_path`, `fts_indexed_hash = contentHash`, `byte_size`, `updated_at`) and replaces the corresponding `memory_fts` row.
-     - `appendExternalLog(...)`: writes strictly under `/memory/external/<id>.md` with `source = 'mcp_external'` and `<= 16_384`-byte payload limit.
-     - `reconcileStartupMicroBatches()`: walks `/memory/**/*.md`, compares SHA-256 against `memory_files.fts_indexed_hash`, and indexes dirty/missing/deleted entries in micro-batches capped at **both `<= 25` files AND `<= 512 KB` (`524_288` bytes) raw text per `BEGIN IMMEDIATE` transaction**, yielding via `setImmediate` between batches.
+     - `appendExternalLog(...)`: serializes frontmatter via `yaml.stringify()`, rejects duplicate `<id>.md` (`ConflictError` / `O_EXCL`), writes strictly under `/memory/external/<id>.md` with `source = 'mcp_external'` and `<= 16_384`-byte payload limit.
+     - `reconcileStartupMicroBatches()`: streams `/memory/**/*.md` lazily by path (never pre-loading all bodies into V8 heap), compares SHA-256 against `memory_files.fts_indexed_hash`, and indexes dirty/missing/deleted entries in micro-batches capped at **both `<= 25` files AND `<= 512 KB` (`524_288` bytes) raw text per `BEGIN IMMEDIATE` transaction**, yielding via `setImmediate` between batches.
    - `memory-search.ts` (+ `memory-search.test.ts`): `createMemorySearch({ session })`: sanitizes FTS5 query tokens against operator syntax errors, executes `bm25(memory_fts)` joined with `memory_files` inside strictly synchronous `withReadTx`, and supports `tags`, `project_id`, `source`, and bounded `limit` filters.
    - `doc-reader.ts` (+ `doc-reader.test.ts`): `createDocReader({ repoRoot })`: canonicalizes paths via `fs.realpathSync()`, verifies `realPath.startsWith(allowedRootReal + path.sep)` (or exact `principles.md` match) for `/agents`, `/playbooks`, `/memory`, and `principles.md`, and rejects `.env*`, `*.db*`, `*.local.md`, `.git/`, and out-of-root symlinks with `PathTraversalError`.
    - `index.ts`: Public Slice `03` barrel exporting `ConfigSyncService`, `PrecedentGovernancePort` implementation, `MemoryStore`, `MemorySearch`, `DocReader`, and frontmatter schemas.

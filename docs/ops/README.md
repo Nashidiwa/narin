@@ -8,7 +8,7 @@
 
 | File | Status | Current Size | Action |
 |---|---|---|---|
-| [`./PROD_VPS_AND_GITHUB_SECURITY.md`](./PROD_VPS_AND_GITHUB_SECURITY.md) | `BELOW THRESHOLD` | `18,041 B` (`126` lines) | Keep intact as single consolidated security/ops manual until a split trigger trips. |
+| [`./PROD_VPS_AND_GITHUB_SECURITY.md`](./PROD_VPS_AND_GITHUB_SECURITY.md) | `BELOW THRESHOLD` | `22,698 B` (`134` lines / `105` NE) | Keep intact as single consolidated security/ops manual until a split trigger trips. |
 
 ---
 

@@ -8,16 +8,16 @@
 
 ### 1.1 Server Library Designation & Security
 
-- **Explicit `ws` (`MIT`) Designation:** Node.js 24's global `WebSocket` is a WHATWG **client** implementation with no HTTP upgrade server API. Therefore, `05-mcp-hub-and-quota-pool/outbound-bridge.ts` **explicitly designates `ws` (`MIT` license, AGPL-3.0 compatible)** attached via `WebSocketServer({ noServer: true })` to the shared `node:http` `upgrade` event on `/bridge/ws`. The workstation client (`runner-client.ts`) also uses `ws` so TLS/mTLS client certificates, custom CAs, and deterministic ping/pong timers operate identically on both ends.
-- **Transport & Auth:** Served over `wss://` (TLS or WireGuard+TLS) with `Authorization: Bearer <token>` (`bridge_worker` scope verified via SHA-256 + `crypto.timingSafeEqual`).
+- **Explicit `ws` (`MIT`) Designation:** Node.js 24's global `WebSocket` is a WHATWG **client** implementation with no HTTP upgrade server API. Therefore, `05-mcp-hub-and-quota-pool/outbound-bridge.ts` **explicitly designates `ws` (`MIT` license, AGPL-3.0 compatible)** attached via `WebSocketServer({ noServer: true, maxPayload: 2_621_440 })` (`2.5 MiB` hard frame cap) to the shared `node:http` `upgrade` event on `/bridge/ws`. The workstation client (`runner-client.ts`) also uses `ws` so TLS/mTLS client certificates, custom CAs, and deterministic ping/pong timers operate identically on both ends.
+- **Transport, Auth & Handshake:** Served over `wss://` (TLS or WireGuard+TLS) with `Authorization: Bearer <token>` (`bridge_worker` scope verified via SHA-256 + `crypto.timingSafeEqual`). The first frame MUST be `WORKER_HELLO` within `5_000 ms`, and `worker_id` MUST match the authenticated Bearer `token.id` (preventing worker impersonation or `4008` session hijacking).
 
 ### 1.2 Keepalive, `session_epoch` Fencing & 2-Phase Lease (`ACCEPTED` Reconciliation)
 
 - **Keepalive:** VPS emits application-level `PING` every `15_000 ms` (`15s`). Missing two consecutive `PONG` responses (`30_000 ms`) closes the socket and triggers offline reconciliation for active remote executions.
-- **Monotonic `session_epoch` Fencing:** On `WORKER_HELLO`, if `incoming.session_epoch <= active.session_epoch`, VPS closes the incoming socket immediately with WebSocket close code `4009` (`STALE_SESSION_EPOCH`). If `incoming.session_epoch > active.session_epoch`, VPS closes any prior zombie socket for that `worker_id` with close code `4008` (`SUPERSEDED_BY_NEW_EPOCH`).
+- **Monotonic `session_epoch` Fencing:** Workstation persists `session_epoch` in its local ledger (seeding `Math.max(persisted + 1, Date.now())`), and VPS persists the latest accepted `session_epoch` per `worker_id` in `daemon_meta` so workstation restarts never deadlock on `4009`. On `WORKER_HELLO`, if `incoming.session_epoch <= active.session_epoch`, VPS closes the incoming socket immediately with WebSocket close code `4009` (`STALE_SESSION_EPOCH`). If `incoming.session_epoch > active.session_epoch`, VPS closes any prior zombie socket for that `worker_id` with close code `4008` (`SUPERSEDED_BY_NEW_EPOCH`).
 - **2-Phase Lease Replacing Legacy `ACCEPTED`:** `CONCEPT.md` originally proposed a single `2–3s` `ACCEPTED` ACK. `v1` splits that legacy `ACCEPTED` handshake into two verifiable lease phases to prevent duplicate Antigravity launches across NAT drops:
   1. VPS commits `executions` (`status = 'RUNNING'`) and `outbox_effects` (`status = 'PENDING'`, `idempotency_key = "${exec_id}:${step}"`) inside `BEGIN IMMEDIATE`, then transmits `JOB_DISPATCH`.
-  2. **Phase 1 (`DELIVERED` within `5_000 ms`):** Workstation persists `RECEIVED` into its local idempotency ledger and returns `DELIVERED` (confirming transport receipt). VPS marks `outbox_effects.status = 'ACKED'` and records `external_ack_at`.
+  2. **Phase 1 (`DELIVERED` within `5_000 ms`):** Workstation persists `RECEIVED` into its local idempotency ledger and returns `DELIVERED` (confirming transport receipt). VPS marks `outbox_effects.status = 'ACKED'` and records `external_ack_at` **without** marking `executions.status = 'COMPLETED'` (`completeExecution: false`), keeping the execution `'RUNNING'` until `JOB_RESULT` passes the Evidence Gate.
   3. **Phase 2 (`EXEC_STARTED` within `15_000 ms`):** Workstation allocates the per-`job_id` Git worktree, spawns headless `agy -p --output-format stream-json` with `permissions.allow`, and emits `EXEC_STARTED`.
   4. Missing `DELIVERED` (`> 5s`) or missing `EXEC_STARTED` (`> 15s`) marks the worker `RUNNER_OFFLINE` and transitions active remote executions to `RECONCILING` (`reconcile_deadline_ms = vps_now_ms + 900_000`).
 - **Execution Heartbeats & Stall:** Workstation emits `HEARTBEAT` every `30_000–60_000 ms` (`phase`, `stream_events_delta`, `elapsed_ms`). Silence exceeding `180_000 ms` transitions the execution to `RECONCILING` (and `QUARANTINED_MANUAL` if `reconcile_deadline_ms` expires).
@@ -51,6 +51,9 @@ export const PongFrameSchema = z.object({
   sent_at_ms: z.int().min(0)
 });
 
+const SAFE_REF_PATTERN = new RegExp("^(?!-)(?!.*\\.\\.)[A-Za-z0-9._/-]{1,128}$");
+const SAFE_MODEL_HINT_PATTERN = new RegExp("^(?!-)[A-Za-z0-9._:/-]{1,128}$");
+
 export const JobDispatchFrameSchema = z.object({
   type: z.literal("JOB_DISPATCH"),
   job_id: z.string().min(1),
@@ -60,13 +63,21 @@ export const JobDispatchFrameSchema = z.object({
   idempotency_key: z.string().min(1),
   account_id: z.string().min(1),
   harness_id: z.string().min(1).default("agy"),
-  model_hint: z.string().min(1).optional(),
+  model_hint: z.string().regex(SAFE_MODEL_HINT_PATTERN).optional(),
   prompt: z.string().min(1),
-  repo_ref: z.string().min(1),
+  repo_ref: z.string().regex(SAFE_REF_PATTERN),
   permissions_allow: z.array(z.string().min(1)),
   timeout_ms: z.int().min(1000),
   stream_idle_timeout_ms: z.int().min(1000),
   dispatched_at_ms: z.int().min(0)
+});
+
+export const AbortJobFrameSchema = z.object({
+  type: z.literal("ABORT_JOB"),
+  job_id: z.string().min(1),
+  exec_id: z.string().min(1),
+  reason: z.string().min(1).max(256),
+  sent_at_ms: z.int().min(0)
 });
 
 export const DeliveredFrameSchema = z.object({
@@ -108,7 +119,7 @@ export const JobResultPayloadSchema = z.object({
   command: z.string().min(1),
   summary: z.string(),
   diff_stat: z.string(),
-  evidence_chunk_utf8: z.string(),
+  evidence_chunk_utf8: z.string().max(2_097_152),
   evidence_truncated: z.boolean(),
   finished_at_ms: z.int().min(0)
 });
@@ -125,7 +136,7 @@ export const QuotaExhaustedFrameSchema = z.object({
   account_id: z.string().min(1),
   retry_after_ms: z.int().min(0).nullable(),
   opaque_error: z.boolean(),
-  error_code: z.string().min(1),
+  error_code: z.string().min(1).max(128),
   error_kind: z.string().min(1).optional(),
   occurred_at_ms: z.int().min(0)
 });
@@ -163,6 +174,7 @@ export const BridgeFrameSchema = z.discriminatedUnion("type", [
   PingFrameSchema,
   PongFrameSchema,
   JobDispatchFrameSchema,
+  AbortJobFrameSchema,
   DeliveredFrameSchema,
   ExecStartedFrameSchema,
   HeartbeatFrameSchema,
@@ -252,18 +264,18 @@ export type BridgeFrame = z.infer<typeof BridgeFrameSchema>;
           "type": "object",
           "required": ["job_id", "exec_id", "idempotency_key", "account_id", "status", "exit_code", "command", "summary", "diff_stat", "evidence_chunk_utf8", "evidence_truncated", "finished_at_ms"],
           "properties": {
-            "job_id": { "type": "string" },
-            "exec_id": { "type": "string" },
-            "idempotency_key": { "type": "string" },
-            "account_id": { "type": "string" },
+            "job_id": { "type": "string", "minLength": 1 },
+            "exec_id": { "type": "string", "minLength": 1 },
+            "idempotency_key": { "type": "string", "minLength": 1 },
+            "account_id": { "type": "string", "minLength": 1 },
             "status": { "type": "string", "enum": ["SUCCEEDED", "FAILED", "ABORTED"] },
             "exit_code": { "type": "integer" },
-            "command": { "type": "string" },
+            "command": { "type": "string", "minLength": 1 },
             "summary": { "type": "string" },
             "diff_stat": { "type": "string" },
-            "evidence_chunk_utf8": { "type": "string" },
+            "evidence_chunk_utf8": { "type": "string", "maxLength": 2097152 },
             "evidence_truncated": { "type": "boolean" },
-            "finished_at_ms": { "type": "integer" }
+            "finished_at_ms": { "type": "integer", "minimum": 0 }
           }
         },
         "responded_at_ms": { "type": "integer", "minimum": 0 }

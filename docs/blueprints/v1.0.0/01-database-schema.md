@@ -93,7 +93,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_accounts_selection
-  ON accounts(status, priority, last_used_at, cooldown_until);
+  ON accounts(provider, status, priority, last_used_at, cooldown_until);
 
 -- 4. tasks (9 canonical task states; self-referencing parent_task_id)
 CREATE TABLE IF NOT EXISTS tasks (
@@ -121,6 +121,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   llm_turn_count INTEGER NOT NULL DEFAULT 0 CHECK (llm_turn_count >= 0 AND llm_turn_count <= 4),
   recovery_attempts INTEGER NOT NULL DEFAULT 0 CHECK (recovery_attempts >= 0),
   reconcile_deadline_ms INTEGER,
+  tainted_context INTEGER NOT NULL DEFAULT 0 CHECK (tainted_context IN (0, 1)),
   conflict_detected INTEGER NOT NULL DEFAULT 0 CHECK (conflict_detected IN (0, 1)),
   payload_json TEXT NOT NULL,
   status_reason TEXT,
@@ -175,7 +176,7 @@ CREATE TABLE IF NOT EXISTS outbox_effects (
   effect_kind TEXT NOT NULL CHECK (effect_kind IN ('discord_notice', 'http_callback', 'antigravity_dispatch', 'narin_ops_action', 'github_external_pr')),
   target_channel TEXT NOT NULL,
   payload_json TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('AWAITING_APPROVAL', 'PENDING', 'ACKED', 'RECOVERED_SUPPRESSED', 'FAILED', 'REJECTED')),
+  status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('AWAITING_APPROVAL', 'PENDING', 'DISPATCHING', 'ACKED', 'RECOVERED_SUPPRESSED', 'FAILED', 'REJECTED')),
   remote_ref TEXT,
   external_ack_at INTEGER,
   created_at INTEGER NOT NULL,
@@ -239,16 +240,17 @@ CREATE TABLE IF NOT EXISTS council_debates (
   debate_id TEXT PRIMARY KEY,
   task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT,
   exec_id TEXT REFERENCES executions(exec_id) ON DELETE SET NULL,
+  attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
   round INTEGER NOT NULL CHECK (round IN (1, 2)),
   speaker_role TEXT NOT NULL CHECK (speaker_role IN ('dispatcher', 'auditor')),
   claims_json TEXT NOT NULL,
   resolution TEXT NOT NULL DEFAULT 'PENDING' CHECK (resolution IN ('PENDING', 'RESOLVED', 'VETO_BLOCKING', 'WARN_DEGRADED')),
   created_at INTEGER NOT NULL,
-  UNIQUE (task_id, round, speaker_role)
+  UNIQUE (task_id, attempt, round, speaker_role)
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_council_debates_task
-  ON council_debates(task_id, round);
+  ON council_debates(task_id, attempt, round);
 
 -- 11. loop_breaker_windows (hierarchical task, fingerprint, and global wake rate caps)
 CREATE TABLE IF NOT EXISTS loop_breaker_windows (
@@ -377,8 +379,8 @@ SELECT
   consecutive_opaque_errors,
   last_used_at
 FROM accounts
-WHERE status = 'READY'
-   OR (status = 'COOLDOWN' AND cooldown_until <= :now)
+WHERE provider = :provider
+  AND (status = 'READY' OR (status = 'COOLDOWN' AND cooldown_until <= :now))
 ORDER BY priority ASC, last_used_at ASC
 LIMIT 1;
 
@@ -486,14 +488,14 @@ WHERE outbox_id = :outbox_id
   AND external_ack_at IS NULL
   AND effect_kind IN ('narin_ops_action', 'github_external_pr');
 
--- Count hourly and daily outbound external PRs for max_external_prs_per_hour / max_external_prs_per_day enforcement
+-- Count rolling hourly and daily outbound external PRs for max_external_prs_per_hour / max_external_prs_per_day enforcement
 SELECT
-  count(*) FILTER (WHERE updated_at >= :utc_hour_start_ms) AS hourly_pr_count,
+  count(*) FILTER (WHERE updated_at >= :now - 3600000) AS hourly_pr_count,
   count(*) AS daily_pr_count
 FROM outbox_effects
 WHERE effect_kind = 'github_external_pr'
-  AND status IN ('PENDING', 'ACKED')
-  AND updated_at >= :utc_day_start_ms;
+  AND status IN ('PENDING', 'DISPATCHING', 'ACKED')
+  AND updated_at >= :now - 86400000;
 ```
 
 ---

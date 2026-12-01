@@ -8,7 +8,7 @@
 
 | File | Status | Current Size | Action |
 |---|---|---|---|
-| [`./MCP_AND_SKILLS_CATALOG.md`](./MCP_AND_SKILLS_CATALOG.md) | `BELOW THRESHOLD` | `16,300 B` (`69` lines) | Keep intact as single consolidated catalog until a split trigger trips. |
+| [`./MCP_AND_SKILLS_CATALOG.md`](./MCP_AND_SKILLS_CATALOG.md) | `BELOW THRESHOLD` | `21,455 B` (`77` lines / `60` NE) | Keep intact as single consolidated catalog until a split trigger trips. |
 
 ---
 

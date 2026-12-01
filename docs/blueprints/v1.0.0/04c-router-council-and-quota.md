@@ -7,14 +7,14 @@
 ## 1. Hybrid Router, `escalate_turn`, Conflict Council & Exception Auditor
 
 - **Stage 0 Deterministic Router:** Handles `/status`, `/run`, `/approve`, `/resume`, `/cancel`, `/quota`, `/about` with `0` LLM tokens and enforces **Project Gatekeeper** against `projects`.
-- **Stage 1 Single-Turn & `escalate_turn`:** `fast` Liaison turns compile strictly read-only tools (`search_memory`, `get_status`, `propose_dispatch`). `escalate_turn` enforces both the in-memory `already_escalated` flag and persistent `tasks.escalation_count < 1` + `tasks.llm_turn_count < 4` (reaching turn `4` without terminal status transitions to `QUARANTINED_MANUAL`).
+- **Stage 1 Single-Turn & `escalate_turn`:** `fast` Liaison turns compile strictly read-only tools plus `escalate_turn` (`search_memory`, `get_status`, `propose_dispatch`, `escalate_turn`). `escalate_turn` enforces both the in-memory `already_escalated` flag and persistent `tasks.escalation_count < 1` + `tasks.llm_turn_count < 4` (reaching turn `4` without terminal status transitions to `QUARANTINED_MANUAL`).
 - **Stage 2 Conflict Council & Exception Auditor:** 2-round JSON-diff council runs solely when `conflict_detected === 1`. Exception-Only Auditor wakes on `probe_anomaly`, `audit_recovery`, `conflict_detected`, or `10%` silent-success sampling (`randomInt(10) === 0`), enforcing scoped `VETO_BLOCKING` vs. severity-only `WARN_DEGRADED`.
 
 ```ts
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod/v4";
 
-export const FAST_READ_ONLY_TOOLS = ["search_memory", "get_status", "propose_dispatch"] as const;
+export const FAST_READ_ONLY_TOOLS = ["search_memory", "get_status", "propose_dispatch", "escalate_turn"] as const;
 export const MAX_ESCALATIONS = 1;
 export const MAX_LLM_TURNS_PER_TASK = 4;
 
@@ -40,7 +40,7 @@ export function routeIngress(
     readonly onboardingConfirmed: boolean;
     readonly agentId: string;
   }
-): { readonly kind: "deterministic_cmd" | "gatekeeper_confirm" | "agent_blocked" | "enqueue_turn"; readonly command?: string } {
+): { readonly kind: "deterministic_cmd" | "gatekeeper_confirm" | "project_inactive" | "agent_blocked" | "enqueue_turn"; readonly command?: string } {
   const trimmed = ingress.rawText.trim();
   if (trimmed.startsWith("/")) {
     const cmd = trimmed.split(new RegExp("\\s+"))[0]!.slice(1);
@@ -55,6 +55,10 @@ export function routeIngress(
   if (!projectRow && !ingress.onboardingConfirmed) {
     return { kind: "gatekeeper_confirm" };
   }
+  if (projectRow && projectRow.status !== "ACTIVE") {
+    return { kind: "project_inactive" };
+  }
+  // Note: when !projectRow && ingress.onboardingConfirmed === true, caller inserts projects(status='ACTIVE') before tasks.
 
   const agentRow = db.prepare("SELECT status FROM agents_registry WHERE agent_id = ?").get(ingress.agentId) as
     | { status: "active" | "disabled" }
@@ -131,6 +135,7 @@ export function recordCouncilRound(
   debateId: string,
   taskId: string,
   execId: string | null,
+  attempt: number,
   round: 1 | 2,
   speakerRole: "dispatcher" | "auditor",
   rawPayload: unknown,
@@ -151,9 +156,9 @@ export function recordCouncilRound(
   db.exec("BEGIN IMMEDIATE");
   try {
     db.prepare(
-      "INSERT INTO council_debates (debate_id, task_id, exec_id, round, speaker_role, claims_json, resolution, created_at) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-    ).run(debateId, taskId, execId, round, speakerRole, JSON.stringify(parsed.data.claims), parsed.data.resolution, nowMs);
+      "INSERT INTO council_debates (debate_id, task_id, exec_id, attempt, round, speaker_role, claims_json, resolution, created_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).run(debateId, taskId, execId, attempt, round, speakerRole, JSON.stringify(parsed.data.claims), parsed.data.resolution, nowMs);
     db.exec("COMMIT");
     return parsed.data.resolution;
   } catch (err) {
@@ -252,6 +257,7 @@ export function recordQuotaExhaustion(
   db: DatabaseSync,
   input: {
     readonly accountId: string;
+    readonly provider?: string;
     readonly execId: string;
     readonly taskId: string;
     readonly retryAfterMs: number | null;
@@ -260,6 +266,7 @@ export function recordQuotaExhaustion(
     readonly vpsNowMs: number;
   }
 ): { readonly cooldownUntil: number; readonly taskEnteredSleep: boolean; readonly emitCoalescedInfo: boolean } {
+  const provider = input.provider ?? "antigravity";
   db.exec("BEGIN IMMEDIATE");
   try {
     const acct = db.prepare(
@@ -286,8 +293,8 @@ export function recordQuotaExhaustion(
     ).run(input.errorCode, input.vpsNowMs, input.execId);
 
     const readyCheck = db.prepare(
-      "SELECT account_id FROM accounts WHERE status = 'READY' OR (status = 'COOLDOWN' AND cooldown_until <= ?) LIMIT 1"
-    ).get(input.vpsNowMs) as { account_id: string } | undefined;
+      "SELECT account_id FROM accounts WHERE provider = ? AND (status = 'READY' OR (status = 'COOLDOWN' AND cooldown_until <= ?)) LIMIT 1"
+    ).get(provider, input.vpsNowMs) as { account_id: string } | undefined;
 
     let taskEnteredSleep = false;
     let emitCoalescedInfo = false;
@@ -344,10 +351,7 @@ export function wakeSingleSleepingTask(db: DatabaseSync, vpsNowMs: number, provi
     db.prepare(
       "UPDATE tasks SET status = 'QUEUED', status_reason = 'QUOTA_SINGLE_SLOT_WAKEUP', updated_at = ? WHERE task_id = ?"
     ).run(vpsNowMs, sleeping.task_id);
-    db.prepare(
-      "INSERT INTO daemon_meta (meta_key, meta_value, updated_at) VALUES ('quota_sleep_alert_active', '0', ?) " +
-      "ON CONFLICT(meta_key) DO UPDATE SET meta_value = '0', updated_at = excluded.updated_at"
-    ).run(vpsNowMs);
+    // Note: quota_sleep_alert_active resets to '0' only when a woken execution succeeds or 0 SLEEPING_QUOTA tasks remain.
 
     db.exec("COMMIT");
     return sleeping.task_id;

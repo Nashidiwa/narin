@@ -9,7 +9,7 @@
 1. **Authoritative Upstream Specifications:**
    - [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md) (§1.4 Workstation Playwright E2E Offload), [`../../catalogs/MCP_AND_SKILLS_CATALOG.md`](../../catalogs/MCP_AND_SKILLS_CATALOG.md) (§2 `@playwright/mcp` & §3 `workstation_e2e_v1_1_0`), [`../../adr/ADR-0010-outbound-ws-workstation-bridge.md`](../../adr/ADR-0010-outbound-ws-workstation-bridge.md), and [`../../adr/ADR-0015-core-optional-toolpack-architecture.md`](../../adr/ADR-0015-core-optional-toolpack-architecture.md).
 2. **`v1.0.0` Upstream Roadmap Slices (`01`–`07` ONLY):**
-   - [`../v1.0.0/01-runtime-and-storage.md`](../v1.0.0/01-runtime-and-storage.md) through [`../v1.0.0/07-optional-packs-setup-ui.md`](../v1.0.0/07-optional-packs-setup-ui.md) (specifically `05/workstation.ts`, `05/bridge-schemas.ts`, and `07/web-pack.ts` SSRF origin validation).
+   - [`../v1.0.0/01-runtime-and-storage.md`](../v1.0.0/01-runtime-and-storage.md) through [`../v1.0.0/07-optional-packs-setup-ui.md`](../v1.0.0/07-optional-packs-setup-ui.md) (specifically `src/shared/ssrf.ts` from Slice `01`, `05/workstation.ts`, and `05/bridge-schemas.ts` — preserving the strict downward DAG with zero `05 -> 07` imports).
 3. **Package, Memory & Isolation Invariants:**
    - Add `@playwright/mcp` (`Apache-2.0`) strictly to workstation runner optional dependencies (never installed or imported by the VPS `narin.service` bundle).
    - Maintain `0 MB` Chromium RSS on the `< 1 GB` VPS (`MemoryMax=256M`); target URLs MUST pass staging/allowlisted-origin validation before bridge dispatch.

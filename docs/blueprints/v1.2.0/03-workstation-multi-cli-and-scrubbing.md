@@ -1,6 +1,7 @@
 # Blueprint v1.2.0 / 03 — Workstation Multi-CLI Harnesses, `/bridge/ws` Scrubbing & Quota Pacing
 
-> **Provenance:** Sub-Phase 4 blueprint for `v1.2.0` Slice [`03`](../../roadmap/v1.2.0/03-workstation-multi-cli-and-setup.md) (`RFC-0001`). Governed by [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../adr/ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md`](../../adr/ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md), [`../../adr/ADR-0027-taint-aware-privacy-routing-and-dag-clean-quota-ledger.md`](../../adr/ADR-0027-taint-aware-privacy-routing-and-dag-clean-quota-ledger.md), and [`../v1.0.0/02c-outbound-bridge-and-workstation.md`](../v1.0.0/02c-outbound-bridge-and-workstation.md).
+> **Status:** `DRAFT / NON-BINDING (Deferred until v1.0.0 + v1.1.0 ship — see ./README.md §2 Errata Gate)`
+> **Provenance:** Draft Sub-Phase 4 blueprint for `v1.2.0` Slice [`03`](../../roadmap/v1.2.0/03-workstation-multi-cli-and-setup.md) (`RFC-0001`). Governed by [`../../../ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`../../../CONVENTIONS.md`](../../../CONVENTIONS.md), [`../../adr/ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md`](../../adr/ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md), [`../../adr/ADR-0027-taint-aware-privacy-routing-and-dag-clean-quota-ledger.md`](../../adr/ADR-0027-taint-aware-privacy-routing-and-dag-clean-quota-ledger.md), and [`../v1.0.0/02c-outbound-bridge-and-workstation.md`](../v1.0.0/02c-outbound-bridge-and-workstation.md).
 
 ---
 
