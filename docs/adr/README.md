@@ -1,10 +1,10 @@
 # Architecture Decision Records (`narin`)
 
-> **Scope & Indexing:** Immutable registry of resolved engineering decisions (`AD-1`–`AD-16`, including `FORK-8` resolved autonomously) and user-approved architectural forks (`FORK-1`–`FORK-7`, `FORK-9`) for `narin`. Cross-references: [`../../ARCHITECTURE.md`](../../ARCHITECTURE.md), [`../research/README.md`](../research/README.md), [`../research/DECISION_FORKS.md`](../research/DECISION_FORKS.md), [`../research/rounds/r1-r2/RESEARCH_NOTES.md`](../research/rounds/r1-r2/RESEARCH_NOTES.md), [`../research/rounds/r1-r2/r1-red-team-report.md`](../research/rounds/r1-r2/r1-red-team-report.md), [`../research/rounds/r1-r2/r2-red-team-report.md`](../research/rounds/r1-r2/r2-red-team-report.md), [`../rfcs/README.md`](../rfcs/README.md), [`../catalogs/MCP_AND_SKILLS_CATALOG.md`](../catalogs/MCP_AND_SKILLS_CATALOG.md), [`../ops/PROD_VPS_AND_GITHUB_SECURITY.md`](../ops/PROD_VPS_AND_GITHUB_SECURITY.md).
+> **Scope & Indexing:** Immutable registry of resolved engineering decisions (`AD-1`–`AD-16`, including `FORK-8` resolved autonomously), user-approved architectural forks (`FORK-1`–`FORK-7`, `FORK-9`), and Round 5 `RFC-0001` autonomous ADRs (`ADR-0025`–`ADR-0028`) for `narin`. Cross-references: [`../../ARCHITECTURE.md`](../../ARCHITECTURE.md), [`../research/README.md`](../research/README.md), [`../research/DECISION_FORKS.md`](../research/DECISION_FORKS.md), [`../research/rounds/r1-r2/RESEARCH_NOTES.md`](../research/rounds/r1-r2/RESEARCH_NOTES.md), [`../research/rounds/r1-r2/r1-red-team-report.md`](../research/rounds/r1-r2/r1-red-team-report.md), [`../research/rounds/r1-r2/r2-red-team-report.md`](../research/rounds/r1-r2/r2-red-team-report.md), [`../rfcs/README.md`](../rfcs/README.md), [`../catalogs/MCP_AND_SKILLS_CATALOG.md`](../catalogs/MCP_AND_SKILLS_CATALOG.md), [`../ops/PROD_VPS_AND_GITHUB_SECURITY.md`](../ops/PROD_VPS_AND_GITHUB_SECURITY.md).
 
 ---
 
-## 1. Accepted & Conditionally Triggered ADRs (`ADR-0001`–`ADR-0024`)
+## 1. Accepted & Conditionally Triggered ADRs (`ADR-0001`–`ADR-0028`)
 
 | ADR ID | Decision Title | Source ID | Status | File |
 |---|---|---|---|---|
@@ -32,10 +32,14 @@
 | **ADR-0022** | GitHub Automation Identity Model & Opt-In Bot User Account Mode | `FORK-7` | `Accepted` | [`./ADR-0022-github-identity-and-bot-account.md`](./ADR-0022-github-identity-and-bot-account.md) |
 | **ADR-0023** | Companion Dashboard `v1.0.0` Scope (`ui.dashboard`) | `FORK-9` | `Accepted` | [`./ADR-0023-companion-dashboard-v1-scope.md`](./ADR-0023-companion-dashboard-v1-scope.md) |
 | **ADR-0024** | Documentation Scalability, Versioned Blueprints & RFC Lifecycle | `AD-16` | `Accepted` | [`./ADR-0024-documentation-scalability-and-lifecycle.md`](./ADR-0024-documentation-scalability-and-lifecycle.md) |
+| **ADR-0025** | Hybrid In-Process `LlmTransportPort` Router & Workstation `/bridge/ws` Isolation | `RFC-0001` | `Accepted` | [`./ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md`](./ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md) |
+| **ADR-0026** | Multi-Provider Schema Normalization, `TypedLlmError` & Shared SSRF/Env Defense | `RFC-0001` | `Accepted` | [`./ADR-0026-multi-provider-schema-normalization-error-taxonomy-and-ssrf.md`](./ADR-0026-multi-provider-schema-normalization-error-taxonomy-and-ssrf.md) |
+| **ADR-0027** | Taint-Aware Privacy Routing, `QuotaLedgerPort` & Non-Destructive Compaction | `RFC-0001` | `Accepted` | [`./ADR-0027-taint-aware-privacy-routing-and-dag-clean-quota-ledger.md`](./ADR-0027-taint-aware-privacy-routing-and-dag-clean-quota-ledger.md) |
+| **ADR-0028** | `v1.0.0` Preparatory Readiness Seams & Controlled Additive Freeze Governance | `RFC-0001` | `Accepted` | [`./ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md`](./ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md) |
 
 ---
 
-## 2. Scaling Threshold, Domain Grouping & Reserved Slots (`ADR-0025+`)
+## 2. Scaling Threshold, Domain Grouping & Reserved Slots (`ADR-0029+`)
 
-- **Reserved Slots:** Only accepted, conditionally triggered, or superseded decisions enter `docs/adr/`. All Round 1–2 forks (`FORK-1`–`FORK-9`) and Round 3 governance (`AD-16`) are resolved (`0` pending forks); new ADRs begin at **`ADR-0025`**.
+- **Reserved Slots:** Only accepted, conditionally triggered, or superseded decisions enter `docs/adr/`. Round 1–2 (`FORK-1`–`FORK-9`), Round 3 (`AD-16`), and Round 5 autonomous ADRs (`ADR-0025`–`ADR-0028`) are recorded (`2` pending Round 5 forks: `FORK-10`, `FORK-11`); new ADRs begin at **`ADR-0029`**.
 - **Threshold & Grouping Rule (`CONVENTIONS.md` §8.2):** Keep §1 as a flat chronological table while the registry has **`<= 45` ADRs AND `<= 60` NE lines**. Above **`45` ADRs OR `60` NE lines**, partition §1 into **`## 1. Active ADRs (Grouped by Domain)`** (*Runtime & Storage*, *Security & Ops*, *MCP, Bridge & Channels*, *Governance & Docs*) and **`## 2. Superseded & Conditionally Triggered ADRs`** with 1-line links so this hub stays `<= 100` NE lines. Above **`85` active ADRs**, archive `ADR-0001`–`ADR-0050` into `docs/adr/archive-0001-0050.md` and link it here.

@@ -29,4 +29,5 @@
 
 | RFC ID | Title | Target Version | Status | Linked ADR / Fork | File |
 |---|---|---|---|---|---|
-| — | *No active RFCs yet; next available ID: `RFC-0001`* | — | — | — | — |
+| `RFC-0001` | Multi-Provider LLM Router, Quota Ledger & Smart Routing Architecture | `v1.1.0 / v1.2+` | `Red-Teamed` | [`ADR-0025`](../adr/ADR-0025-hybrid-in-process-llm-router-and-workstation-cli-isolation.md)..[`ADR-0028`](../adr/ADR-0028-v1-0-0-preparatory-readiness-seams-and-freeze-governance.md), [`FORK-10`](../research/DECISION_FORKS.md), [`FORK-11`](../research/DECISION_FORKS.md) | [`./RFC-0001-multi-provider-router-and-quota-architecture.md`](./RFC-0001-multi-provider-router-and-quota-architecture.md) |
+| — | *Next available ID: `RFC-0002`* | — | — | — | — |

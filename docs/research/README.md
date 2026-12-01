@@ -23,7 +23,8 @@ Draft (RFC / Round Research) -> Red-Teamed (Adversarial Audit) -> Accepted [ADR-
 | Path | Status | Contents |
 |---|---|---|
 | [`./PLAYBOOK.md`](./PLAYBOOK.md) | `LIVE PLAYBOOK` | Reusable 4-sub-phase `/teamwork` research, Red-Team critique, and fork workflow (`v1.2+` / `v2`) |
-| [`./DECISION_FORKS.md`](./DECISION_FORKS.md) | `LIVE LEDGER` | Canonical autonomous engineering decisions (`AD-1`–`AD-16`) and approved forks (`FORK-1`–`FORK-9`) |
+| [`./DECISION_FORKS.md`](./DECISION_FORKS.md) | `LIVE LEDGER` | Canonical autonomous decisions (`AD-1`–`AD-16`), resolved forks (`FORK-1`–`FORK-9`), and pending Round 5 forks (`FORK-10`–`FORK-11`) |
 | [`./rounds/r1-r2/README.md`](./rounds/r1-r2/README.md) | `FROZEN` | Round 1–2 research notes (`RESEARCH_NOTES.md`) and split Red-Team dossiers (`r1-`, `r2-red-team-report.md`) |
+| [`./rounds/r5/README.md`](./rounds/r5/README.md) | `SUB-PHASE 1` | Round 5 multi-provider AI router, quota tracking, smart routing, and Red-Team dossier ([`RFC-0001`](../rfcs/RFC-0001-multi-provider-router-and-quota-architecture.md)) |
 | [`../rfcs/README.md`](../rfcs/README.md) | `ACTIVE LIFECYCLE` | Pre-ADR RFC staging hub (`RFC-0001+`) for `v1.1+` and `v2` architectural evolutions |
-| [`../adr/README.md`](../adr/README.md) | `IMMUTABLE` | Accepted Architecture Decision Records (`ADR-0001`–`ADR-0024`) |
+| [`../adr/README.md`](../adr/README.md) | `IMMUTABLE` | Accepted Architecture Decision Records (`ADR-0001`–`ADR-0028`) |
