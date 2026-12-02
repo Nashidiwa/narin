@@ -1,0 +1,707 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, it } from "node:test";
+import WebSocket, { type ClientOptions } from "ws";
+import {
+  SystemClock,
+  TestClock,
+  ValidationError,
+  type BridgeDispatchRequest,
+  type BridgeHeartbeatEvent,
+  type BridgePausedSleepEvent,
+  type BridgeQuotaEvent
+} from "../../shared/index.ts";
+import {
+  AtomicWorkstationLedger,
+  LocalAccountCredentialProvider,
+  MAX_EVIDENCE_CHUNK_BYTES,
+  WorkstationRunnerClient,
+  truncateUtf8WithoutSplitting,
+  type ChildProcessHandle,
+  type ChildSpawner,
+  type GitWorktreeRunner,
+  type WebSocketLike
+} from "./runner-client.ts";
+import { BridgeFrameSchema, type BridgeFrame } from "./bridge-schemas.ts";
+
+const tempDirs: string[] = [];
+
+function createTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-runner-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+class FakeChildProcess extends EventEmitter implements ChildProcessHandle {
+  readonly pid = 42424;
+  killed = false;
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  readonly signalsReceived: Array<NodeJS.Signals | number | undefined> = [];
+  readonly autoCloseOnSignal: boolean;
+
+  constructor(autoCloseOnSignal: boolean = true) {
+    super();
+    this.autoCloseOnSignal = autoCloseOnSignal;
+  }
+
+  kill(signal?: NodeJS.Signals | number): boolean {
+    this.killed = true;
+    this.signalsReceived.push(signal);
+    if (this.autoCloseOnSignal) {
+      queueMicrotask(() => {
+        this.emit("close", null, typeof signal === "string" ? signal : "SIGTERM");
+      });
+    }
+    return true;
+  }
+}
+
+class FakeWebSocket extends EventEmitter implements WebSocketLike {
+  readyState: number = WebSocket.CONNECTING;
+  readonly sentRaw: string[] = [];
+  readonly url: string;
+  readonly options: ClientOptions;
+
+  constructor(url: string, options: ClientOptions) {
+    super();
+    this.url = url;
+    this.options = options;
+  }
+
+  openNow(): void {
+    this.readyState = WebSocket.OPEN;
+    this.emit("open");
+  }
+
+  send(data: string, cb?: (err?: Error) => void): void {
+    this.sentRaw.push(data);
+    this.emit("client_send", data);
+    cb?.();
+  }
+
+  pushServerFrame(frame: BridgeFrame): void {
+    this.emit("message", Buffer.from(JSON.stringify(frame), "utf8"));
+  }
+
+  close(code: number = 1000, reason: string = ""): void {
+    if (this.readyState === WebSocket.CLOSED) {
+      return;
+    }
+    this.readyState = WebSocket.CLOSED;
+    this.emit("close", code, Buffer.from(reason, "utf8"));
+  }
+
+  terminate(): void {
+    this.close(1006, "TERMINATED");
+  }
+}
+
+function createFakeWorktreeRunner(calls?: Array<{ op: string; args: unknown }>): GitWorktreeRunner {
+  return {
+    async createWorktree(opts): Promise<void> {
+      calls?.push({ op: "create", args: opts });
+      fs.mkdirSync(opts.worktreePath, { recursive: true });
+    },
+    async diffStat(worktreePath): Promise<string> {
+      calls?.push({ op: "diffStat", args: worktreePath });
+      return "src/index.ts | 2 +-";
+    },
+    async removeWorktree(opts): Promise<void> {
+      calls?.push({ op: "remove", args: opts });
+      fs.rmSync(opts.worktreePath, { recursive: true, force: true });
+    }
+  };
+}
+
+function makeDispatchReq(overrides: Partial<BridgeDispatchRequest> = {}): BridgeDispatchRequest {
+  return {
+    job_id: "job-101",
+    exec_id: "exec-101",
+    task_id: "task-101",
+    project_id: "proj-alpha",
+    idempotency_key: "exec-101:1",
+    account_id: "acct-primary",
+    prompt: "Fix failing unit test",
+    repo_ref: "main",
+    permissions_allow: ["Bash(node --test)", "Read"],
+    timeout_ms: 10_000,
+    stream_idle_timeout_ms: 1_000,
+    ...overrides
+  };
+}
+
+function parseImportSpecifiers(filePath: string): string[] {
+  const src = fs.readFileSync(filePath, "utf8");
+  const specifiers: string[] = [];
+  const importRe = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g;
+  let match: RegExpExecArray | null;
+  while ((match = importRe.exec(src)) !== null) {
+    specifiers.push(match[1]!);
+  }
+  return specifiers;
+}
+
+describe("05/runner-client workstation adapter and bridge client", () => {
+  it("keeps runner-client.ts isolated from node:sqlite, Slices 01-04, and VPS Slice 05 modules", () => {
+    const filePath = path.join(import.meta.dirname, "runner-client.ts");
+    const specifiers = parseImportSpecifiers(filePath);
+    assert.ok(specifiers.length > 0);
+    for (const spec of specifiers) {
+      const allowed =
+        (spec.startsWith("node:") && spec !== "node:sqlite") ||
+        spec === "zod/v4" ||
+        spec === "ws" ||
+        spec === "../../shared/index.ts" ||
+        spec === "./bridge-schemas.ts";
+      assert.equal(allowed, true, `Unexpected import specifier in runner-client.ts: ${spec}`);
+    }
+    const raw = fs.readFileSync(filePath, "utf8");
+    assert.equal(raw.includes("node:sqlite"), false);
+  });
+
+  it("persists monotonic session_epoch atomically across restarts and prunes 24h TTL entries", () => {
+    const dir = createTempDir();
+    const ledgerPath = path.join(dir, "nested", "runner-ledger.json");
+    const clock = new TestClock(1_700_000_000_000);
+
+    const ledger1 = new AtomicWorkstationLedger(ledgerPath, clock);
+    const epoch1 = ledger1.initSessionEpoch();
+    assert.equal(epoch1, 1_700_000_000_000);
+
+    ledger1.upsertJob({
+      job_id: "job-old",
+      exec_id: "exec-old",
+      idempotency_key: "exec-old:1",
+      account_id: "acct-1",
+      state: "COMPLETED",
+      received_at_ms: clock.nowMs(),
+      updated_at_ms: clock.nowMs()
+    });
+
+    // Advance by less than 24h: entry retained, session_epoch strictly monotonic even if clock stays same.
+    const ledger2 = new AtomicWorkstationLedger(ledgerPath, clock);
+    const epoch2 = ledger2.initSessionEpoch();
+    assert.equal(epoch2, epoch1 + 1);
+    assert.ok(ledger2.getJob("exec-old:1"));
+
+    // Advance by 24h (86_400_000 ms): expired entry pruned, no .tmp residue left.
+    clock.advanceBy(86_400_000);
+    ledger2.upsertJob({
+      job_id: "job-fresh",
+      exec_id: "exec-fresh",
+      idempotency_key: "exec-fresh:1",
+      account_id: "acct-1",
+      state: "RECEIVED",
+      received_at_ms: clock.nowMs(),
+      updated_at_ms: clock.nowMs()
+    });
+
+    assert.equal(ledger2.getJob("exec-old:1"), undefined);
+    assert.ok(ledger2.getJob("exec-fresh:1"));
+
+    const files = fs.readdirSync(path.dirname(ledgerPath));
+    assert.deepEqual(files, ["runner-ledger.json"]);
+  });
+
+  it("supports multi-profile accounts and falls back to single-account (C) when OS keyring blocks", async () => {
+    const multi = new LocalAccountCredentialProvider({
+      profiles: [
+        { accountId: "acct-1", profileRef: "prof-1", envOverrides: { AGY_HOME: "/tmp/p1" } },
+        { accountId: "acct-2", profileRef: "prof-2", envOverrides: { AGY_HOME: "/tmp/p2" } }
+      ],
+      multiProfileSupported: true
+    });
+    assert.equal(multi.supportsMultiProfile(), true);
+    assert.deepEqual(multi.listProfiles(), ["acct-1", "acct-2"]);
+    const prepared = await multi.prepareProfile("acct-2");
+    assert.equal(prepared.profileRef, "prof-2");
+    assert.equal(prepared.envOverrides["ANTIGRAVITY_PROFILE"], "prof-2");
+
+    // Keyring blocked -> graceful fallback to Option (C) single-account.
+    const fallback = new LocalAccountCredentialProvider({
+      profiles: [
+        { accountId: "acct-1", profileRef: "prof-primary" },
+        { accountId: "acct-2", profileRef: "prof-secondary" }
+      ],
+      fallbackProfile: { accountId: "acct-1", profileRef: "prof-primary" },
+      multiProfileSupported: true,
+      keyringProbe: () => false
+    });
+    const prepFallback = await fallback.prepareProfile("acct-2");
+    assert.equal(fallback.supportsMultiProfile(), false);
+    assert.equal(prepFallback.profileRef, "prof-primary");
+    assert.deepEqual(fallback.listProfiles(), ["acct-1"]);
+    assert.equal(fallback.getActiveProfile(), "prof-primary");
+  });
+
+  it("truncates UTF-8 evidence at 768 KiB without splitting multi-byte UTF-8 code points", () => {
+    const prefix = Buffer.alloc(MAX_EVIDENCE_CHUNK_BYTES - 2, 0x61);
+    const threeByteChar = Buffer.from("中", "utf8"); // 3 bytes -> straddles boundary
+    const combined3 = Buffer.concat([prefix, threeByteChar, Buffer.from("tail", "utf8")]);
+    const res3 = truncateUtf8WithoutSplitting(combined3, MAX_EVIDENCE_CHUNK_BYTES);
+    assert.equal(res3.truncated, true);
+    assert.equal(Buffer.byteLength(res3.text, "utf8"), MAX_EVIDENCE_CHUNK_BYTES - 2);
+    assert.equal(res3.text.includes("\uFFFD"), false);
+
+    const prefix2 = Buffer.alloc(MAX_EVIDENCE_CHUNK_BYTES - 1, 0x61);
+    const twoByteChar = Buffer.from("ư", "utf8"); // 2 bytes -> straddles boundary
+    const combined2 = Buffer.concat([prefix2, twoByteChar]);
+    const res2 = truncateUtf8WithoutSplitting(combined2, MAX_EVIDENCE_CHUNK_BYTES);
+    assert.equal(res2.truncated, true);
+    assert.equal(Buffer.byteLength(res2.text, "utf8"), MAX_EVIDENCE_CHUNK_BYTES - 1);
+    assert.equal(res2.text.includes("\uFFFD"), false);
+
+    const prefix4 = Buffer.alloc(MAX_EVIDENCE_CHUNK_BYTES - 1, 0x62);
+    const fourByteEmoji = Buffer.from("🚀", "utf8");
+    const combined4 = Buffer.concat([prefix4, fourByteEmoji]);
+    const res4 = truncateUtf8WithoutSplitting(combined4, MAX_EVIDENCE_CHUNK_BYTES);
+    assert.equal(res4.truncated, true);
+    assert.equal(Buffer.byteLength(res4.text, "utf8"), MAX_EVIDENCE_CHUNK_BYTES - 1);
+    assert.equal(res4.text.includes("\uFFFD"), false);
+  });
+
+  it("rejects unsafe repo_ref, creates worktree, injects settings, scrubs secret env, and executes agy -p", async () => {
+    const dir = createTempDir();
+    const repoDir = path.join(dir, "repo");
+    const worktreesDir = path.join(dir, "worktrees");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const worktreeCalls: Array<{ op: string; args: unknown }> = [];
+    const spawnCalls: Array<{
+      cmd: string;
+      args: readonly string[];
+      env: Record<string, string | undefined> | undefined;
+      shell: boolean | string | undefined;
+    }> = [];
+
+    const prevToken = process.env["NARIN_SECRET_TOKEN"];
+    process.env["NARIN_SECRET_TOKEN"] = "super-secret-value-123";
+
+    try {
+      const spawner: ChildSpawner = (cmd, args, opts) => {
+        spawnCalls.push({
+          cmd,
+          args,
+          env: opts.env as Record<string, string | undefined> | undefined,
+          shell: opts.shell
+        });
+        const child = new FakeChildProcess();
+        queueMicrotask(() => {
+          child.stdout.write('{"type":"progress","phase":"testing","summary":"All 4 tests passed"}\n');
+          child.stdout.end();
+          child.stderr.end();
+          child.emit("close", 0, null);
+        });
+        return child;
+      };
+
+      const client = new WorkstationRunnerClient({
+        workerId: "ws-home-1",
+        ledgerPath: path.join(dir, "ledger.json"),
+        repoDir,
+        worktreesDir,
+        accounts: [{ accountId: "acct-primary", profileRef: "prof-a" }],
+        gitWorktreeRunner: createFakeWorktreeRunner(worktreeCalls),
+        childSpawner: spawner,
+        clock: new TestClock(1_700_000_000_000)
+      });
+
+      await assert.rejects(
+        () =>
+          client.executeJob(makeDispatchReq({ repo_ref: "--upload-pack=evil" }), {
+            onStarted: () => {},
+            onHeartbeat: () => {},
+            onQuotaExhausted: () => {},
+            onPausedSleep: () => {}
+          }),
+        ValidationError
+      );
+
+      let startedWorktree = "";
+      const result = await client.executeJob(makeDispatchReq(), {
+        onStarted: (wt) => {
+          startedWorktree = wt;
+        },
+        onHeartbeat: () => {},
+        onQuotaExhausted: () => {},
+        onPausedSleep: () => {}
+      });
+
+      assert.equal(result.status, "SUCCEEDED");
+      assert.equal(result.exit_code, 0);
+      assert.equal(result.summary, "All 4 tests passed");
+      assert.equal(result.diff_stat, "src/index.ts | 2 +-");
+      assert.equal(startedWorktree, path.join(worktreesDir, "job-101"));
+
+      assert.equal(spawnCalls.length, 1);
+      assert.equal(spawnCalls[0]!.cmd, "agy");
+      assert.equal(spawnCalls[0]!.shell, false);
+      assert.deepEqual(spawnCalls[0]!.args, ["-p", "--", "Fix failing unit test", "--output-format", "stream-json"]);
+      assert.equal(spawnCalls[0]!.env?.["NARIN_SECRET_TOKEN"], undefined);
+
+      const injected = JSON.parse(fs.readFileSync(path.join(startedWorktree, ".agy", "settings.json"), "utf8")) as {
+        permissions: { allow: string[] };
+      };
+      assert.deepEqual(injected.permissions.allow, ["Bash(node --test)", "Read"]);
+
+      await client.cleanupWorktree("job-101");
+      assert.equal(fs.existsSync(startedWorktree), false);
+    } finally {
+      if (prevToken === undefined) {
+        delete process.env["NARIN_SECRET_TOKEN"];
+      } else {
+        process.env["NARIN_SECRET_TOKEN"] = prevToken;
+      }
+    }
+  });
+
+  it("detects >15s OS sleep clock jump, emits PAUSED_SLEEP, and aborts child cleanly", async () => {
+    const dir = createTempDir();
+    const clock = new TestClock(1_700_000_000_000);
+    let monoMs = 1_000;
+    let fakeChild: FakeChildProcess | null = null;
+
+    const client = new WorkstationRunnerClient({
+      workerId: "ws-sleep-1",
+      ledgerPath: path.join(dir, "ledger.json"),
+      repoDir: dir,
+      worktreesDir: path.join(dir, "wt"),
+      accounts: [{ accountId: "acct-primary", profileRef: "prof-a" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(),
+      childSpawner: () => {
+        fakeChild = new FakeChildProcess(true);
+        return fakeChild;
+      },
+      clock,
+      monotonicNowMs: () => monoMs,
+      allowFastTimersForTest: true,
+      heartbeatIntervalMs: 25,
+      sleepCheckIntervalMs: 20,
+      killGraceMs: 20
+    });
+
+    const sleepEvents: BridgePausedSleepEvent[] = [];
+    const runPromise = client.executeJob(makeDispatchReq({ job_id: "job-sleep", idempotency_key: "exec-sleep:1" }), {
+      onStarted: () => {
+        setTimeout(() => {
+          clock.advanceBy(16_000);
+          monoMs += 20;
+        }, 15);
+      },
+      onHeartbeat: () => {},
+      onQuotaExhausted: () => {},
+      onPausedSleep: (ev) => {
+        sleepEvents.push(ev);
+      }
+    });
+
+    const completion = await runPromise;
+    assert.equal(completion.status, "ABORTED");
+    assert.equal(fakeChild!.killed, true);
+    assert.equal(sleepEvents.length, 1);
+    assert.equal(sleepEvents[0]!.action_taken, "ABORTED_LOCAL_CHILD");
+    assert.ok(sleepEvents[0]!.detected_jump_ms >= 15_001);
+
+    const queried = await client.queryLocalJob("exec-sleep:1");
+    assert.equal(queried.state, "PAUSED_SLEEP");
+  });
+
+  it("aborts silent agy stream on stream_idle_timeout_ms without triggering false sleep jump", async () => {
+    const dir = createTempDir();
+    const clock = new TestClock(1_700_000_000_000);
+    let monoMs = 10_000;
+    let fakeChild: FakeChildProcess | null = null;
+
+    const client = new WorkstationRunnerClient({
+      workerId: "ws-idle-1",
+      ledgerPath: path.join(dir, "ledger.json"),
+      repoDir: dir,
+      worktreesDir: path.join(dir, "wt"),
+      accounts: [{ accountId: "acct-primary", profileRef: "prof-a" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(),
+      childSpawner: () => {
+        fakeChild = new FakeChildProcess(true);
+        return fakeChild;
+      },
+      clock,
+      monotonicNowMs: () => monoMs,
+      allowFastTimersForTest: true,
+      heartbeatIntervalMs: 25,
+      sleepCheckIntervalMs: 20,
+      killGraceMs: 20
+    });
+
+    const sleepEvents: BridgePausedSleepEvent[] = [];
+    const completion = await client.executeJob(
+      makeDispatchReq({
+        job_id: "job-idle",
+        idempotency_key: "exec-idle:1",
+        stream_idle_timeout_ms: 1_000,
+        timeout_ms: 30_000
+      }),
+      {
+        onStarted: () => {
+          setTimeout(() => {
+            clock.advanceBy(1_050);
+            monoMs += 1_050;
+          }, 15);
+        },
+        onHeartbeat: () => {},
+        onQuotaExhausted: () => {},
+        onPausedSleep: (ev) => sleepEvents.push(ev)
+      }
+    );
+
+    assert.equal(sleepEvents.length, 0);
+    assert.equal(fakeChild!.killed, true);
+    assert.equal(completion.status, "FAILED");
+    assert.match(completion.summary, /Stream idle timeout/i);
+  });
+
+  it("maps quota errors to QUOTA_EXHAUSTED with bounded error_code and relative retry_after_ms", async () => {
+    const dir = createTempDir();
+    const longCode = "Q".repeat(200);
+    const client = new WorkstationRunnerClient({
+      workerId: "ws-quota-1",
+      ledgerPath: path.join(dir, "ledger.json"),
+      repoDir: dir,
+      worktreesDir: path.join(dir, "wt"),
+      accounts: [{ accountId: "acct-primary", profileRef: "prof-a" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(),
+      childSpawner: () => {
+        const child = new FakeChildProcess();
+        queueMicrotask(() => {
+          child.stderr.write(
+            JSON.stringify({
+              type: "quota_exhausted",
+              error_code: longCode,
+              error_kind: "TRANSIENT_RATE_LIMIT",
+              retry_after_ms: null,
+              opaque_error: true
+            }) + "\n"
+          );
+          child.stdout.end();
+          child.stderr.end();
+          child.emit("close", 1, null);
+        });
+        return child;
+      },
+      clock: new TestClock(1_700_000_000_000)
+    });
+
+    const quotaEvents: BridgeQuotaEvent[] = [];
+    const completion = await client.executeJob(makeDispatchReq({ job_id: "job-quota", idempotency_key: "exec-quota:1" }), {
+      onStarted: () => {},
+      onHeartbeat: () => {},
+      onQuotaExhausted: (q) => quotaEvents.push(q),
+      onPausedSleep: () => {}
+    });
+
+    assert.equal(completion.status, "FAILED");
+    assert.equal(quotaEvents.length, 1);
+    assert.equal(quotaEvents[0]!.opaque_error, true);
+    assert.equal(quotaEvents[0]!.retry_after_ms, null);
+    assert.equal(quotaEvents[0]!.error_code.length, 128);
+    assert.equal(quotaEvents[0]!.error_kind, "TRANSIENT_RATE_LIMIT");
+
+    const queried = await client.queryLocalJob("exec-quota:1");
+    assert.equal(queried.state, "QUOTA_EXHAUSTED");
+    assert.equal(queried.quota?.error_code.length, 128);
+  });
+
+  it("handles WORKER_HELLO, PING->PONG, idempotent JOB_DISPATCH dedupe, QUERY_JOB, ABORT_JOB, and 4009 epoch resync over WS", async () => {
+    const dir = createTempDir();
+    const ledgerPath = path.join(dir, "ledger.json");
+    const clock = new SystemClock();
+
+    const receivedFrames: BridgeFrame[] = [];
+    const frameWaiters: Array<(frame: BridgeFrame) => void> = [];
+    let connNum = 0;
+    let currentSocket: FakeWebSocket | null = null;
+
+    const waitForFrame = (predicate: (f: BridgeFrame) => boolean, timeoutMs = 2000): Promise<BridgeFrame> => {
+      const existingIdx = receivedFrames.findIndex(predicate);
+      if (existingIdx !== -1) {
+        const [found] = receivedFrames.splice(existingIdx, 1);
+        return Promise.resolve(found!);
+      }
+      return new Promise<BridgeFrame>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error("Timed out waiting for bridge frame"));
+        }, timeoutMs);
+        const listener = (frame: BridgeFrame): void => {
+          if (predicate(frame)) {
+            clearTimeout(timer);
+            const idx = frameWaiters.indexOf(listener);
+            if (idx !== -1) {
+              frameWaiters.splice(idx, 1);
+            }
+            const recIdx = receivedFrames.indexOf(frame);
+            if (recIdx !== -1) {
+              receivedFrames.splice(recIdx, 1);
+            }
+            resolve(frame);
+          }
+        };
+        frameWaiters.push(listener);
+      });
+    };
+
+    let spawnCount = 0;
+    const heartbeatCaptured: BridgeHeartbeatEvent[] = [];
+    const client = new WorkstationRunnerClient({
+      workerId: "ws-worker-1",
+      bridgeUrl: "wss://bridge.example.test/bridge/ws",
+      authToken: "test-worker-secret",
+      ledgerPath,
+      repoDir: dir,
+      worktreesDir: path.join(dir, "wt"),
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(),
+      childSpawner: () => {
+        spawnCount++;
+        const child = new FakeChildProcess(true);
+        if (spawnCount === 1) {
+          setTimeout(() => {
+            child.stdout.write('{"phase":"coding","summary":"Finished WS job"}\n');
+            child.stdout.end();
+            child.stderr.end();
+            child.emit("close", 0, null);
+          }, 60);
+        }
+        return child;
+      },
+      createWebSocket: (url, wsOpts) => {
+        connNum++;
+        const thisConn = connNum;
+        assert.equal(wsOpts.headers?.["Authorization"], "Bearer test-worker-secret");
+        const fakeWs = new FakeWebSocket(url, wsOpts);
+        currentSocket = fakeWs;
+        fakeWs.on("client_send", (raw: string) => {
+          const parsed = BridgeFrameSchema.safeParse(JSON.parse(raw));
+          assert.equal(parsed.success, true);
+          if (!parsed.success) {
+            return;
+          }
+          const frame = parsed.data;
+          if (thisConn === 1 && frame.type === "WORKER_HELLO") {
+            const floor = frame.session_epoch + 50;
+            queueMicrotask(() => fakeWs.close(4009, `STALE_SESSION_EPOCH:${floor}`));
+            return;
+          }
+          receivedFrames.push(frame);
+          for (const waiter of [...frameWaiters]) {
+            waiter(frame);
+          }
+        });
+        queueMicrotask(() => fakeWs.openNow());
+        return fakeWs;
+      },
+      clock,
+      allowFastTimersForTest: true,
+      heartbeatIntervalMs: 25,
+      sleepCheckIntervalMs: 20,
+      reconnectBaseMs: 20
+    });
+
+    try {
+      const initialEpoch = client.sessionEpoch;
+      await client.start();
+
+      // Connection 2 sends WORKER_HELLO with epoch advanced past floor (initialEpoch + 50 + 1)
+      const hello2 = await waitForFrame((f) => f.type === "WORKER_HELLO");
+      assert.equal(hello2.type, "WORKER_HELLO");
+      if (hello2.type === "WORKER_HELLO") {
+        assert.equal(hello2.session_epoch, initialEpoch + 51);
+      }
+
+      // PING -> PONG
+      currentSocket!.pushServerFrame({ type: "PING", seq: 7, sent_at_ms: clock.nowMs() });
+      const pong = await waitForFrame((f) => f.type === "PONG" && f.seq === 7);
+      assert.equal(pong.type, "PONG");
+
+      // Dispatch job 1 -> DELIVERED, EXEC_STARTED, HEARTBEAT, JOB_RESULT
+      const dispatch1 = {
+        type: "JOB_DISPATCH" as const,
+        harness_id: "agy",
+        ...makeDispatchReq({ job_id: "job-ws-1", exec_id: "exec-ws-1", idempotency_key: "exec-ws-1:1", account_id: "acct-1" }),
+        permissions_allow: ["Bash(node --test)", "Read"],
+        dispatched_at_ms: clock.nowMs()
+      };
+      currentSocket!.pushServerFrame(dispatch1);
+
+      const deliv1 = await waitForFrame((f) => f.type === "DELIVERED" && f.idempotency_key === "exec-ws-1:1");
+      assert.equal(deliv1.type, "DELIVERED");
+      const started1 = await waitForFrame((f) => f.type === "EXEC_STARTED" && f.idempotency_key === "exec-ws-1:1");
+      assert.equal(started1.type, "EXEC_STARTED");
+      const hb1 = await waitForFrame((f) => f.type === "HEARTBEAT" && f.idempotency_key === "exec-ws-1:1");
+      if (hb1.type === "HEARTBEAT") {
+        heartbeatCaptured.push(hb1);
+      }
+      const res1 = await waitForFrame((f) => f.type === "JOB_RESULT" && f.idempotency_key === "exec-ws-1:1");
+      assert.equal(res1.type, "JOB_RESULT");
+      assert.equal(spawnCount, 1);
+      assert.ok(heartbeatCaptured.length >= 1);
+
+      // Re-dispatch identical idempotency_key -> re-emits DELIVERED + cached JOB_RESULT without spawning
+      currentSocket!.pushServerFrame(dispatch1);
+      const delivDup = await waitForFrame((f) => f.type === "DELIVERED" && f.idempotency_key === "exec-ws-1:1");
+      const resDup = await waitForFrame((f) => f.type === "JOB_RESULT" && f.idempotency_key === "exec-ws-1:1");
+      assert.equal(delivDup.type, "DELIVERED");
+      assert.equal(resDup.type, "JOB_RESULT");
+      assert.equal(spawnCount, 1);
+
+      // QUERY_JOB -> QUERY_JOB_RESPONSE
+      currentSocket!.pushServerFrame({
+        type: "QUERY_JOB",
+        request_id: "q-1",
+        idempotency_key: "exec-ws-1:1",
+        job_id: "job-ws-1",
+        sent_at_ms: clock.nowMs()
+      });
+      const qResp = await waitForFrame((f) => f.type === "QUERY_JOB_RESPONSE" && f.request_id === "q-1");
+      assert.equal(qResp.type, "QUERY_JOB_RESPONSE");
+      if (qResp.type === "QUERY_JOB_RESPONSE") {
+        assert.equal(qResp.state, "COMPLETED");
+        assert.equal(qResp.result?.status, "SUCCEEDED");
+      }
+
+      // Dispatch job 2 -> ABORT_JOB -> ABORTED result
+      const dispatch2 = {
+        type: "JOB_DISPATCH" as const,
+        harness_id: "agy",
+        ...makeDispatchReq({ job_id: "job-ws-2", exec_id: "exec-ws-2", idempotency_key: "exec-ws-2:1", account_id: "acct-1" }),
+        permissions_allow: ["Bash(node --test)", "Read"],
+        dispatched_at_ms: clock.nowMs()
+      };
+      currentSocket!.pushServerFrame(dispatch2);
+      await waitForFrame((f) => f.type === "EXEC_STARTED" && f.job_id === "job-ws-2");
+      currentSocket!.pushServerFrame({
+        type: "ABORT_JOB",
+        job_id: "job-ws-2",
+        exec_id: "exec-ws-2",
+        reason: "Operator /cancel",
+        sent_at_ms: clock.nowMs()
+      });
+      const res2 = await waitForFrame((f) => f.type === "JOB_RESULT" && f.job_id === "job-ws-2");
+      assert.equal(res2.type, "JOB_RESULT");
+      if (res2.type === "JOB_RESULT") {
+        assert.equal(res2.status, "ABORTED");
+      }
+    } finally {
+      await client.stop();
+    }
+  });
+});
