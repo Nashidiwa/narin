@@ -1,0 +1,713 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import {
+  AccountStatus,
+  AgentTier,
+  ApprovalError,
+  ConflictError,
+  ExecutionKind,
+  ExecutionStatus,
+  OutboxEffectKind,
+  OutboxStatus,
+  ProjectStatus,
+  SourceChannel,
+  StorageError,
+  TaskKind,
+  TaskStatus,
+  TestClock,
+  ValidationError,
+  type DbSession
+} from "../../shared/index.ts";
+import {
+  createStorageRepositories,
+  openDbSession,
+  runMigrations
+} from "../01-runtime-and-storage/index.ts";
+import {
+  createLoopBreaker,
+  createOutboxDispatcher
+} from "../02-guardrails-and-recovery/index.ts";
+import { createPrecedentGovernance } from "../03-governance-and-memory/index.ts";
+import {
+  createHybridRouter,
+  parseDeterministicCommand
+} from "./hybrid-router.ts";
+
+function setupEnv(clock: TestClock): {
+  readonly dir: string;
+  readonly session: DbSession;
+  readonly principlesPath: string;
+} {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-router-test-"));
+  const session = openDbSession({ dbPath: path.join(dir, "state.db"), clock });
+  runMigrations(session, clock);
+
+  const principlesPath = path.join(dir, "principles.md");
+  fs.writeFileSync(
+    principlesPath,
+    "# Principles\n\n## Core Rules\n\n- Never bypass approvals.\n\n## Rolling Precedents\n\n",
+    "utf8"
+  );
+
+  return { dir, session, principlesPath };
+}
+
+function seedAgent(
+  session: DbSession,
+  agentId: string,
+  status: "active" | "disabled",
+  defaultTier: "fast" | "medium" | "heavy",
+  nowMs: number
+): void {
+  session.withWriteTx((tx) => {
+    tx.prepare(
+      `INSERT INTO agents_registry (
+         agent_id, name, role, default_tier, allowed_tools_json, triggers_json,
+         status, version, source_path, source_hash, last_good_json, synced_at, updated_at
+       ) VALUES (?, ?, 'liaison', ?, '["search_memory","get_status"]', '["*"]', ?, 1, ?, ?, '{}', ?, ?)`
+    ).run(
+      agentId,
+      agentId,
+      defaultTier,
+      status,
+      `agents/${agentId}.md`,
+      "a".repeat(64),
+      nowMs,
+      nowMs
+    );
+  });
+}
+
+describe("04/hybrid-router Stage 0 commands, gatekeepers & loop-breaker gating", () => {
+  const tempDirs: string[] = [];
+  const sessions: DbSession[] = [];
+
+  afterEach(() => {
+    while (sessions.length > 0) {
+      sessions.pop()?.close();
+    }
+    while (tempDirs.length > 0) {
+      fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it("parses slash commands case-insensitively and strips @bot suffixes", () => {
+    assert.deepEqual(parseDeterministicCommand("  /Status@narin_bot  "), {
+      command: "status",
+      args: []
+    });
+    assert.deepEqual(parseDeterministicCommand("/APPROVE@narin_bot precedent prop_123"), {
+      command: "approve",
+      args: ["precedent", "prop_123"]
+    });
+    assert.equal(parseDeterministicCommand("/unknown_cmd arg"), null);
+    assert.equal(parseDeterministicCommand("plain user message"), null);
+  });
+
+  it("handles /status, /quota, /about, and /run deterministically with 0 LLM calls", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session, principlesPath } = setupEnv(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    repos.projects.create({ project_id: "proj-1", name: "proj-1", now_ms: clock.nowMs() });
+    repos.tasks.create({
+      task_id: "task-q",
+      project_id: "proj-1",
+      source_channel: SourceChannel.DISCORD,
+      dedup_fingerprint: "fp-q",
+      status: TaskStatus.QUEUED,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+    repos.tasks.create({
+      task_id: "task-s",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-s",
+      status: TaskStatus.SLEEPING_QUOTA,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+    repos.accounts.upsert({
+      account_id: "acct-1",
+      label: "primary",
+      provider: "antigravity",
+      profile_ref: "prof-1",
+      status: AccountStatus.COOLDOWN,
+      cooldown_until: clock.nowMs() + 60_000,
+      updated_at: clock.nowMs()
+    });
+    repos.daemonMeta.set("quota_sleep_alert_active", "1", clock.nowMs());
+
+    const router = createHybridRouter({
+      session,
+      clock,
+      precedents: createPrecedentGovernance({ principlesPath, session, clock }),
+      sourceUrl: "https://example.org/narin",
+      appVersion: "1.0.0-rc1"
+    });
+
+    const statusRes = router.routeIngress({
+      rawText: "/Status@narin_bot",
+      projectId: "proj-1"
+    });
+    assert.equal(statusRes.kind, "deterministic_cmd");
+    if (statusRes.kind === "deterministic_cmd" && statusRes.command === "status") {
+      assert.equal(statusRes.llmCalls, 0);
+      assert.equal(statusRes.data.totalTasks, 2);
+      assert.equal(statusRes.data.activeTasks, 2);
+      assert.equal(statusRes.data.tasksByStatus.QUEUED, 1);
+      assert.equal(statusRes.data.tasksByStatus.SLEEPING_QUOTA, 1);
+    }
+
+    const quotaRes = router.routeIngress({
+      rawText: "/QUOTA@narin_bot",
+      projectId: "proj-1"
+    });
+    assert.equal(quotaRes.kind, "deterministic_cmd");
+    if (quotaRes.kind === "deterministic_cmd" && quotaRes.command === "quota") {
+      assert.equal(quotaRes.llmCalls, 0);
+      assert.equal(quotaRes.data.sleepingTaskCount, 1);
+      assert.equal(quotaRes.data.quotaSleepAlertActive, true);
+      assert.equal(quotaRes.data.accounts.length, 1);
+      assert.equal(quotaRes.data.accounts[0]?.status, "COOLDOWN");
+    }
+
+    const aboutRes = router.routeIngress({
+      rawText: "/about",
+      projectId: "proj-1"
+    });
+    assert.equal(aboutRes.kind, "deterministic_cmd");
+    if (aboutRes.kind === "deterministic_cmd" && aboutRes.command === "about") {
+      assert.equal(aboutRes.llmCalls, 0);
+      assert.equal(aboutRes.data.license, "AGPL-3.0-or-later");
+      assert.equal(aboutRes.data.sourceUrl, "https://example.org/narin");
+      assert.equal(aboutRes.data.version, "1.0.0-rc1");
+    }
+
+    const runRes = router.routeIngress({
+      rawText: "/run@narin_bot health_check --fast",
+      projectId: "proj-1"
+    });
+    assert.equal(runRes.kind, "deterministic_cmd");
+    if (runRes.kind === "deterministic_cmd" && runRes.command === "run") {
+      assert.equal(runRes.llmCalls, 0);
+      assert.equal(runRes.data.target, "health_check");
+      assert.deepEqual(runRes.data.args, ["health_check", "--fast"]);
+    }
+  });
+
+  it("resets bounded counters and task loop-breaker window on /resume while preserving taint", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session } = setupEnv(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    repos.projects.create({ project_id: "proj-1", name: "proj-1", now_ms: clock.nowMs() });
+    repos.tasks.create({
+      task_id: "task-quarantined",
+      project_id: "proj-1",
+      source_channel: SourceChannel.DISCORD,
+      dedup_fingerprint: "fp-q",
+      status: TaskStatus.QUARANTINED_MANUAL,
+      tainted_context: true,
+      conflict_detected: true,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+    repos.tasks.transitionStatus({
+      task_id: "task-quarantined",
+      status: TaskStatus.QUARANTINED_MANUAL,
+      increment_llm_turn_count: 8,
+      increment_escalation_count: 1,
+      increment_recovery_attempts: 2,
+      increment_quota_retry_count: 3,
+      updated_at: clock.nowMs()
+    });
+
+    const breaker = createLoopBreaker({ session, clock });
+    breaker.checkAndRecord({
+      taskId: "task-quarantined",
+      projectId: "proj-1",
+      sourceChannel: SourceChannel.DISCORD,
+      dedupFingerprint: "fp-q"
+    });
+
+    const router = createHybridRouter({ session, loopBreaker: breaker, clock });
+
+    clock.advanceBy(5_000);
+    const resumeRes = router.routeIngress({
+      rawText: "/resume@narin_bot task-quarantined",
+      projectId: "proj-1"
+    });
+    assert.equal(resumeRes.kind, "deterministic_cmd");
+    if (resumeRes.kind === "deterministic_cmd" && resumeRes.command === "resume") {
+      assert.equal(resumeRes.data.previousStatus, TaskStatus.QUARANTINED_MANUAL);
+      assert.equal(resumeRes.data.newStatus, TaskStatus.QUEUED);
+      assert.equal(resumeRes.data.resetWindows, 1);
+    }
+
+    const after = repos.tasks.getById("task-quarantined");
+    assert.equal(after?.status, TaskStatus.QUEUED);
+    assert.equal(after?.status_reason, "RESUMED_BY_OPERATOR");
+    assert.equal(after?.llm_turn_count, 0);
+    assert.equal(after?.escalation_count, 0);
+    assert.equal(after?.recovery_attempts, 0);
+    assert.equal(after?.quota_retry_count, 0);
+    assert.equal(after?.conflict_detected, false);
+    assert.equal(after?.tainted_context, true);
+
+    const taskWin = session.withReadTx((tx) =>
+      tx.prepare("SELECT 1 FROM loop_breaker_windows WHERE window_key = 'task:task-quarantined'").get()
+    );
+    assert.equal(taskWin, undefined);
+
+    assert.throws(
+      () => router.routeIngress({ rawText: "/resume", projectId: "proj-1" }),
+      (err: unknown) => err instanceof ValidationError
+    );
+    assert.throws(
+      () => router.routeIngress({ rawText: "/resume missing-id", projectId: "proj-1" }),
+      (err: unknown) => err instanceof StorageError && err.code === "TASK_NOT_FOUND"
+    );
+  });
+
+  it("cancels non-terminal tasks via /cancel and rejects terminal tasks", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session } = setupEnv(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    repos.projects.create({ project_id: "proj-1", name: "proj-1", now_ms: clock.nowMs() });
+    repos.tasks.create({
+      task_id: "task-run",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-run",
+      status: TaskStatus.RUNNING,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+    repos.executions.create({
+      exec_id: "exec-run",
+      task_id: "task-run",
+      execution_kind: ExecutionKind.LOCAL_TURN,
+      status: ExecutionStatus.RUNNING,
+      started_at: clock.nowMs()
+    });
+
+    const router = createHybridRouter({ session, clock });
+    clock.advanceBy(1_000);
+    const cancelRes = router.routeIngress({
+      rawText: "/cancel task-run",
+      projectId: "proj-1"
+    });
+
+    assert.equal(cancelRes.kind, "deterministic_cmd");
+    if (cancelRes.kind === "deterministic_cmd" && cancelRes.command === "cancel") {
+      assert.equal(cancelRes.data.previousStatus, TaskStatus.RUNNING);
+      assert.equal(cancelRes.data.newStatus, TaskStatus.FAILED);
+      assert.equal(cancelRes.data.statusReason, "CANCELLED_BY_OPERATOR");
+    }
+
+    const taskAfter = repos.tasks.getById("task-run");
+    assert.equal(taskAfter?.status, TaskStatus.FAILED);
+    assert.equal(taskAfter?.status_reason, "CANCELLED_BY_OPERATOR");
+    assert.equal(repos.executions.getById("exec-run")?.status, ExecutionStatus.FAILED);
+
+    assert.throws(
+      () => router.routeIngress({ rawText: "/cancel task-run", projectId: "proj-1" }),
+      (err: unknown) => err instanceof ConflictError && err.code === "TASK_ALREADY_TERMINAL"
+    );
+  });
+
+  it("handles /approve precedent, /approve deploy, and /approve <id>", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session, principlesPath } = setupEnv(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    repos.projects.create({ project_id: "proj-1", name: "proj-1", now_ms: clock.nowMs() });
+    repos.tasks.create({
+      task_id: "task-ob",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-ob",
+      status: TaskStatus.RUNNING,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+
+    const precedents = createPrecedentGovernance({ principlesPath, session, clock });
+    const prop1 = precedents.submitPrecedent({
+      rule_text: "Always run smoke test before promote-prod",
+      rationale: "Prevents broken cutovers",
+      source_task_id: "task-ob"
+    });
+    const prop2 = precedents.submitPrecedent({
+      rule_text: "Keep memory writes under 16 KB",
+      rationale: "Protects SQLite WAL size",
+      source_task_id: "task-ob"
+    });
+
+    const outbox = createOutboxDispatcher({ session, clock });
+    outbox.stageEffect({
+      outboxId: "ob-deploy-1",
+      execId: "exec-d1",
+      taskId: "task-ob",
+      executionKind: ExecutionKind.LOCAL_TURN,
+      effectKind: OutboxEffectKind.NARIN_OPS_ACTION,
+      targetChannel: "narin-ops",
+      status: OutboxStatus.AWAITING_APPROVAL,
+      payload: { action: "promote-prod", app_id: "web" },
+      nowMs: clock.nowMs()
+    });
+    outbox.stageEffect({
+      outboxId: "ob-deploy-2",
+      execId: "exec-d2",
+      taskId: "task-ob",
+      executionKind: ExecutionKind.LOCAL_TURN,
+      effectKind: OutboxEffectKind.NARIN_OPS_ACTION,
+      targetChannel: "narin-ops",
+      status: OutboxStatus.AWAITING_APPROVAL,
+      payload: { action: "promote-prod", app_id: "api" },
+      nowMs: clock.nowMs()
+    });
+
+    const router = createHybridRouter({ session, precedents, clock });
+
+    const r1 = router.routeIngress({
+      rawText: `/approve precedent ${prop1.proposal_id}`,
+      projectId: "proj-1",
+      senderId: "admin-1"
+    });
+    assert.equal(r1.kind, "deterministic_cmd");
+    if (r1.kind === "deterministic_cmd" && r1.command === "approve" && r1.data.targetType === "precedent") {
+      assert.equal(r1.data.status, "APPROVED");
+      assert.equal(r1.data.record.decided_by, "admin-1");
+    }
+
+    const r2 = router.routeIngress({
+      rawText: `/approve ${prop2.proposal_id}`,
+      projectId: "proj-1",
+      senderId: "admin-2"
+    });
+    assert.equal(r2.kind, "deterministic_cmd");
+    if (r2.kind === "deterministic_cmd" && r2.command === "approve" && r2.data.targetType === "precedent") {
+      assert.equal(r2.data.status, "APPROVED");
+    }
+    assert.equal(precedents.readRollingPrecedents().length, 2);
+
+    const r3 = router.routeIngress({
+      rawText: "/approve deploy ob-deploy-1",
+      projectId: "proj-1",
+      senderId: "admin-1"
+    });
+    assert.equal(r3.kind, "deterministic_cmd");
+    if (r3.kind === "deterministic_cmd" && r3.command === "approve" && r3.data.targetType === "outbox") {
+      assert.equal(r3.data.previousStatus, "AWAITING_APPROVAL");
+      assert.equal(r3.data.newStatus, "PENDING");
+    }
+    assert.equal(outbox.getById("ob-deploy-1")?.status, OutboxStatus.PENDING);
+
+    const r4 = router.routeIngress({
+      rawText: "/approve ob-deploy-2",
+      projectId: "proj-1",
+      senderId: "admin-2"
+    });
+    assert.equal(r4.kind, "deterministic_cmd");
+    assert.equal(outbox.getById("ob-deploy-2")?.status, OutboxStatus.PENDING);
+
+    // Re-approving PENDING outbox fails with ApprovalError.
+    assert.throws(
+      () => router.routeIngress({ rawText: "/approve deploy ob-deploy-1", projectId: "proj-1" }),
+      (err: unknown) => err instanceof ApprovalError && err.code === "OUTBOX_NOT_AWAITING_APPROVAL"
+    );
+  });
+
+  it("enforces Project Gatekeeper for unknown, newly confirmed, and inactive projects", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session } = setupEnv(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    seedAgent(session, "liaison", "active", "fast", clock.nowMs());
+    const repos = createStorageRepositories(session);
+    repos.projects.create({
+      project_id: "proj-paused",
+      name: "Paused",
+      status: ProjectStatus.PAUSED,
+      now_ms: clock.nowMs()
+    });
+    repos.projects.create({
+      project_id: "proj-archived",
+      name: "Archived",
+      status: ProjectStatus.ARCHIVED,
+      now_ms: clock.nowMs()
+    });
+
+    const router = createHybridRouter({ session, clock });
+
+    const confirmRes = router.routeIngress({
+      rawText: "Investigate outage",
+      projectId: "proj-new",
+      onboardingConfirmed: false,
+      agentId: "liaison"
+    });
+    assert.equal(confirmRes.kind, "gatekeeper_confirm");
+    assert.equal(confirmRes.llmCalls, 0);
+    assert.equal(repos.projects.getById("proj-new"), undefined);
+    assert.equal(repos.tasks.listByStatus(TaskStatus.QUEUED).length, 0);
+
+    const pausedRes = router.routeIngress({
+      rawText: "Check status",
+      projectId: "proj-paused",
+      onboardingConfirmed: true,
+      agentId: "liaison"
+    });
+    assert.equal(pausedRes.kind, "project_inactive");
+    if (pausedRes.kind === "project_inactive") {
+      assert.equal(pausedRes.status, ProjectStatus.PAUSED);
+    }
+
+    const archivedRes = router.routeIngress({
+      rawText: "Check status",
+      projectId: "proj-archived",
+      onboardingConfirmed: true,
+      agentId: "liaison"
+    });
+    assert.equal(archivedRes.kind, "project_inactive");
+
+    const onboardedRes = router.routeIngress({
+      rawText: "Investigate outage",
+      projectId: "proj-new",
+      projectName: "New Service",
+      onboardingConfirmed: true,
+      agentId: "liaison"
+    });
+    assert.equal(onboardedRes.kind, "enqueue_turn");
+    if (onboardedRes.kind === "enqueue_turn") {
+      assert.equal(onboardedRes.project.status, ProjectStatus.ACTIVE);
+      assert.equal(onboardedRes.project.onboarding_confirmed, true);
+      assert.equal(onboardedRes.project.name, "New Service");
+      assert.equal(onboardedRes.task.status, TaskStatus.QUEUED);
+      assert.equal(onboardedRes.task.requested_tier, AgentTier.FAST);
+    }
+  });
+
+  it("blocks missing/disabled agents while exempting audit_recovery", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session } = setupEnv(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    repos.projects.create({ project_id: "proj-1", name: "proj-1", now_ms: clock.nowMs() });
+    seedAgent(session, "disabled-agent", "disabled", "medium", clock.nowMs());
+
+    const router = createHybridRouter({ session, clock });
+
+    const missingRes = router.routeIngress({
+      rawText: "Run check",
+      projectId: "proj-1",
+      agentId: "ghost-agent"
+    });
+    assert.equal(missingRes.kind, "agent_blocked");
+    if (missingRes.kind === "agent_blocked") {
+      assert.equal(missingRes.reason, "AGENT_NOT_FOUND");
+    }
+
+    const disabledRes = router.routeIngress({
+      rawText: "Run check",
+      projectId: "proj-1",
+      agentId: "disabled-agent"
+    });
+    assert.equal(disabledRes.kind, "agent_blocked");
+    if (disabledRes.kind === "agent_blocked") {
+      assert.equal(disabledRes.reason, "AGENT_DISABLED");
+    }
+
+    const recoveryRes = router.routeIngress({
+      rawText: "Recover crashed local execution",
+      projectId: "proj-1",
+      agentId: "disabled-agent",
+      taskKind: TaskKind.AUDIT_RECOVERY,
+      sourceChannel: SourceChannel.RECOVERY
+    });
+    assert.equal(recoveryRes.kind, "enqueue_turn");
+    if (recoveryRes.kind === "enqueue_turn") {
+      assert.equal(recoveryRes.task.task_kind, TaskKind.AUDIT_RECOVERY);
+      assert.equal(recoveryRes.task.status, TaskStatus.QUEUED);
+    }
+  });
+
+  it("runs pre-insert LoopBreaker without double-incrementing fp/global and blocks task insert on trip", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session } = setupEnv(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    repos.projects.create({ project_id: "proj-1", name: "proj-1", now_ms: clock.nowMs() });
+    seedAgent(session, "liaison", "active", "fast", clock.nowMs());
+
+    const router = createHybridRouter({
+      session,
+      clock,
+      loopBreakerLimits: { fpMax: 2, globalMax: 10 }
+    });
+
+    const r1 = router.routeIngress({
+      rawText: "same issue",
+      projectId: "proj-1",
+      agentId: "liaison",
+      sourceChannel: SourceChannel.DISCORD,
+      dedupFingerprint: "fp-dup"
+    });
+    assert.equal(r1.kind, "enqueue_turn");
+
+    const windowCountsAfterFirst = session.withReadTx((tx) =>
+      tx
+        .prepare("SELECT window_key, wake_count FROM loop_breaker_windows ORDER BY window_key ASC")
+        .all()
+    ) as Array<{ window_key: string; wake_count: number }>;
+
+    assert.equal(windowCountsAfterFirst.length, 3);
+    const mapAfterFirst = new Map(windowCountsAfterFirst.map((w) => [w.window_key, w.wake_count]));
+    assert.equal(mapAfterFirst.get("fp:discord:fp-dup:proj-1"), 1);
+    assert.equal(mapAfterFirst.get("global:daemon"), 1);
+    if (r1.kind === "enqueue_turn") {
+      assert.equal(mapAfterFirst.get(`task:${r1.task.task_id}`), 1);
+      assert.equal(r1.task.llm_turn_count, 0);
+      assert.equal(r1.task.escalation_count, 0);
+      assert.equal(r1.task.recovery_attempts, 0);
+      assert.equal(r1.task.quota_retry_count, 0);
+    }
+
+    clock.advanceBy(1_000);
+    const r2 = router.routeIngress({
+      rawText: "same issue",
+      projectId: "proj-1",
+      agentId: "liaison",
+      sourceChannel: SourceChannel.DISCORD,
+      dedupFingerprint: "fp-dup"
+    });
+    assert.equal(r2.kind, "enqueue_turn");
+
+    // Attempt 3 exceeds fpMax=2 -> loop_blocked, NO task inserted.
+    clock.advanceBy(1_000);
+    const r3 = router.routeIngress({
+      rawText: "same issue",
+      projectId: "proj-1",
+      agentId: "liaison",
+      sourceChannel: SourceChannel.DISCORD,
+      dedupFingerprint: "fp-dup"
+    });
+    assert.equal(r3.kind, "loop_blocked");
+    if (r3.kind === "loop_blocked") {
+      assert.equal(r3.trippedScope, "fingerprint");
+      assert.equal(r3.llmCalls, 0);
+    }
+    assert.equal(repos.tasks.listByStatus(TaskStatus.QUEUED).length, 2);
+
+    // Distinct fingerprint trips globalMax (configured to 3 via a new router).
+    const globalRouter = createHybridRouter({
+      session,
+      clock,
+      loopBreakerLimits: { fpMax: 10, globalMax: 2 }
+    });
+    const rGlobal = globalRouter.routeIngress({
+      rawText: "brand new issue",
+      projectId: "proj-1",
+      agentId: "liaison",
+      sourceChannel: SourceChannel.HTTP,
+      dedupFingerprint: "fp-other"
+    });
+    assert.equal(rGlobal.kind, "loop_blocked");
+    if (rGlobal.kind === "loop_blocked") {
+      assert.equal(rGlobal.trippedScope, "global");
+    }
+    assert.equal(repos.tasks.listByStatus(TaskStatus.QUEUED).length, 2);
+  });
+
+  it("clears quota_sleep_alert_active when /cancel cancels the last sleeping task and enforces github_external_pr approval flags", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session } = setupEnv(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    repos.projects.create({ project_id: "proj-1", name: "proj-1", now_ms: clock.nowMs() });
+    repos.tasks.create({
+      task_id: "task-sleep-1",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-sleep-1",
+      status: TaskStatus.SLEEPING_QUOTA,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+    repos.daemonMeta.set("quota_sleep_alert_active", "1", clock.nowMs());
+
+    const outbox = createOutboxDispatcher({ session, clock });
+    const diffSha = "abcdef1234567890".repeat(4);
+    outbox.stageEffect({
+      outboxId: "ob-pr-1",
+      execId: "exec-pr-1",
+      taskId: "task-sleep-1",
+      executionKind: ExecutionKind.LOCAL_TURN,
+      effectKind: OutboxEffectKind.GITHUB_EXTERNAL_PR,
+      targetChannel: "github",
+      status: OutboxStatus.AWAITING_APPROVAL,
+      payloadJson: JSON.stringify({
+        diff_sha256: diffSha,
+        staged_while_tainted: true
+      }),
+      nowMs: clock.nowMs()
+    });
+
+    const router = createHybridRouter({ session, clock });
+
+    // /approve deploy must reject github_external_pr
+    assert.throws(
+      () => router.routeIngress({ rawText: "/approve deploy ob-pr-1", projectId: "proj-1" }),
+      (err: unknown) => err instanceof ApprovalError && err.code === "EXTERNAL_PR_SUBCOMMAND_REQUIRED"
+    );
+
+    // /approve github_external_pr without --ack-tainted fails
+    assert.throws(
+      () => router.routeIngress({ rawText: "/approve github_external_pr ob-pr-1 abcdef12", projectId: "proj-1" }),
+      (err: unknown) => err instanceof ApprovalError && err.code === "TAINT_ACK_REQUIRED"
+    );
+
+    // /approve github_external_pr with matching prefix & --ack-tainted succeeds
+    const prApproved = router.routeIngress({
+      rawText: "/approve github_external_pr ob-pr-1 abcdef12 --ack-tainted",
+      projectId: "proj-1",
+      senderId: "human-ops"
+    });
+    assert.equal(prApproved.kind, "deterministic_cmd");
+    assert.equal(outbox.getById("ob-pr-1")?.status, OutboxStatus.PENDING);
+
+    // Re-set task to SLEEPING_QUOTA (stageEffect moved it to RUNNING) and cancel it
+    repos.tasks.transitionStatus({
+      task_id: "task-sleep-1",
+      status: TaskStatus.SLEEPING_QUOTA,
+      updated_at: clock.nowMs()
+    });
+    const cancelRes = router.routeIngress({
+      rawText: "/cancel task-sleep-1",
+      projectId: "proj-1"
+    });
+    assert.equal(cancelRes.kind, "deterministic_cmd");
+    assert.equal(repos.daemonMeta.getValue("quota_sleep_alert_active"), "0");
+  });
+});
