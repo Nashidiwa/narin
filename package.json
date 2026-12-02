@@ -17,6 +17,8 @@
   "dependencies": {
     "@modelcontextprotocol/node": "^2.1.2",
     "@modelcontextprotocol/server": "^2.4.0",
+    "croner": "^11.0.1",
+    "oceanic.js": "^1.15.0",
     "ws": "^8.23.1",
     "yaml": "^2.9.1",
     "zod": "^4.0.0"
