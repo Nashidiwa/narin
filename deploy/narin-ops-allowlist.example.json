@@ -1,0 +1,15 @@
+{
+  "readOnlyServices": [
+    "narin.service",
+    "demo-app.service"
+  ],
+  "managedApps": [
+    "demo-app"
+  ],
+  "appHealthChecks": {
+    "demo-app": {
+      "url": "http://127.0.0.1:3000/health",
+      "stagingPort": 3001
+    }
+  }
+}

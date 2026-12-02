@@ -1,0 +1,22 @@
+[Unit]
+Description=narin-ops Tier 2 Allowlisted Host Control Daemon
+Requires=narin-ops.socket
+After=narin-ops.socket
+
+[Service]
+Type=simple
+User=root
+Environment=NODE_ENV=production
+Environment=NODE_OPTIONS=--max-old-space-size=64
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ReadOnlyPaths=/opt/narin /etc/narin-ops
+MemoryAccounting=yes
+MemoryMax=64M
+LoadCredential=ops_ipc_token:/etc/narin-ops/ipc.token
+ExecStart=/usr/bin/node --max-old-space-size=64 --optimize-for-size /opt/narin/dist/app/narin-ops-daemon.js
+Restart=on-failure
+RestartSec=2s

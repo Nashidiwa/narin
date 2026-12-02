@@ -1,0 +1,12 @@
+[Unit]
+Description=narin-ops Host Control Socket
+
+[Socket]
+ListenStream=/run/narin-ops/ops.sock
+DirectoryMode=0750
+SocketUser=root
+SocketGroup=narin-ops
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target

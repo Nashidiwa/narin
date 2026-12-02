@@ -1,0 +1,44 @@
+[Unit]
+Description=narin Sentinel Control Plane and Dual-Role MCP Hub
+After=network-online.target narin-ops.socket
+Wants=network-online.target narin-ops.socket
+
+[Service]
+Type=simple
+User=narin
+Group=narin
+SupplementaryGroups=narin-ops
+DynamicUser=no
+WorkingDirectory=/opt/narin
+Environment=NODE_ENV=production
+Environment=NODE_OPTIONS=--max-old-space-size=128
+LoadCredential=ops_ipc_token:/etc/narin-ops/ipc.token
+ExecStart=/usr/bin/node --max-old-space-size=128 --optimize-for-size /opt/narin/dist/app/daemon.js
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=25s
+
+# Filesystem & Privilege Hardening
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+StateDirectory=narin
+ReadWritePaths=/var/lib/narin -/run/narin-ops/ops.sock
+
+# Cgroup v2 Memory Ceiling (< 1 GB VPS Protection)
+MemoryAccounting=yes
+MemoryHigh=200M
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
