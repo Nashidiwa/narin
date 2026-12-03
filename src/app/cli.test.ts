@@ -5,8 +5,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import yaml from "yaml";
 import {
-  ConfigError,
+  NarinConfigSchema,
   SecurityError,
   TestClock,
   type DbSession,
@@ -18,12 +19,23 @@ import { type CliHttpTransportFn } from "../slices/06-channels-scheduler-hardeni
 import { createHttpApiServer, type HttpApiServer } from "../slices/06-channels-scheduler-hardening/http-api.ts";
 import { parseNarinCliArgs, resolveCliAdapterOptions, runNarinCli } from "./cli.ts";
 
-function parseImportAndExportSpecifiers(filePath: string): string[] {
+function parseStaticImportAndExportSpecifiers(filePath: string): string[] {
   const src = fs.readFileSync(filePath, "utf8");
   const specifiers: string[] = [];
-  const stmtRe = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g;
+  const stmtRe = /^\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/gm;
   let match: RegExpExecArray | null;
   while ((match = stmtRe.exec(src)) !== null) {
+    specifiers.push(match[1]!);
+  }
+  return specifiers;
+}
+
+function parseDynamicImportSpecifiers(filePath: string): string[] {
+  const src = fs.readFileSync(filePath, "utf8");
+  const specifiers: string[] = [];
+  const dynRe = /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = dynRe.exec(src)) !== null) {
     specifiers.push(match[1]!);
   }
   return specifiers;
@@ -68,27 +80,34 @@ describe("app/cli zero-DB operator CLI entrypoint", () => {
     }
   });
 
-  it("enforces strict zero-DB, zero-Slice-01..05, zero-06/index, and zero-Slice-07 import isolation", () => {
+  it("enforces zero static Slice-07, zero Slice-01..05, zero 06/index, and zero node:sqlite imports", () => {
     const cliPath = path.join(import.meta.dirname, "cli.ts");
     const source = fs.readFileSync(cliPath, "utf8");
-    const specs = parseImportAndExportSpecifiers(cliPath);
+    const staticSpecs = parseStaticImportAndExportSpecifiers(cliPath);
+    const dynamicSpecs = parseDynamicImportSpecifiers(cliPath);
 
-    assert.ok(specs.includes("../shared/index.ts"));
-    assert.ok(specs.includes("../slices/06-channels-scheduler-hardening/cli-adapter.ts"));
+    assert.ok(staticSpecs.includes("../shared/index.ts"));
+    assert.ok(staticSpecs.includes("../slices/06-channels-scheduler-hardening/cli-adapter.ts"));
 
-    for (const spec of specs) {
+    for (const spec of staticSpecs) {
       const allowed =
         (spec.startsWith("node:") && spec !== "node:sqlite") ||
         spec === "yaml" ||
         spec === "zod/v4" ||
         spec === "../shared/index.ts" ||
         spec === "../slices/06-channels-scheduler-hardening/cli-adapter.ts";
-      assert.equal(allowed, true, `Forbidden import specifier in src/app/cli.ts: ${spec}`);
+      assert.equal(allowed, true, `Forbidden static import specifier in src/app/cli.ts: ${spec}`);
     }
+
+    // Slice 07 setup.ts may ONLY appear via dynamic await import(...) inside parsed.kind === "setup".
+    assert.deepEqual(dynamicSpecs, ["../slices/07-optional-packs-setup-ui/setup.ts"]);
+    assert.equal(staticSpecs.some((s) => s.includes("07-optional-packs-setup-ui")), false);
+    const setupBranchIdx = source.indexOf('parsed.kind === "setup"');
+    const dynImportIdx = source.indexOf('await import("../slices/07-optional-packs-setup-ui/setup.ts")');
+    assert.ok(setupBranchIdx >= 0 && dynImportIdx > setupBranchIdx);
 
     assert.equal(source.includes("node:sqlite"), false);
     assert.equal(source.includes("06-channels-scheduler-hardening/index.ts"), false);
-    assert.equal(source.includes("07-optional-packs-setup-ui"), false);
     assert.equal(source.includes("01-runtime-and-storage"), false);
     assert.equal(source.includes("02-guardrails-and-recovery"), false);
     assert.equal(source.includes("03-governance-and-memory"), false);
@@ -96,7 +115,7 @@ describe("app/cli zero-DB operator CLI entrypoint", () => {
     assert.equal(source.includes("05-mcp-hub-and-quota-pool"), false);
   });
 
-  it("parses flags, rejects --token in argv, and delegates init/setup to loadSetupWizard?", async () => {
+  it("parses flags, rejects --token in argv, supports injected loadSetupWizard, and dynamically loads 07/setup.ts by default", async () => {
     assert.throws(() => parseNarinCliArgs(["--token", "secret", "status"]), SecurityError);
 
     const helpLines: string[] = [];
@@ -107,10 +126,8 @@ describe("app/cli zero-DB operator CLI entrypoint", () => {
     assert.equal(helpRes.exitCode, 0);
     assert.match(helpLines[0] ?? "", /Usage: narin/);
 
-    await assert.rejects(() => runNarinCli(["init", "--lang", "vi"]), ConfigError);
-
     let receivedWizardArgs: readonly string[] = [];
-    const setupRes = await runNarinCli(["setup", "--non-interactive", "--lang", "vi"], {
+    const injectedRes = await runNarinCli(["setup", "--non-interactive", "--lang", "vi"], {
       loadSetupWizard: async () => ({
         async runSetupWizard(argv) {
           receivedWizardArgs = argv;
@@ -118,9 +135,60 @@ describe("app/cli zero-DB operator CLI entrypoint", () => {
         }
       })
     });
-    assert.equal(setupRes.kind, "setup");
-    assert.equal(setupRes.exitCode, 0);
+    assert.equal(injectedRes.kind, "setup");
+    assert.equal(injectedRes.exitCode, 0);
     assert.deepEqual(receivedWizardArgs, ["--non-interactive", "--lang", "vi"]);
+
+    // Test default dynamic import of ../slices/07-optional-packs-setup-ui/setup.ts via runNarinCli.
+    const dir = makeTempDir();
+    const bootstrapPath = path.join(dir, "bootstrap.yaml");
+    const outDir = path.join(dir, "setup-out");
+    fs.writeFileSync(
+      bootstrapPath,
+      [
+        "mcp:",
+        "  sourceUrl: https://git.example.org/org/narin",
+        "channels:",
+        "  discord:",
+        "    enabled: false",
+        "llm:",
+        "  tiers:",
+        "    fast:",
+        "      provider: gemini",
+        "      model: gemini-2.5-flash",
+        "      secretRef: GEMINI_API_KEY",
+        "    medium:",
+        "      provider: anthropic",
+        "      model: claude-sonnet-4-5",
+        "      secretRef: ANTHROPIC_API_KEY",
+        "    heavy:",
+        "      provider: anthropic",
+        "      model: claude-opus-4-5",
+        "      secretRef: ANTHROPIC_API_KEY",
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+
+    const setupStdout: string[] = [];
+    const defaultSetupRes = await runNarinCli(
+      ["init", "--non-interactive", "--lang", "en", "--config", bootstrapPath, "--out-dir", outDir],
+      {
+        env: { GEMINI_API_KEY: "gem-cli-default-dyn-import-secret" },
+        writeStdout: (line) => setupStdout.push(line)
+      }
+    );
+    assert.equal(defaultSetupRes.kind, "setup");
+    assert.equal(defaultSetupRes.exitCode, 0);
+
+    const generatedYaml = fs.readFileSync(path.join(outDir, "narin.yaml"), "utf8");
+    const generatedEnv = fs.readFileSync(path.join(outDir, ".env"), "utf8");
+    assert.equal(NarinConfigSchema.safeParse(yaml.parse(generatedYaml)).success, true);
+    assert.equal(generatedYaml.includes("gem-cli-default-dyn-import-secret"), false);
+    assert.equal(generatedEnv.includes("GEMINI_API_KEY=gem-cli-default-dyn-import-secret"), true);
+    assert.equal(fs.existsSync(path.join(outDir, "ipc.token")), true);
+    assert.equal(fs.existsSync(path.join(outDir, "deploy", "narin.service")), true);
+    assert.ok(setupStdout.join("\n").includes("narin"));
   });
 
   it("loads YAML config and dispatches commands end-to-end against HttpApiServer", async () => {

@@ -157,6 +157,8 @@ export type OptionalPacksLoaderContext = {
   readonly outboxDispatcher: OutboxDispatcher;
   readonly hostOps: HostOpsShimPort;
   readonly safeEgressClient: SafeEgressClient;
+  readonly evidenceStore: EvidenceStore;
+  readonly env: Readonly<Record<string, string | undefined>>;
 };
 
 export type DashboardUiLoaderContext = {
@@ -748,10 +750,56 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
         executionSlotLock,
         outboxDispatcher,
         hostOps,
-        safeEgressClient
+        safeEgressClient,
+        evidenceStore,
+        env
       });
       for (const pack of packs) {
         toolRegistry.registerPack(pack);
+      }
+    } else if (
+      config.packs.web.enabled ||
+      config.packs.github.enabled ||
+      config.packs.ops_deploy.enabled
+    ) {
+      const slice07 = await import("../slices/07-optional-packs-setup-ui/index.ts");
+      if (config.packs.web.enabled) {
+        toolRegistry.registerPack(
+          slice07.createWebPack({
+            config: config.packs.web,
+            session,
+            clock,
+            egressClient: safeEgressClient,
+            env,
+            logger
+          })
+        );
+      }
+      if (config.packs.github.enabled) {
+        toolRegistry.registerPack(
+          slice07.createGitHubPack({
+            config: config.packs.github,
+            session,
+            clock,
+            egressClient: safeEgressClient,
+            env,
+            logger
+          })
+        );
+      }
+      if (config.packs.ops_deploy.enabled) {
+        toolRegistry.registerPack(
+          slice07.createOpsDeployPack({
+            session,
+            hostOps,
+            evidenceStore,
+            autoPromotePatchApps: config.packs.ops_deploy.autoPromotePatchApps,
+            healthProbeSeconds: config.packs.ops_deploy.healthProbeSeconds,
+            ...(options.defaultAgentId !== undefined ? { defaultAgentId: options.defaultAgentId } : {}),
+            clock,
+            logger
+          })
+        );
       }
     }
 
@@ -846,21 +894,37 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     // Bind Slice 05 OutboundBridge to Slice 04 WorkerBridgePort.
     lateBridge.bind(outboundBridge);
 
-    // Optional Slice 07 DashboardUiPort via injected loader hook
-    const dashboardUi = options.loadDashboardUi
-      ? await options.loadDashboardUi({
-          config,
-          session,
-          clock,
-          logger,
-          walWatchdog,
-          healthTelemetry: cgroupTelemetry,
-          outboundBridge,
-          sourceUrl: config.mcp.sourceUrl,
-          appVersion,
-          gitCommit
-        })
-      : undefined;
+    // Optional Slice 07 DashboardUiPort via injected loader hook or conditional dynamic import
+    let dashboardUi: DashboardUiPort | undefined;
+    if (options.loadDashboardUi) {
+      dashboardUi = await options.loadDashboardUi({
+        config,
+        session,
+        clock,
+        logger,
+        walWatchdog,
+        healthTelemetry: cgroupTelemetry,
+        outboundBridge,
+        sourceUrl: config.mcp.sourceUrl,
+        appVersion,
+        gitCommit
+      });
+    } else if (config.ui.dashboard.enabled) {
+      const slice07 = await import("../slices/07-optional-packs-setup-ui/index.ts");
+      dashboardUi = slice07.createDashboardUi({
+        enabled: true,
+        config,
+        session,
+        walWatchdog,
+        healthTelemetry: cgroupTelemetry,
+        outboundBridge,
+        sourceUrl: config.mcp.sourceUrl,
+        appVersion,
+        gitCommit,
+        clock,
+        logger
+      });
+    }
 
     // Slice 06: Channels, HTTP API, Registry, Scheduler
     const httpApi = createHttpApiServer({

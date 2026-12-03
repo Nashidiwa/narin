@@ -350,8 +350,8 @@ export function resolveCliAdapterOptions(
 }
 
 /**
- * Runs the zero-DB Narin CLI entrypoint, delegating setup/init to loadSetupWizard?
- * and Tier-0 commands to the pure HTTP CliAdapter.
+ * Runs the zero-DB Narin CLI entrypoint, delegating setup/init to loadSetupWizard
+ * (or lazy-loading Slice 07 setup.ts on demand) and Tier-0 commands to the pure HTTP CliAdapter.
  */
 export async function runNarinCli(
   argv: readonly string[],
@@ -372,12 +372,11 @@ export async function runNarinCli(
   }
 
   if (parsed.kind === "setup") {
-    if (!deps.loadSetupWizard) {
-      throw new ConfigError("Setup wizard is unavailable: loadSetupWizard hook is not configured", {
-        code: "SETUP_WIZARD_UNAVAILABLE"
-      });
-    }
-    const mod = await deps.loadSetupWizard();
+    const loadWizard: LoadSetupWizardFn =
+      deps.loadSetupWizard ??
+      (async (): Promise<SetupWizardModule> =>
+        await import("../slices/07-optional-packs-setup-ui/setup.ts"));
+    const mod = await loadWizard();
     const rawCode = await mod.runSetupWizard(parsed.setupArgv, {
       env: deps.env ?? process.env,
       writeStdout,

@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { InteractionTypes } from "oceanic.js";
 import { z } from "zod/v4";
 import {
+  AgentTier,
   ExecutionKind,
   ExecutionStatus,
   SourceChannel,
@@ -205,7 +207,7 @@ describe("app/daemon full E2E smoke suite", () => {
     }
   });
 
-  it("enforces strict downward DAG without any 07-optional-packs-setup-ui specifiers in 06/index.ts or daemon.ts", () => {
+  it("enforces strict downward DAG without static top-level 07-optional-packs-setup-ui imports in 06/index.ts or daemon.ts", () => {
     const slice06IndexPath = path.resolve(import.meta.dirname, "../slices/06-channels-scheduler-hardening/index.ts");
     const daemonPath = path.resolve(import.meta.dirname, "daemon.ts");
 
@@ -213,7 +215,12 @@ describe("app/daemon full E2E smoke suite", () => {
     const daemonSrc = fs.readFileSync(daemonPath, "utf8");
 
     assert.equal(indexSrc.includes("07-optional-packs-setup-ui"), false);
-    assert.equal(daemonSrc.includes("07-optional-packs-setup-ui"), false);
+    assert.equal(/^\s*(?:import|export)\b[^;\n]*07-optional-packs-setup-ui/m.test(daemonSrc), false);
+    assert.equal(
+      /await\s+import\(\s*["']\.\.\/slices\/07-optional-packs-setup-ui\/index\.ts["']\s*\)/.test(daemonSrc),
+      true
+    );
+    assert.equal(daemonSrc.includes("07-optional-packs-setup-ui/setup"), false);
   });
 
   it("boots synchronously through Recovery Gate before HTTP/Discord/Scheduler, serves Tier-0 /status & /source, runs LLM+Evidence Gate, wakes SLEEPING_QUOTA LIMIT 1, expires RECONCILING, writes CLEAN_SHUTDOWN on SIGTERM, and stays under 185 MB RSS", async () => {
@@ -766,5 +773,170 @@ describe("app/daemon full E2E smoke suite", () => {
 
     const sourceRes = await httpSocketRequest(socketPath, "GET", "/source");
     assert.equal(sourceRes.status, 200);
+  });
+
+  it("lazily imports Slice 07 modules only when enabled, mounts /dashboard and web tools, and strips Slice 07 tools on fast tier", async () => {
+    const makeTempRuntime = (label: string) => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `narin-daemon-slice07-${label}-`));
+      tempDirs.push(tempDir);
+      const stateDir = path.join(tempDir, "state");
+      const repoDir = path.join(tempDir, "repo");
+      const dbPath = path.join(stateDir, "state.db");
+      const evidenceDir = path.join(stateDir, "evidence");
+      fs.mkdirSync(stateDir, { recursive: true });
+      fs.mkdirSync(evidenceDir, { recursive: true });
+      fs.mkdirSync(path.join(repoDir, "agents"), { recursive: true });
+      fs.mkdirSync(path.join(repoDir, "playbooks"), { recursive: true });
+      fs.mkdirSync(path.join(repoDir, "memory", "external"), { recursive: true });
+      fs.writeFileSync(
+        path.join(repoDir, "principles.md"),
+        "# Principles\n\n## Core Rules\n\n- Keep Slice 07 lazy.\n\n## Rolling Precedents\n\n",
+        "utf8"
+      );
+      return {
+        stateDir,
+        repoDir,
+        dbPath,
+        evidenceDir,
+        socketPath: makeSocketPath(tempDir, label)
+      };
+    };
+
+    const clock = new TestClock(1_700_000_200_000);
+    const logger = createRedactingLogger({ minLevel: "error", clock, writeLine: () => {} });
+    const buildConfig = (
+      rt: ReturnType<typeof makeTempRuntime>,
+      slice07Flags: { readonly webEnabled: boolean; readonly dashboardEnabled: boolean }
+    ) => ({
+      stateDir: rt.stateDir,
+      repoDir: rt.repoDir,
+      dbPath: rt.dbPath,
+      evidenceDir: rt.evidenceDir,
+      http: { host: "127.0.0.1", port: 8443, tls: { enabled: false } },
+      mcp: {
+        inbound: { enabled: false },
+        sourceUrl: SOURCE_URL,
+        tokens: [
+          {
+            id: "op-admin",
+            tokenSha256: hashBearerTokenSha256(ADMIN_TOKEN),
+            scopes: ["operator_admin", "read_only"]
+          }
+        ]
+      },
+      bridge: { enabled: false },
+      channels: {
+        discord: { enabled: false },
+        http: { enabled: true },
+        cli: { enabled: false }
+      },
+      llm: {
+        tierHourlyTokenLimits: { fast: 50_000, medium: 100_000, heavy: 200_000 },
+        globalHourlyTokenLimit: 300_000,
+        tiers: {
+          fast: { provider: "openai", model: "gpt-4o-mini", secretRef: "OPENAI_API_KEY" },
+          medium: { provider: "openai", model: "gpt-4o", secretRef: "OPENAI_API_KEY" },
+          heavy: { provider: "anthropic", model: "claude-opus", secretRef: "ANTHROPIC_API_KEY" }
+        }
+      },
+      packs: {
+        web: { enabled: slice07Flags.webEnabled },
+        github: { enabled: false },
+        ops_deploy: { enabled: false }
+      },
+      ui: {
+        dashboard: { enabled: slice07Flags.dashboardEnabled }
+      }
+    });
+
+    // (a) All Slice 07 features disabled -> zero pack registrations, dashboardUi undefined, zero Slice 07 module loads.
+    const loadedUrls: string[] = [];
+    const moduleHook = registerHooks({
+      load(url, context, nextLoad) {
+        loadedUrls.push(url);
+        return nextLoad(url, context);
+      }
+    });
+    try {
+      const disabledRt = makeTempRuntime("disabled");
+      const daemonDisabled = await startNarinDaemon({
+        config: buildConfig(disabledRt, { webEnabled: false, dashboardEnabled: false }),
+        clock,
+        logger,
+        listenSocketPath: disabledRt.socketPath,
+        hostOps: createHealthyHostOpsMock(),
+        statfsFn: () => ({ bavail: 80, blocks: 100 }),
+        unrefTimers: true,
+        drainGraceMs: 250,
+        registerSignalHandlers: false
+      });
+      activeDaemons.push(daemonDisabled);
+
+      assert.equal(daemonDisabled.dashboardUi, undefined);
+      const disabledToolNames = daemonDisabled.toolRegistry.listDescriptors().map((d) => d.name);
+      assert.deepEqual(disabledToolNames.sort(), ["escalate_turn", "get_status", "propose_dispatch", "search_memory"]);
+      assert.equal(daemonDisabled.toolRegistry.getTool("web_search"), undefined);
+      assert.equal(daemonDisabled.toolRegistry.getTool("web_fetch"), undefined);
+      assert.equal(
+        loadedUrls.some(
+          (url) =>
+            url.includes("07-optional-packs-setup-ui") ||
+            url.includes("linkedom") ||
+            url.includes("@mozilla/readability")
+        ),
+        false
+      );
+      const disabledDashRes = await httpSocketRequest(disabledRt.socketPath, "GET", "/dashboard");
+      assert.equal(disabledDashRes.status, 404);
+      await daemonDisabled.stop("TEST_DISABLED_DONE");
+
+      // (b) Enabled ui.dashboard + packs.web -> dynamically loads Slice 07, mounts /dashboard, registers web tools, strips on fast.
+      const enabledRt = makeTempRuntime("enabled");
+      const daemonEnabled = await startNarinDaemon({
+        config: buildConfig(enabledRt, { webEnabled: true, dashboardEnabled: true }),
+        clock,
+        logger,
+        listenSocketPath: enabledRt.socketPath,
+        hostOps: createHealthyHostOpsMock(),
+        statfsFn: () => ({ bavail: 80, blocks: 100 }),
+        unrefTimers: true,
+        drainGraceMs: 250,
+        registerSignalHandlers: false
+      });
+      activeDaemons.push(daemonEnabled);
+
+      assert.equal(
+        loadedUrls.some((url) => url.includes("07-optional-packs-setup-ui/index.ts")),
+        true
+      );
+      assert.ok(daemonEnabled.dashboardUi !== undefined && daemonEnabled.dashboardUi.enabled === true);
+      assert.ok(daemonEnabled.toolRegistry.getTool("web_search") !== undefined);
+      assert.ok(daemonEnabled.toolRegistry.getTool("web_fetch") !== undefined);
+      assert.equal(daemonEnabled.toolRegistry.getTool("github_search_repos"), undefined);
+      assert.equal(daemonEnabled.toolRegistry.getTool("ops_status"), undefined);
+
+      const dashRes = await httpSocketRequest(enabledRt.socketPath, "GET", "/dashboard");
+      assert.equal(dashRes.status, 200);
+      assert.match(dashRes.body, /Narin/);
+
+      const compiledFast = daemonEnabled.toolRegistry.compileToolsForLlm(
+        AgentTier.FAST,
+        ["get_status", "web_search", "web_fetch"],
+        {
+          taskId: "task-fast-strip-check",
+          tier: AgentTier.FAST,
+          sourceChannel: SourceChannel.HTTP,
+          isScheduledCron: false,
+          tainted_context: false,
+          userIntentProvenance: null
+        }
+      );
+      assert.deepEqual(
+        compiledFast.map((tool) => tool.name),
+        ["get_status"]
+      );
+    } finally {
+      moduleHook.deregister();
+    }
   });
 });
