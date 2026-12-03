@@ -1,0 +1,770 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { InteractionTypes } from "oceanic.js";
+import { z } from "zod/v4";
+import {
+  ExecutionKind,
+  ExecutionStatus,
+  SourceChannel,
+  TaskKind,
+  TaskStatus,
+  TestClock,
+  createRedactingLogger,
+  type HostOpsShimPort,
+  type LlmCompletionRequest,
+  type LlmTransportPort,
+  type ToolPackPort
+} from "../shared/index.ts";
+import { openDbSession, runMigrations } from "../slices/01-runtime-and-storage/index.ts";
+import { hashBearerTokenSha256 } from "../slices/05-mcp-hub-and-quota-pool/index.ts";
+import {
+  type DiscordClientLike,
+  type DiscordCommandInteractionLike,
+  type OceanicClientFactory
+} from "../slices/06-channels-scheduler-hardening/index.ts";
+import { startNarinDaemon, type NarinDaemon } from "./daemon.ts";
+
+type FakeDiscordHarness = {
+  readonly factory: OceanicClientFactory;
+  readonly sentMessages: Array<{ readonly channelID: string; readonly content: string }>;
+  emitInteraction(interaction: DiscordCommandInteractionLike): Promise<void>;
+};
+
+function createFakeDiscordHarness(botUserId = "bot-e2e-1"): FakeDiscordHarness {
+  const listeners = new Map<string, Array<(...args: never[]) => void>>();
+  const sentMessages: Array<{ readonly channelID: string; readonly content: string }> = [];
+
+  const registerListener = ((event: string, listener: (...args: never[]) => void): unknown => {
+    const existing = listeners.get(event) ?? [];
+    existing.push(listener);
+    listeners.set(event, existing);
+    return client;
+  }) as DiscordClientLike["on"];
+
+  const client: DiscordClientLike = {
+    ready: true,
+    user: { id: botUserId },
+    async connect(): Promise<void> {},
+    disconnect(): void {},
+    on: registerListener,
+    rest: {
+      channels: {
+        async createMessage(channelID, opts): Promise<{ readonly id: string }> {
+          sentMessages.push({ channelID, content: opts.content });
+          return { id: `msg-${sentMessages.length}` };
+        }
+      }
+    }
+  };
+
+  return {
+    factory: () => client,
+    sentMessages,
+    async emitInteraction(interaction: DiscordCommandInteractionLike): Promise<void> {
+      for (const fn of listeners.get("interactionCreate") ?? []) {
+        (fn as (i: DiscordCommandInteractionLike) => void)(interaction);
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+}
+
+function createHealthyHostOpsMock(): HostOpsShimPort {
+  return {
+    async status(serviceName) {
+      return {
+        exitCode: 0,
+        serviceName,
+        activeState: "active",
+        subState: "running",
+        result: "success",
+        mainPid: process.pid,
+        currentSha256: null
+      };
+    },
+    async readLogs() {
+      return {
+        exitCode: 0,
+        lines: ["2026-12-03T00:00:00Z INFO narin healthy"]
+      };
+    },
+    async restartService() {
+      return { exitCode: 0, output: "restarted" };
+    },
+    async stageDeploy(appId, artifactSha256) {
+      return {
+        exitCode: 0,
+        appId,
+        artifactSha256,
+        stagedPath: `/opt/apps/${appId}/releases/${artifactSha256}`,
+        smokePassed: true,
+        output: "staged"
+      };
+    },
+    async promoteProd(appId, artifactSha256, probeSeconds = 30) {
+      return {
+        exitCode: 0,
+        appId,
+        artifactSha256,
+        swapped: true,
+        outcome: "PROMOTED",
+        activeSha256: artifactSha256,
+        probeSeconds,
+        output: "promoted"
+      };
+    },
+    async rollbackProd(appId) {
+      return {
+        exitCode: 0,
+        appId,
+        activeSha256: null,
+        output: "rolled back"
+      };
+    }
+  };
+}
+
+function makeSocketPath(tempDir: string, label: string): string {
+  return process.platform === "win32"
+    ? `\\\\.\\pipe\\narin-daemon-e2e-${label}-${process.pid}-${crypto.randomUUID()}`
+    : path.join(tempDir, `${label}.sock`);
+}
+
+function httpSocketRequest(
+  socketPath: string,
+  method: string,
+  reqPath: string,
+  options: {
+    readonly headers?: Record<string, string>;
+    readonly body?: string;
+  } = {}
+): Promise<{ readonly status: number; readonly headers: http.IncomingHttpHeaders; readonly body: string }> {
+  return new Promise((resolve, reject) => {
+    const bodyBuf = options.body !== undefined ? Buffer.from(options.body, "utf8") : undefined;
+    const req = http.request(
+      {
+        socketPath,
+        method,
+        path: reqPath,
+        headers: {
+          Host: "127.0.0.1:8443",
+          ...(bodyBuf !== undefined
+            ? {
+                "Content-Type": "application/json; charset=utf-8",
+                "Content-Length": String(bodyBuf.byteLength)
+              }
+            : {}),
+          ...(options.headers ?? {})
+        }
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+        });
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8")
+          });
+        });
+        res.on("error", reject);
+      }
+    );
+    req.on("error", reject);
+    if (bodyBuf !== undefined) {
+      req.write(bodyBuf);
+    }
+    req.end();
+  });
+}
+
+describe("app/daemon full E2E smoke suite", () => {
+  const SOURCE_URL = "https://git.example.org/narin/narin";
+  const ADMIN_TOKEN = "narin-e2e-operator-token";
+  const BRIDGE_TOKEN = "narin-e2e-bridge-token";
+
+  const tempDirs: string[] = [];
+  const activeDaemons: NarinDaemon[] = [];
+
+  afterEach(async () => {
+    while (activeDaemons.length > 0) {
+      const d = activeDaemons.pop()!;
+      if (!d.shutdownHandler.hasCompleted()) {
+        await d.stop("TEST_CLEANUP");
+      }
+    }
+    while (tempDirs.length > 0) {
+      fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces strict downward DAG without any 07-optional-packs-setup-ui specifiers in 06/index.ts or daemon.ts", () => {
+    const slice06IndexPath = path.resolve(import.meta.dirname, "../slices/06-channels-scheduler-hardening/index.ts");
+    const daemonPath = path.resolve(import.meta.dirname, "daemon.ts");
+
+    const indexSrc = fs.readFileSync(slice06IndexPath, "utf8");
+    const daemonSrc = fs.readFileSync(daemonPath, "utf8");
+
+    assert.equal(indexSrc.includes("07-optional-packs-setup-ui"), false);
+    assert.equal(daemonSrc.includes("07-optional-packs-setup-ui"), false);
+  });
+
+  it("boots synchronously through Recovery Gate before HTTP/Discord/Scheduler, serves Tier-0 /status & /source, runs LLM+Evidence Gate, wakes SLEEPING_QUOTA LIMIT 1, expires RECONCILING, writes CLEAN_SHUTDOWN on SIGTERM, and stays under 185 MB RSS", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-daemon-e2e-"));
+    tempDirs.push(tempDir);
+
+    const stateDir = path.join(tempDir, "state");
+    const repoDir = path.join(tempDir, "repo");
+    const dbPath = path.join(stateDir, "state.db");
+    const evidenceDir = path.join(stateDir, "evidence");
+    const cgroupEventsPath = path.join(tempDir, "memory.events");
+    const socketPath = makeSocketPath(tempDir, "http");
+    const nowMs = 1_700_000_000_000;
+    const clock = new TestClock(nowMs);
+
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(evidenceDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "agents"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "playbooks"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "memory", "external"), { recursive: true });
+    fs.writeFileSync(cgroupEventsPath, "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n", "utf8");
+    fs.writeFileSync(
+      path.join(repoDir, "principles.md"),
+      "# Principles\n\n## Core Rules\n\n- Never leak secrets.\n\n## Rolling Precedents\n\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(repoDir, "agents", "worker-e2e.md"),
+      [
+        "---",
+        "id: worker-e2e",
+        "name: Worker E2E",
+        "role: worker",
+        "default_tier: medium",
+        "allowed_tools:",
+        "  - write_evidence_probe",
+        "  - get_status",
+        "triggers:",
+        "  - manual",
+        "enabled: true",
+        "version: 1",
+        "---",
+        "",
+        "E2E worker agent.",
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+
+    // Pre-seed SQLite BEFORE booting daemon to test Boot Crash Recovery Gate.
+    const seedSession = openDbSession({ dbPath, clock });
+    try {
+      runMigrations(seedSession, clock);
+      seedSession.withWriteTx((tx) => {
+        tx.prepare(
+          `INSERT INTO projects (
+             project_id, name, repo_path, default_branch, onboarding_confirmed, status, metadata_json, created_at, updated_at
+           ) VALUES ('proj-e2e', 'E2E Project', ?, 'main', 1, 'ACTIVE', '{}', ?, ?)`
+        ).run(repoDir, nowMs - 10_000, nowMs - 10_000);
+
+        tx.prepare(
+          `INSERT INTO accounts (
+             account_id, label, provider, profile_ref, status, priority, cooldown_until, consecutive_opaque_errors, last_used_at, updated_at
+           ) VALUES
+             ('acct-ready-1', 'Acct 1', 'antigravity', 'p1', 'COOLDOWN', 10, ?, 0, ?, ?),
+             ('acct-cool-2', 'Acct 2', 'antigravity', 'p2', 'COOLDOWN', 20, ?, 0, ?, ?)`
+        ).run(
+          nowMs - 5_000,
+          nowMs - 10_000,
+          nowMs - 10_000,
+          nowMs + 300_000,
+          nowMs - 10_000,
+          nowMs - 10_000
+        );
+
+        // 1a. Pre-seeded local RUNNING task -> Boot Gate must mark CRASHED_UNKNOWN
+        tx.prepare(
+          `INSERT INTO tasks (
+             task_id, project_id, agent_id, source_channel, dedup_fingerprint, task_kind, status, priority,
+             requested_tier, payload_json, created_at, updated_at
+           ) VALUES ('task-boot-local', 'proj-e2e', NULL, ?, 'fp-local', ?, ?, 100, 'fast', '{}', ?, ?)`
+        ).run(SourceChannel.CLI, TaskKind.STANDARD, TaskStatus.RUNNING, nowMs - 5_000, nowMs - 5_000);
+        tx.prepare(
+          `INSERT INTO executions (
+             exec_id, task_id, agent_id, account_id, execution_kind, step, idempotency_key, status, started_at
+           ) VALUES ('exec-boot-local', 'task-boot-local', NULL, NULL, ?, 1, 'exec-boot-local:1', ?, ?)`
+        ).run(ExecutionKind.LOCAL_TURN, ExecutionStatus.RUNNING, nowMs - 5_000);
+
+        // 1b. Pre-seeded remote RUNNING task -> Boot Gate must mark RECONCILING
+        tx.prepare(
+          `INSERT INTO tasks (
+             task_id, project_id, agent_id, source_channel, dedup_fingerprint, task_kind, status, priority,
+             requested_tier, payload_json, created_at, updated_at
+           ) VALUES ('task-boot-remote', 'proj-e2e', NULL, ?, 'fp-remote', ?, ?, 100, 'medium', '{}', ?, ?)`
+        ).run(SourceChannel.HTTP, TaskKind.STANDARD, TaskStatus.RUNNING, nowMs - 4_000, nowMs - 4_000);
+        tx.prepare(
+          `INSERT INTO executions (
+             exec_id, task_id, agent_id, account_id, execution_kind, step, idempotency_key, status, started_at
+           ) VALUES ('exec-boot-remote', 'task-boot-remote', NULL, 'acct-ready-1', ?, 1, 'exec-boot-remote:1', ?, ?)`
+        ).run(ExecutionKind.REMOTE_ANTIGRAVITY, ExecutionStatus.RUNNING, nowMs - 4_000);
+
+        // 1c. Pre-seeded RECONCILING task for deadline expiry check (#5)
+        tx.prepare(
+          `INSERT INTO tasks (
+             task_id, project_id, agent_id, source_channel, dedup_fingerprint, task_kind, status, priority,
+             requested_tier, reconcile_deadline_ms, payload_json, created_at, updated_at
+           ) VALUES ('task-reconcile-expire', 'proj-e2e', NULL, ?, 'fp-exp', ?, ?, 100, 'medium', ?, '{}', ?, ?)`
+        ).run(SourceChannel.HTTP, TaskKind.STANDARD, TaskStatus.RECONCILING, nowMs + 10_000, nowMs - 3_000, nowMs - 3_000);
+
+        // 1d. Two pre-seeded SLEEPING_QUOTA tasks for LIMIT 1 wakeup check (#4)
+        tx.prepare(
+          `INSERT INTO tasks (
+             task_id, project_id, agent_id, source_channel, dedup_fingerprint, task_kind, status, priority,
+             requested_tier, payload_json, created_at, updated_at
+           ) VALUES
+             ('task-sleep-1', 'proj-e2e', NULL, ?, 'fp-s1', ?, ?, 10, 'medium', '{}', ?, ?),
+             ('task-sleep-2', 'proj-e2e', NULL, ?, 'fp-s2', ?, ?, 50, 'medium', '{}', ?, ?)`
+        ).run(
+          SourceChannel.HTTP,
+          TaskKind.STANDARD,
+          TaskStatus.SLEEPING_QUOTA,
+          nowMs - 2_000,
+          nowMs - 2_000,
+          SourceChannel.HTTP,
+          TaskKind.STANDARD,
+          TaskStatus.SLEEPING_QUOTA,
+          nowMs - 1_000,
+          nowMs - 1_000
+        );
+      });
+    } finally {
+      seedSession.close();
+    }
+
+    const llmCalls: LlmCompletionRequest[] = [];
+    const llmTransport: LlmTransportPort = {
+      async completeTurn(request) {
+        llmCalls.push(request);
+        return {
+          raw_text: "Evidence probe executed successfully.",
+          parsed_json: null,
+          tool_calls: [
+            {
+              call_id: "call-evidence-1",
+              name: "write_evidence_probe",
+              arguments: { message: "e2e-512-byte-evidence-ok" }
+            }
+          ],
+          input_tokens: 45,
+          output_tokens: 19,
+          finish_reason: "tool_calls"
+        };
+      }
+    };
+
+    const discordHarness = createFakeDiscordHarness();
+    const hostOps = createHealthyHostOpsMock();
+    const logger = createRedactingLogger({
+      minLevel: "error",
+      clock,
+      writeLine: () => {}
+    });
+
+    let bootCheckRanBeforeListeners = false;
+    let listenerSocketNotOpenDuringBootGate = false;
+
+    const daemon = await startNarinDaemon({
+      clock,
+      logger,
+      listenSocketPath: socketPath,
+      hostOps,
+      llmTransport,
+      discordToken: "Bot fake-discord-token-e2e",
+      discordClientFactory: discordHarness.factory,
+      cgroupEventsPath,
+      statfsFn: () => ({ bavail: 80, blocks: 100 }),
+      unrefTimers: true,
+      drainGraceMs: 1_000,
+      defaultProjectId: "proj-e2e",
+      defaultAgentId: "worker-e2e",
+      loadOptionalPacks: () => {
+        const probePack: ToolPackPort = {
+          packId: "ops_deploy",
+          tools: () => [
+            {
+              name: "write_evidence_probe",
+              description: "Writes a 512-byte offset-0 evidence log for the active execution",
+              inputSchema: z.object({ message: z.string().min(1) }),
+              outputSchema: z.object({ evidence_path: z.string().min(1) }),
+              mutating: false,
+              allowedWhenTainted: true,
+              async execute(ctx, rawInput) {
+                const input = rawInput as { readonly message: string };
+                const writer = daemon.evidenceStore.openWriter(ctx.execId, "echo e2e-evidence");
+                writer.write(`${input.message}\n`);
+                writer.finalize(0);
+                return { evidence_path: writer.filePath };
+              }
+            }
+          ]
+        };
+        return [probePack];
+      },
+      onBeforeStartListeners: async ({ session, bootRecovery, cronScheduler, discordAdapter }) => {
+        // 1. Assert Boot Recovery Gate converted pre-seeded tasks BEFORE listeners started.
+        assert.equal(cronScheduler.isRunning(), false);
+        assert.equal(discordAdapter.isConnected(), false);
+        assert.ok(bootRecovery.recoveredCount >= 2);
+
+        const rows = session.withReadTx((tx) =>
+          tx
+            .prepare("SELECT task_id, status, reconcile_deadline_ms FROM tasks WHERE task_id IN ('task-boot-local', 'task-boot-remote')")
+            .all()
+        ) as Array<{ readonly task_id: string; readonly status: string; readonly reconcile_deadline_ms: number | null }>;
+
+        const localRow = rows.find((r) => r.task_id === "task-boot-local");
+        const remoteRow = rows.find((r) => r.task_id === "task-boot-remote");
+        assert.equal(localRow?.status, TaskStatus.CRASHED_UNKNOWN);
+        assert.equal(remoteRow?.status, TaskStatus.RECONCILING);
+        assert.ok(remoteRow?.reconcile_deadline_ms !== null && remoteRow.reconcile_deadline_ms > nowMs);
+
+        // Confirm HTTP listener socket is NOT yet accepting traffic.
+        await assert.rejects(() => httpSocketRequest(socketPath, "GET", "/health"));
+        listenerSocketNotOpenDuringBootGate = true;
+        bootCheckRanBeforeListeners = true;
+      },
+      config: {
+        stateDir,
+        repoDir,
+        dbPath,
+        evidenceDir,
+        http: {
+          host: "127.0.0.1",
+          port: 8443,
+          tls: { enabled: false }
+        },
+        mcp: {
+          inbound: { enabled: true },
+          sourceUrl: SOURCE_URL,
+          tokens: [
+            {
+              id: "op-admin",
+              tokenSha256: hashBearerTokenSha256(ADMIN_TOKEN),
+              scopes: ["operator_admin", "read_only"]
+            },
+            {
+              id: "ws-worker",
+              tokenSha256: hashBearerTokenSha256(BRIDGE_TOKEN),
+              scopes: ["bridge_worker"]
+            }
+          ]
+        },
+        channels: {
+          discord: {
+            enabled: true,
+            allowedUserIds: ["user-e2e-1"]
+          },
+          http: { enabled: true },
+          cli: { enabled: true }
+        },
+        llm: {
+          tierHourlyTokenLimits: { fast: 50_000, medium: 100_000, heavy: 200_000 },
+          globalHourlyTokenLimit: 300_000,
+          tiers: {
+            fast: { provider: "openai", model: "gpt-4o-mini", secretRef: "OPENAI_API_KEY" },
+            medium: { provider: "openai", model: "gpt-4o", secretRef: "OPENAI_API_KEY" },
+            heavy: { provider: "anthropic", model: "claude-opus", secretRef: "ANTHROPIC_API_KEY" }
+          }
+        },
+        schedules: {
+          timezone: "UTC",
+          quotaWakeupIntervalMs: 30_000
+        }
+      }
+    });
+    activeDaemons.push(daemon);
+
+    assert.equal(bootCheckRanBeforeListeners, true);
+    assert.equal(listenerSocketNotOpenDuringBootGate, true);
+    assert.equal(daemon.cronScheduler.isRunning(), true);
+    assert.equal(daemon.discordAdapter.isConnected(), true);
+
+    // 2. Verify Tier-0 /status (0 LLM tokens) via HTTP API & Discord slash command.
+    const statusRes = await httpSocketRequest(socketPath, "POST", "/api/commands", {
+      headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+      body: JSON.stringify({ command: "status", args: [] })
+    });
+    assert.equal(statusRes.status, 200);
+    const statusBody = JSON.parse(statusRes.body) as { readonly ok: boolean; readonly command: string; readonly summary: string };
+    assert.equal(statusBody.ok, true);
+    assert.equal(statusBody.command, "status");
+    assert.match(statusBody.summary, /total=/);
+
+    const discordReplies: string[] = [];
+    await discordHarness.emitInteraction({
+      type: InteractionTypes.APPLICATION_COMMAND,
+      user: { id: "user-e2e-1", bot: false },
+      data: { name: "status" },
+      async reply(opts) {
+        discordReplies.push(opts.content);
+      }
+    });
+    assert.equal(discordReplies.length, 1);
+    assert.match(discordReplies[0]!, /total=/);
+    assert.equal(llmCalls.length, 0);
+
+    // 3. Verify single-turn LLM + 512-byte Evidence Gate -> COMPLETED.
+    const runRes = await httpSocketRequest(socketPath, "POST", "/api/commands", {
+      headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+      body: JSON.stringify({
+        command: "run",
+        args: ["execute", "evidence", "verification"],
+        project_id: "proj-e2e"
+      })
+    });
+    assert.equal(runRes.status, 200);
+    const runBody = JSON.parse(runRes.body) as { readonly ok: boolean; readonly summary: string };
+    assert.equal(runBody.ok, true);
+    assert.equal(llmCalls.length, 1);
+    assert.match(runBody.summary, /\[COMPLETED\]/);
+
+    const completedExec = daemon.session.withReadTx((tx) =>
+      tx
+        .prepare(
+          `SELECT e.exec_id, e.evidence_path, t.status AS task_status
+           FROM executions e
+           JOIN tasks t ON t.task_id = e.task_id
+           WHERE t.status = 'COMPLETED'
+           ORDER BY e.started_at DESC
+           LIMIT 1`
+        )
+        .get()
+    ) as { readonly exec_id: string; readonly evidence_path: string; readonly task_status: string } | undefined;
+
+    assert.ok(completedExec, "Expected a COMPLETED task with execution record");
+    assert.equal(completedExec.task_status, TaskStatus.COMPLETED);
+    assert.ok(completedExec.evidence_path.endsWith(".log"));
+    const verifiedHeader = daemon.evidenceStore.verifyEvidenceHeader(completedExec.evidence_path);
+    assert.equal(verifiedHeader.exitCode, 0);
+    assert.ok(verifiedHeader.byteSize > 512);
+
+    // 4. Verify SLEEPING_QUOTA LIMIT 1 wakeup tick.
+    await daemon.cronScheduler.runJobNow("quota_wakeup_tick");
+    const sleepRows = daemon.session.withReadTx((tx) =>
+      tx
+        .prepare("SELECT task_id, status, status_reason, quota_retry_count FROM tasks WHERE task_id IN ('task-sleep-1', 'task-sleep-2') ORDER BY task_id ASC")
+        .all()
+    ) as Array<{
+      readonly task_id: string;
+      readonly status: string;
+      readonly status_reason: string | null;
+      readonly quota_retry_count: number;
+    }>;
+
+    assert.equal(sleepRows[0]?.task_id, "task-sleep-1");
+    assert.equal(sleepRows[0]?.status, TaskStatus.QUEUED);
+    assert.equal(sleepRows[0]?.status_reason, "QUOTA_SINGLE_SLOT_WAKEUP");
+    assert.equal(sleepRows[0]?.quota_retry_count, 1);
+    assert.equal(sleepRows[1]?.task_id, "task-sleep-2");
+    assert.equal(sleepRows[1]?.status, TaskStatus.SLEEPING_QUOTA);
+
+    // 5. Verify reconcile_deadline_ms expiry -> QUARANTINED_MANUAL.
+    clock.advanceBy(20_000);
+    const sweepStatus = await daemon.cronScheduler.runJobNow("reconcile_deadline_sweep");
+    assert.equal(sweepStatus, "ANOMALY");
+    const expiredRow = daemon.session.withReadTx((tx) =>
+      tx
+        .prepare("SELECT status, status_reason, reconcile_deadline_ms FROM tasks WHERE task_id = 'task-reconcile-expire'")
+        .get()
+    ) as { readonly status: string; readonly status_reason: string | null; readonly reconcile_deadline_ms: number | null } | undefined;
+    assert.equal(expiredRow?.status, TaskStatus.QUARANTINED_MANUAL);
+    assert.equal(expiredRow?.status_reason, "RECONCILE_DEADLINE_EXPIRED");
+    assert.equal(expiredRow?.reconcile_deadline_ms, nowMs + 10_000);
+
+    // 6. Verify GET /source returns HTTP 200 with AGPL-3.0 Corresponding Source URL.
+    const sourceRes = await httpSocketRequest(socketPath, "GET", "/source");
+    assert.equal(sourceRes.status, 200);
+    assert.equal(sourceRes.headers["link"], `<${SOURCE_URL}>; rel="source"`);
+    const sourceBody = JSON.parse(sourceRes.body) as {
+      readonly license: string;
+      readonly source_url: string;
+      readonly corresponding_source_offer: string;
+    };
+    assert.equal(sourceBody.license, "AGPL-3.0");
+    assert.equal(sourceBody.source_url, SOURCE_URL);
+    assert.match(sourceBody.corresponding_source_offer, /AGPL-3\.0/);
+    assert.ok(daemon.discordAdapter.getAboutText().includes(SOURCE_URL));
+
+    // 8. Assert RSS stays below 185 MB.
+    const rssBytes = process.memoryUsage().rss;
+    assert.ok(rssBytes < 185 * 1024 * 1024, `Expected RSS < 185 MiB, got ${(rssBytes / (1024 * 1024)).toFixed(2)} MiB`);
+
+    // 7. Verify SIGTERM / shutdown writes CLEAN_SHUTDOWN.
+    process.emit("SIGTERM", "SIGTERM");
+    for (let i = 0; i < 100 && !daemon.shutdownHandler.hasCompleted(); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(daemon.shutdownHandler.hasCompleted(), true);
+    assert.equal(daemon.cronScheduler.isRunning(), false);
+    assert.equal(daemon.discordAdapter.isConnected(), false);
+
+    const cleanShutdownPath = path.join(stateDir, "CLEAN_SHUTDOWN");
+    assert.equal(fs.existsSync(cleanShutdownPath), true);
+    const cleanPayload = JSON.parse(fs.readFileSync(cleanShutdownPath, "utf8")) as { readonly signal: string | null };
+    assert.equal(cleanPayload.signal, "SIGTERM");
+  });
+
+  it("drains staged outbox notices through ChannelAdapterRegistry, binds WorkerBridgePort to OutboundBridge, and reloads agents on SIGHUP", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-daemon-reload-e2e-"));
+    tempDirs.push(tempDir);
+
+    const stateDir = path.join(tempDir, "state");
+    const repoDir = path.join(tempDir, "repo");
+    const dbPath = path.join(stateDir, "state.db");
+    const evidenceDir = path.join(stateDir, "evidence");
+    const socketPath = makeSocketPath(tempDir, "reload");
+    const configPath = path.join(tempDir, "narin.yaml");
+    const clock = new TestClock(1_700_000_100_000);
+
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(evidenceDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "agents"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "playbooks"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "memory", "external"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, "principles.md"),
+      "# Principles\n\n## Core Rules\n\n- Keep config safe.\n\n## Rolling Precedents\n\n",
+      "utf8"
+    );
+
+    const yamlConfig = [
+      `stateDir: ${JSON.stringify(stateDir)}`,
+      `repoDir: ${JSON.stringify(repoDir)}`,
+      `dbPath: ${JSON.stringify(dbPath)}`,
+      `evidenceDir: ${JSON.stringify(evidenceDir)}`,
+      "http:",
+      "  host: 127.0.0.1",
+      "  port: 8443",
+      "  tls:",
+      "    enabled: false",
+      "mcp:",
+      "  inbound:",
+      "    enabled: true",
+      `  sourceUrl: ${JSON.stringify(SOURCE_URL)}`,
+      "  tokens:",
+      "    - id: admin-1",
+      `      tokenSha256: ${JSON.stringify(hashBearerTokenSha256(ADMIN_TOKEN))}`,
+      "      scopes: [operator_admin, read_only]",
+      "channels:",
+      "  discord:",
+      "    enabled: true",
+      "    alertChannelId: chan-ops-1",
+      "    allowedUserIds: [user-e2e-1]",
+      "  http:",
+      "    enabled: true",
+      "  cli:",
+      "    enabled: true",
+      "llm:",
+      "  tierHourlyTokenLimits:",
+      "    fast: 50000",
+      "    medium: 100000",
+      "    heavy: 200000",
+      "  globalHourlyTokenLimit: 300000",
+      "  tiers:",
+      "    fast:",
+      "      provider: openai",
+      "      model: gpt-4o-mini",
+      "      secretRef: OPENAI_API_KEY",
+      "    medium:",
+      "      provider: openai",
+      "      model: gpt-4o",
+      "      secretRef: OPENAI_API_KEY",
+      "    heavy:",
+      "      provider: anthropic",
+      "      model: claude-opus",
+      "      secretRef: ANTHROPIC_API_KEY",
+      ""
+    ].join("\n");
+    fs.writeFileSync(configPath, yamlConfig, "utf8");
+
+    const discordHarness = createFakeDiscordHarness();
+    const daemon = await startNarinDaemon({
+      configPath,
+      clock,
+      logger: createRedactingLogger({ minLevel: "error", clock, writeLine: () => {} }),
+      listenSocketPath: socketPath,
+      hostOps: createHealthyHostOpsMock(),
+      discordToken: "Bot fake-discord-token-e2e",
+      discordClientFactory: discordHarness.factory,
+      statfsFn: () => ({ bavail: 80, blocks: 100 }),
+      unrefTimers: true,
+      drainGraceMs: 500
+    });
+    activeDaemons.push(daemon);
+
+    // Late-bound WorkerBridgePort delegates cleanly to OutboundBridge.
+    assert.equal(daemon.workerBridge.isWorkerConnected(), false);
+    assert.equal(daemon.workerBridge.isWorkerConnected(), daemon.outboundBridge.isWorkerConnected());
+
+    // Stage a pending discord_notice in OutboxDispatcher and drain via ChannelAdapterRegistry.
+    const staged = daemon.outboxDispatcher.stageNoticeOutbox({
+      effectKind: "discord_notice",
+      targetChannel: "discord:chan-ops-1",
+      payload: {
+        severity: "WARN",
+        title: "Outbox Drain Test",
+        body: "Verifying ChannelAdapterRegistry drain"
+      }
+    });
+    const drained = await daemon.drainOutboxNotices();
+    assert.equal(drained, 1);
+    assert.equal(discordHarness.sentMessages.length, 1);
+    assert.equal(discordHarness.sentMessages[0]?.channelID, "chan-ops-1");
+    assert.match(discordHarness.sentMessages[0]?.content ?? "", /Outbox Drain Test/);
+    const outboxRow = daemon.outboxDispatcher.getById(staged.outboxId);
+    assert.equal(outboxRow?.status, "ACKED");
+
+    // Add a new agent file and verify SIGHUP / reload() syncs it safely; invalid YAML reload does not crash.
+    fs.writeFileSync(
+      path.join(repoDir, "agents", "liaison-e2e.md"),
+      [
+        "---",
+        "id: liaison-e2e",
+        "name: Liaison E2E",
+        "role: liaison",
+        "default_tier: fast",
+        "allowed_tools:",
+        "  - get_status",
+        "triggers:",
+        "  - mention",
+        "enabled: true",
+        "version: 1",
+        "---",
+        "",
+        "Liaison agent.",
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+
+    const reloadRes = await daemon.reload();
+    assert.equal(reloadRes.configReloaded, true);
+    assert.ok(reloadRes.configSync.syncedAgents.includes("liaison-e2e"));
+    assert.equal(daemon.configSync.getAgent("liaison-e2e")?.status, "active");
+
+    // Corrupt configPath on disk and trigger SIGHUP; daemon must log error and stay healthy.
+    fs.writeFileSync(configPath, "invalid: [unterminated", "utf8");
+    process.emit("SIGHUP", "SIGHUP");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const sourceRes = await httpSocketRequest(socketPath, "GET", "/source");
+    assert.equal(sourceRes.status, 200);
+  });
+});
