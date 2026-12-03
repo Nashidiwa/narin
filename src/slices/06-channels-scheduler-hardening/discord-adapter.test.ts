@@ -481,6 +481,42 @@ describe("06/discord-adapter", () => {
     assert.equal(fake.sentMessages[2]?.content.includes("super_secret_token_value_12345"), false);
     assert.equal(outbox.getByIdempotencyKey("crit:1")?.status, "ACKED");
 
+    // Pre-existing PENDING row lost to another racing claim returns discord:in_flight without sending
+    session.withWriteTx((wtx) => {
+      wtx
+        .prepare(
+          `INSERT INTO outbox_effects (
+             outbox_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, created_at, updated_at
+           ) VALUES ('ob-race-1', 't1', 1, 'race:1', 'discord_notice', 'discord:ops-chan', '{}', 'PENDING', ?, ?)`
+        )
+        .run(clock.nowMs(), clock.nowMs());
+    });
+    const racingAdapter = createDiscordAdapter({
+      config: {
+        enabled: true,
+        alertChannelId: "ops-chan",
+        allowedUserIds: ["user-1"]
+      },
+      token: "test-token",
+      session,
+      outbox: {
+        ...outbox,
+        claimPendingOutbox: () => false
+      },
+      clock,
+      clientFactory: () => fake.client
+    });
+    await racingAdapter.start();
+    const rRace = await racingAdapter.sendNotice({
+      severity: "WARN",
+      title: "Race test",
+      body: "Should not duplicate send",
+      idempotency_key: "race:1"
+    });
+    assert.equal(rRace.remoteRef, "discord:in_flight");
+    assert.equal(fake.sentMessages.length, 3);
+    await racingAdapter.stop();
+
     await adapter.stop();
   });
 

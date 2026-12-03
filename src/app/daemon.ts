@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import http from "node:http";
-import https from "node:https";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import yaml from "yaml";
@@ -23,13 +22,12 @@ import {
   type BridgeQuotaEvent,
   type ChannelAdapterRegistry,
   type Clock,
+  type DashboardTelemetryEvent,
   type DashboardUiPort,
   type DbSession,
   type ExecutionSlotLockPort,
   type HostOpsShimPort,
   type InboundChannelCommand,
-  type LlmCompletionRequest,
-  type LlmCompletionResult,
   type LlmTransportPort,
   type Logger,
   type NarinConfig,
@@ -89,14 +87,17 @@ import {
   type ReconcileMemoryResult
 } from "../slices/03-governance-and-memory/index.ts";
 import {
+  AuditorVerdictSchema,
   EscalateTurnInputSchema,
   createAntigravityDispatchTool,
   createAuditorService,
   createCouncilArbiter,
+  createHttpLlmTransport,
   createHybridRouter,
   createLlmClient,
   createToolRegistry,
   createTurnRunner,
+  wrapUntrustedExternalContent,
   type AuditorEvaluatorFn,
   type AuditorService,
   type CouncilArbiter,
@@ -146,6 +147,15 @@ const PendingNoticeRowSchema = z.object({
   effect_kind: z.enum(["discord_notice", "http_callback"]),
   target_channel: z.string().min(1),
   payload_json: z.string()
+});
+
+const PendingApprovedActionRowSchema = z.object({
+  outbox_id: z.string().min(1),
+  idempotency_key: z.string().min(1),
+  effect_kind: z.enum(["github_external_pr", "narin_ops_action"]),
+  payload_json: z.string(),
+  status: z.string(),
+  external_ack_at: z.number().int().nullable()
 });
 
 export type OptionalPacksLoaderContext = {
@@ -322,17 +332,6 @@ function resolveInitialConfig(options: StartNarinDaemonOptions, env: Readonly<Re
   return readAndParseConfigFile(configPath);
 }
 
-function createUnavailableLlmTransport(): LlmTransportPort {
-  return {
-    async completeTurn(_request: LlmCompletionRequest, _signal: AbortSignal): Promise<LlmCompletionResult> {
-      throw new ConfigError(
-        "LlmTransportPort is not configured; inject llmTransport in startNarinDaemon options or enable a provider adapter",
-        { code: "LLM_TRANSPORT_UNAVAILABLE" }
-      );
-    }
-  };
-}
-
 function createLateBoundWorkerBridge(): LateBoundWorkerBridge {
   let target: WorkerBridgePort | null = null;
 
@@ -413,8 +412,31 @@ function registerCoreBuiltinTools(params: {
     outputSchema: SearchMemoryOutputSchema,
     mutating: false,
     allowedWhenTainted: true,
-    async execute(_ctx: ToolExecutionContext, input) {
-      return memorySearch.search(input);
+    async execute(ctx: ToolExecutionContext, input) {
+      const res = memorySearch.search(input);
+      if (!res.results.some((hit) => hit.tainted)) {
+        return res;
+      }
+      const latchedAtMs = clock.nowMs();
+      if (ctx.taskId.trim().length > 0) {
+        session.withWriteTx((wtx) => {
+          wtx
+            .prepare("UPDATE tasks SET tainted_context = 1, updated_at = ? WHERE task_id = ? AND tainted_context = 0")
+            .run(latchedAtMs, ctx.taskId);
+        });
+      }
+      return {
+        ...res,
+        results: res.results.map((hit) =>
+          hit.tainted
+            ? {
+                ...hit,
+                title: wrapUntrustedExternalContent(`memory:${hit.path}`, hit.title),
+                snippet: wrapUntrustedExternalContent(`memory:${hit.path}`, hit.snippet)
+              }
+            : hit
+        )
+      };
     }
   });
 
@@ -525,51 +547,43 @@ function createSocketHttpHealthProbe(listenSocketPath: string, getPort: () => nu
     });
 }
 
-function createTcpHealthProbe(config: NarinConfig, getPort: () => number): () => Promise<HttpHealthCheckResult> {
-  return () =>
-    new Promise<HttpHealthCheckResult>((resolve) => {
-      const host = config.http.host === "0.0.0.0" ? "127.0.0.1" : config.http.host === "::" ? "::1" : config.http.host;
-      const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-      const scheme = config.http.tls.enabled ? "https" : "http";
-      const port = getPort();
-      const url = `${scheme}://${formattedHost}:${port}/health`;
-      const ca = config.http.tls.enabled && config.http.tls.caPath ? fs.readFileSync(config.http.tls.caPath) : undefined;
-      const transport = config.http.tls.enabled ? https : http;
-
-      const req = transport.request(
-        {
-          hostname: host,
-          port,
-          method: "GET",
-          path: "/health",
-          timeout: 5_000,
-          ...(ca !== undefined ? { ca } : {}),
-          ...(config.http.tls.enabled ? { rejectUnauthorized: true } : {})
-        },
-        (res) => {
-          res.resume();
-          const code = res.statusCode ?? null;
-          resolve({
-            ok: code !== null && code >= 200 && code < 300,
-            statusCode: code,
-            url
-          });
-        }
-      );
-
-      req.on("timeout", () => {
-        req.destroy(new Error("HTTP health probe timed out"));
+function createInProcessHealthProbe(
+  config: NarinConfig,
+  getPort: () => number,
+  session: DbSession
+): () => Promise<HttpHealthCheckResult> {
+  return async () => {
+    const host = config.http.host === "0.0.0.0" ? "127.0.0.1" : config.http.host === "::" ? "::1" : config.http.host;
+    const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    const scheme = config.http.tls.enabled ? "https" : "http";
+    const port = getPort();
+    const url = `${scheme}://${formattedHost}:${port}/health`;
+    if (port <= 0) {
+      return {
+        ok: false,
+        statusCode: null,
+        url,
+        error: "HTTP server port is not bound"
+      };
+    }
+    try {
+      session.withReadTx((tx) => {
+        tx.prepare("SELECT 1").get();
       });
-      req.on("error", (err) => {
-        resolve({
-          ok: false,
-          statusCode: null,
-          url,
-          error: err.message
-        });
-      });
-      req.end();
-    });
+      return {
+        ok: true,
+        statusCode: 200,
+        url
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        statusCode: 503,
+        url,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  };
 }
 
 function resolveDefaultActiveAgentId(configSync: ConfigSyncService): string | undefined {
@@ -613,6 +627,19 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
 
   // Slice 01: Storage & Telemetry
   const session = openDbSession({ dbPath: config.dbPath, clock, logger });
+  const teardownSteps: Array<{ readonly label: string; readonly run: () => void | Promise<void> }> = [];
+  const runTeardownSteps = async (context: string): Promise<void> => {
+    for (const step of [...teardownSteps].reverse()) {
+      try {
+        await step.run();
+      } catch (cleanupErr) {
+        logger.warn(`Teardown step failed during ${context}`, {
+          step: step.label,
+          error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+        });
+      }
+    }
+  };
   try {
     runMigrations(session, clock);
 
@@ -718,18 +745,39 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
         logger
       });
 
+    // Scrub CREDENTIALS_DIRECTORY from process.env once OpsShimClient has cached ops_ipc_token in RAM.
+    if (options.env === undefined) {
+      delete process.env["CREDENTIALS_DIRECTORY"];
+    }
+
     // Slice 04: LLM Gateway, ToolRegistry, Router, Council, Auditor, TurnRunner
     // Late-bind WorkerBridgePort (04 <- 05) preserving zero 04 -> 05 import.
     const lateBridge = createLateBoundWorkerBridge();
-    const safeEgressClient = createSafeEgressClient();
+    let httpApiRef: HttpApiServer | null = null;
+    const safeEgressClient = createSafeEgressClient({
+      daemonHttpHost: () => config.http.host,
+      daemonHttpPort: () => (httpApiRef ? httpApiRef.getPort() : config.http.port)
+    });
 
     const llmClient = createLlmClient({
-      transport: options.llmTransport ?? createUnavailableLlmTransport(),
+      transport:
+        options.llmTransport ??
+        createHttpLlmTransport({
+          config: config.llm,
+          egressClient: safeEgressClient,
+          env,
+          clock,
+          logger
+        }),
       budgetBreaker,
       clock,
       logger
     });
     const toolRegistry = createToolRegistry({ logger });
+    teardownSteps.push({
+      label: "toolRegistry",
+      run: () => toolRegistry.dispose()
+    });
     registerCoreBuiltinTools({
       toolRegistry,
       session,
@@ -764,8 +812,9 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     ) {
       const slice07 = await import("../slices/07-optional-packs-setup-ui/index.ts");
       if (config.packs.web.enabled) {
+        const { createWebPack } = await slice07.loadWebPackModule();
         toolRegistry.registerPack(
-          slice07.createWebPack({
+          createWebPack({
             config: config.packs.web,
             session,
             clock,
@@ -776,8 +825,9 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
         );
       }
       if (config.packs.github.enabled) {
+        const { createGitHubPack } = await slice07.loadGitHubPackModule();
         toolRegistry.registerPack(
-          slice07.createGitHubPack({
+          createGitHubPack({
             config: config.packs.github,
             session,
             clock,
@@ -788,8 +838,9 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
         );
       }
       if (config.packs.ops_deploy.enabled) {
+        const { createOpsDeployPack } = await slice07.loadOpsDeployPackModule();
         toolRegistry.registerPack(
-          slice07.createOpsDeployPack({
+          createOpsDeployPack({
             session,
             hostOps,
             evidenceStore,
@@ -810,7 +861,11 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       clock,
       logger,
       sourceUrl: config.mcp.sourceUrl,
-      appVersion
+      appVersion,
+      externalPrRateLimits: {
+        maxPerHour: config.packs.github.bot_account.max_external_prs_per_hour,
+        maxPerDay: config.packs.github.bot_account.max_external_prs_per_day
+      }
     });
     const councilArbiter = createCouncilArbiter({
       session,
@@ -819,11 +874,44 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       precedentGovernance,
       ...(options.councilRunSpeakerRound ? { runSpeakerRound: options.councilRunSpeakerRound } : {})
     });
+    const hasMediumApiKey = Boolean(env[config.llm.tiers.medium.secretRef]?.trim());
+    const effectiveAuditorEvaluate: AuditorEvaluatorFn | undefined =
+      options.auditorEvaluate ??
+      (options.llmTransport === undefined && hasMediumApiKey
+        ? async (ctx) => {
+            const out = await llmClient.completeTurn({
+              request: {
+                tier: "medium",
+                system_prompt:
+                  "You are Narin Exception-Only Auditor. Return JSON matching { severity: 'NONE' | 'WARN_DEGRADED' | 'VETO_BLOCKING', reason: string, conflict_detected: boolean, veto_scope?: string }.",
+                user_prompt: JSON.stringify({
+                  taskId: ctx.taskId,
+                  execId: ctx.execId,
+                  taskKind: ctx.taskKind,
+                  conflictDetected: ctx.conflictDetected,
+                  summary: ctx.summary
+                }),
+                tools: [],
+                max_tokens: 512,
+                response_schema: AuditorVerdictSchema,
+                privacy_tier: config.llm.privacyPolicy?.defaultPrivacyTier ?? "zdr_strict",
+                tainted_context: true,
+                idempotency_key: `auditor:${ctx.execId}`
+              },
+              nowMs: clock.nowMs()
+            });
+            const parsed = AuditorVerdictSchema.safeParse(out.parsed_json);
+            if (!parsed.success) {
+              throw new ValidationError(`Invalid default auditor verdict: ${parsed.error.message}`);
+            }
+            return parsed.data;
+          }
+        : undefined);
     const auditorService = createAuditorService({
       session,
       clock,
       logger,
-      ...(options.auditorEvaluate ? { evaluate: options.auditorEvaluate } : {})
+      ...(effectiveAuditorEvaluate ? { evaluate: effectiveAuditorEvaluate } : {})
     });
     const turnRunner = createTurnRunner({
       session,
@@ -834,8 +922,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       workerBridge: lateBridge.port,
       councilArbiter,
       ...(options.councilRunSpeakerRound ? { councilRunSpeakerRound: options.councilRunSpeakerRound } : {}),
-      auditorService,
-      ...(options.auditorEvaluate ? { auditorEvaluate: options.auditorEvaluate } : {}),
+      ...(effectiveAuditorEvaluate ? { auditorService, auditorEvaluate: effectiveAuditorEvaluate } : {}),
       executionSlotLock,
       clock,
       logger,
@@ -871,6 +958,10 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
         version: appVersion
       }
     });
+    teardownSteps.push({
+      label: "inboundMcp",
+      run: () => inboundMcp.close()
+    });
 
     const tokenVerifier = createBearerTokenVerifier(config.mcp.tokens);
     const verifyUpgradeToken: BridgeAuthVerifier = (authorizationHeader) => {
@@ -889,6 +980,10 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       reconcileDeadlineMs: config.reconcileDeadlineMs,
       clock,
       logger
+    });
+    teardownSteps.push({
+      label: "outboundBridge",
+      run: () => outboundBridge.close()
     });
 
     // Bind Slice 05 OutboundBridge to Slice 04 WorkerBridgePort.
@@ -911,7 +1006,8 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       });
     } else if (config.ui.dashboard.enabled) {
       const slice07 = await import("../slices/07-optional-packs-setup-ui/index.ts");
-      dashboardUi = slice07.createDashboardUi({
+      const { createDashboardUi } = await slice07.loadDashboardUiModule();
+      dashboardUi = createDashboardUi({
         enabled: true,
         config,
         session,
@@ -925,10 +1021,71 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
         logger
       });
     }
+    if (dashboardUi) {
+      teardownSteps.push({
+        label: "dashboardUi",
+        run: () => dashboardUi?.dispose()
+      });
+    }
+
+    const emitDashboardTelemetry = (
+      type: DashboardTelemetryEvent["type"],
+      payload: Record<string, unknown>,
+      emittedAtMs = clock.nowMs()
+    ): void => {
+      if (!dashboardUi || !dashboardUi.enabled) {
+        return;
+      }
+      try {
+        dashboardUi.publishTelemetryEvent({ type, payload, emittedAtMs });
+      } catch (telemetryErr) {
+        logger.warn("Dashboard telemetry publish failed", {
+          type,
+          error: telemetryErr instanceof Error ? telemetryErr.message : String(telemetryErr)
+        });
+      }
+    };
+
+    const unsubBridgeComplete = outboundBridge.onComplete((event) => {
+      emitDashboardTelemetry(
+        "task_state",
+        {
+          event: "bridge_complete",
+          job_id: event.job_id,
+          exec_id: event.exec_id,
+          account_id: event.account_id,
+          status: event.status,
+          exit_code: event.exit_code
+        },
+        event.finished_at_ms
+      );
+    });
+    const unsubBridgeQuota = outboundBridge.onQuotaExhausted((event) => {
+      emitDashboardTelemetry(
+        "quota_pool",
+        {
+          event: "bridge_quota_exhausted",
+          job_id: event.job_id,
+          exec_id: event.exec_id,
+          account_id: event.account_id,
+          retry_after_ms: event.retry_after_ms,
+          opaque_error: event.opaque_error
+        },
+        event.occurred_at_ms
+      );
+    });
+    teardownSteps.push({
+      label: "telemetryUnsubscribers",
+      run: () => {
+        unsubBridgeComplete();
+        unsubBridgeQuota();
+      }
+    });
 
     // Slice 06: Channels, HTTP API, Registry, Scheduler
     const httpApi = createHttpApiServer({
       http: config.http,
+      apiEnabled: config.channels.http.enabled,
       tokens: config.mcp.tokens,
       sourceUrl: config.mcp.sourceUrl,
       session,
@@ -947,6 +1104,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       clock,
       logger
     });
+    httpApiRef = httpApi;
 
     const discordAdapter = createDiscordAdapter({
       config: config.channels.discord,
@@ -965,12 +1123,16 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     const channelRegistry = createChannelAdapterRegistry();
     channelRegistry.register(httpApi);
     channelRegistry.register(discordAdapter);
+    teardownSteps.push({
+      label: "channelRegistry",
+      run: () => channelRegistry.stopAll()
+    });
 
     const resolvedHealthProbe =
       options.httpHealthProbe ??
       (options.listenSocketPath
         ? createSocketHttpHealthProbe(options.listenSocketPath, () => httpApi.getPort())
-        : createTcpHealthProbe(config, () => httpApi.getPort()));
+        : createInProcessHealthProbe(config, () => httpApi.getPort(), session));
 
     const cronScheduler = createCronScheduler({
       session,
@@ -981,8 +1143,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       quotaPool,
       outbox: outboxDispatcher,
       hostOps,
-      auditorService,
-      ...(options.auditorEvaluate ? { auditorEvaluate: options.auditorEvaluate } : {}),
+      ...(effectiveAuditorEvaluate ? { auditorService, auditorEvaluate: effectiveAuditorEvaluate } : {}),
       httpHealthProbe: resolvedHealthProbe,
       minFreeDiskPercent: config.minFreeDiskPercent,
       evidenceTtlMs: config.evidenceTtlDays * 86_400_000,
@@ -992,6 +1153,15 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       ...(options.statfsFn ? { statfsFn: options.statfsFn } : {}),
       ...(options.unrefTimers !== undefined ? { unrefTimers: options.unrefTimers } : {}),
       onProbeAnomaly: async (report) => {
+        emitDashboardTelemetry(
+          "wal_health",
+          {
+            event: "probe_anomaly",
+            anomalies: report.anomalies,
+            checked_at_ms: report.checkedAtMs
+          },
+          report.checkedAtMs
+        );
         const channels: Array<"http" | "discord"> = ["http"];
         if (config.channels.discord.enabled && config.channels.discord.alertChannelId) {
           channels.push("discord");
@@ -1015,6 +1185,112 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       clock,
       logger
     });
+    teardownSteps.push({
+      label: "cronScheduler",
+      run: () => cronScheduler.stop()
+    });
+
+    const dispatchPendingApprovedActions = async (outboxIdFilter?: string): Promise<number> => {
+      const enabledKinds: string[] = [];
+      if (config.packs.github.enabled) {
+        enabledKinds.push(OutboxEffectKind.GITHUB_EXTERNAL_PR);
+      }
+      if (config.packs.ops_deploy.enabled) {
+        enabledKinds.push(OutboxEffectKind.NARIN_OPS_ACTION);
+      }
+      if (enabledKinds.length === 0) {
+        return 0;
+      }
+
+      const rawRows = session.withReadTx((tx) => {
+        const placeholders = enabledKinds.map(() => "?").join(", ");
+        if (outboxIdFilter !== undefined) {
+          return tx
+            .prepare(
+              `SELECT outbox_id, idempotency_key, effect_kind, payload_json, status, external_ack_at
+               FROM outbox_effects
+               WHERE outbox_id = ?
+                 AND status = 'PENDING'
+                 AND external_ack_at IS NULL
+                 AND effect_kind IN (${placeholders})`
+            )
+            .all(outboxIdFilter, ...enabledKinds);
+        }
+        return tx
+          .prepare(
+            `SELECT outbox_id, idempotency_key, effect_kind, payload_json, status, external_ack_at
+             FROM outbox_effects
+             WHERE status = 'PENDING'
+               AND external_ack_at IS NULL
+               AND effect_kind IN (${placeholders})
+             ORDER BY created_at ASC
+             LIMIT 20`
+          )
+          .all(...enabledKinds);
+      });
+
+      const candidates = rawRows
+        .map((r) => PendingApprovedActionRowSchema.safeParse(r))
+        .filter((r) => r.success)
+        .map((r) => r.data);
+      if (candidates.length === 0) {
+        return 0;
+      }
+
+      const slice07 = await import("../slices/07-optional-packs-setup-ui/index.ts");
+      let dispatchedCount = 0;
+
+      for (const row of candidates) {
+        try {
+          if (row.effect_kind === OutboxEffectKind.GITHUB_EXTERNAL_PR && config.packs.github.enabled) {
+            const { createGitHubPort, dispatchApprovedExternalForkPr } = await slice07.loadGitHubPackModule();
+            const githubPort = createGitHubPort({
+              config: config.packs.github,
+              session,
+              clock,
+              egressClient: safeEgressClient,
+              env,
+              logger
+            });
+            await dispatchApprovedExternalForkPr(
+              session,
+              githubPort,
+              row.outbox_id,
+              clock.nowMs(),
+              {
+                maxPerHour: config.packs.github.bot_account.max_external_prs_per_hour,
+                maxPerDay: config.packs.github.bot_account.max_external_prs_per_day
+              }
+            );
+            dispatchedCount += 1;
+          } else if (row.effect_kind === OutboxEffectKind.NARIN_OPS_ACTION && config.packs.ops_deploy.enabled) {
+            const { promoteProdWithAutoRollback } = await slice07.loadOpsDeployPackModule();
+            await promoteProdWithAutoRollback(
+              session,
+              hostOps,
+              {
+                outbox_id: row.outbox_id,
+                idempotency_key: row.idempotency_key,
+                payload_json: row.payload_json,
+                status: row.status,
+                external_ack_at: row.external_ack_at
+              },
+              () => clock.nowMs(),
+              config.packs.ops_deploy.healthProbeSeconds * 1000
+            );
+            dispatchedCount += 1;
+          }
+        } catch (err) {
+          logger.warn("Deterministic approved outbox dispatch failed", {
+            outboxId: row.outbox_id,
+            effectKind: row.effect_kind,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
+
+      return dispatchedCount;
+    };
 
     // Wire inbound commands from DiscordAdapter and HttpApiServer -> HybridRouter + TurnRunner
     const handleCommand = async (cmd: InboundChannelCommand): Promise<string> => {
@@ -1022,6 +1298,24 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       const nowMs = cmd.received_at_ms || clock.nowMs();
 
       if (cmd.command !== "run" || cmd.args.length === 0) {
+        const activeRemoteExecs =
+          cmd.command === "cancel" && cmd.args[0]
+            ? (session.withReadTx((tx) =>
+                tx
+                  .prepare(
+                    `SELECT e.exec_id,
+                            (SELECT oe.payload_json FROM outbox_effects oe
+                             WHERE oe.exec_id = e.exec_id AND oe.effect_kind = 'antigravity_dispatch'
+                             ORDER BY oe.created_at DESC LIMIT 1) AS payload_json
+                     FROM executions e
+                     WHERE e.task_id = ?
+                       AND e.execution_kind = 'remote_antigravity'
+                       AND e.status IN ('RUNNING', 'RECONCILING')`
+                  )
+                  .all(cmd.args[0]!)
+              ) as Array<{ readonly exec_id: string; readonly payload_json: string | null }>)
+            : [];
+
         const rawText = `/${cmd.command}${cmd.args.length > 0 ? ` ${cmd.args.join(" ")}` : ""}`;
         const routed = hybridRouter.routeIngress({
           rawText,
@@ -1031,6 +1325,51 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
           nowMs
         });
         if (routed.kind === "deterministic_cmd") {
+          if (cmd.command === "cancel" && activeRemoteExecs.length > 0) {
+            for (const execRow of activeRemoteExecs) {
+              let jobId = execRow.exec_id;
+              if (execRow.payload_json) {
+                try {
+                  const parsedPayload = z.object({ job_id: z.string().min(1) }).safeParse(JSON.parse(execRow.payload_json));
+                  if (parsedPayload.success) {
+                    jobId = parsedPayload.data.job_id;
+                  }
+                } catch {
+                  // Fallback to exec_id when payload_json has no job_id.
+                }
+              }
+              try {
+                await outboundBridge.abortJob(jobId, execRow.exec_id, "CANCELLED_BY_OPERATOR");
+              } catch (err) {
+                logger.warn("Failed to dispatch remote ABORT_JOB for /cancel", {
+                  execId: execRow.exec_id,
+                  jobId,
+                  error: err instanceof Error ? err.message : String(err)
+                });
+              }
+            }
+          }
+          if (cmd.command === "approve" && "targetType" in routed.data && routed.data.targetType === "outbox") {
+            await dispatchPendingApprovedActions(routed.data.targetId);
+          }
+          if (cmd.command === "approve" || cmd.command === "cancel") {
+            const targetId =
+              "targetId" in routed.data
+                ? routed.data.targetId
+                : "taskId" in routed.data
+                  ? routed.data.taskId
+                  : undefined;
+            emitDashboardTelemetry(
+              "task_state",
+              {
+                event: `command_${cmd.command}`,
+                project_id: projectId,
+                target_id: targetId,
+                channel: cmd.channel
+              },
+              nowMs
+            );
+          }
           return routed.summary;
         }
         return `Command /${cmd.command} routed with unexpected state "${routed.kind}"`;
@@ -1072,6 +1411,13 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
               receivedAtMs: cmd.received_at_ms
             },
             ...overrideInput
+          });
+          emitDashboardTelemetry("task_state", {
+            event: "turn_completed",
+            task_id: turnResult.taskId,
+            exec_id: turnResult.execId,
+            status: turnResult.status,
+            tier: turnResult.tier
           });
           const detail = turnResult.llmResult?.raw_text || turnResult.reason || "";
           return detail.length > 0
@@ -1210,6 +1556,22 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       }
     };
 
+    let outboxDrainTimer: ReturnType<typeof setInterval> | null = null;
+    const stopOutboxDrainTimer = (): void => {
+      if (outboxDrainTimer !== null) {
+        clearInterval(outboxDrainTimer);
+        outboxDrainTimer = null;
+      }
+    };
+    teardownSteps.push({
+      label: "unregisterSighup",
+      run: () => unregisterSighup()
+    });
+    teardownSteps.push({
+      label: "outboxDrainTimer",
+      run: () => stopOutboxDrainTimer()
+    });
+
     const shutdownHandler = createShutdownController({
       session,
       childRunner,
@@ -1219,12 +1581,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       ...(options.drainGraceMs !== undefined ? { drainGraceMs: options.drainGraceMs } : {}),
       logger,
       onBeforeDrain: async () => {
-        unregisterSighup();
-        cronScheduler.stop();
-        await outboundBridge.close();
-        await inboundMcp.close();
-        await channelRegistry.stopAll();
-        await toolRegistry.dispose();
+        await runTeardownSteps("shutdown");
       }
     });
 
@@ -1244,6 +1601,19 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     // Start listeners and scheduler strictly AFTER Boot Recovery Gate completes.
     await channelRegistry.startAll();
     cronScheduler.start();
+
+    await drainOutboxNotices();
+    await dispatchPendingApprovedActions();
+    outboxDrainTimer = setInterval(() => {
+      void drainOutboxNotices()
+        .then(() => dispatchPendingApprovedActions())
+        .catch((err) => {
+          logger.warn("Periodic outbox drain tick failed", {
+            error: err instanceof Error ? err.message : String(err)
+          });
+        });
+    }, 15_000);
+    outboxDrainTimer.unref?.();
 
     if (options.registerSignalHandlers !== false) {
       shutdownHandler.registerSignalHandlers();
@@ -1311,6 +1681,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       stop
     };
   } catch (err) {
+    await runTeardownSteps("startup_rollback");
     try {
       session.close();
     } catch {

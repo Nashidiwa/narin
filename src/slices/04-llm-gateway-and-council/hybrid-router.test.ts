@@ -13,6 +13,7 @@ import {
   OutboxEffectKind,
   OutboxStatus,
   ProjectStatus,
+  RateLimitError,
   SourceChannel,
   StorageError,
   TaskKind,
@@ -709,5 +710,144 @@ describe("04/hybrid-router Stage 0 commands, gatekeepers & loop-breaker gating",
     });
     assert.equal(cancelRes.kind, "deterministic_cmd");
     assert.equal(repos.daemonMeta.getValue("quota_sleep_alert_active"), "0");
+  });
+
+  it("enforces rolling external PR rate limits, mandatory diff_sha256, /approve deploy effect_kind, and cancels RECONCILING/DISPATCHING rows", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session } = setupEnv(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    repos.projects.create({ project_id: "proj-1", name: "Proj 1", now_ms: clock.nowMs() });
+    const outbox = createOutboxDispatcher({ session, clock });
+    const diffSha = "deadbeef12345678".repeat(4);
+
+    // 1. Missing diff_sha256 fails closed
+    repos.tasks.create({
+      task_id: "task-pr-missing-sha",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-pr-ms",
+      status: TaskStatus.RUNNING,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+    outbox.stageEffect({
+      outboxId: "ob-pr-nosha",
+      execId: "exec-pr-nosha",
+      taskId: "task-pr-missing-sha",
+      executionKind: ExecutionKind.LOCAL_TURN,
+      effectKind: OutboxEffectKind.GITHUB_EXTERNAL_PR,
+      targetChannel: "github",
+      status: OutboxStatus.AWAITING_APPROVAL,
+      payloadJson: JSON.stringify({ staged_while_tainted: false }),
+      nowMs: clock.nowMs()
+    });
+
+    // 2. Notice row must be rejected by /approve deploy
+    outbox.stageEffect({
+      outboxId: "ob-notice-only",
+      execId: "exec-notice-only",
+      taskId: "task-pr-missing-sha",
+      executionKind: ExecutionKind.LOCAL_TURN,
+      effectKind: OutboxEffectKind.DISCORD_NOTICE,
+      targetChannel: "discord:alerts",
+      status: OutboxStatus.AWAITING_APPROVAL,
+      payloadJson: JSON.stringify({ severity: "INFO", title: "hi", body: "there" }),
+      nowMs: clock.nowMs()
+    });
+
+    // 3. Stage 3 valid external PRs -> 2/hr limit allows first 2 and rejects 3rd
+    for (let i = 1; i <= 3; i++) {
+      const tid = `task-pr-lim-${i}`;
+      repos.tasks.create({
+        task_id: tid,
+        project_id: "proj-1",
+        source_channel: SourceChannel.CLI,
+        dedup_fingerprint: `fp-lim-${i}`,
+        status: TaskStatus.RUNNING,
+        payload_json: "{}",
+        now_ms: clock.nowMs()
+      });
+      outbox.stageEffect({
+        outboxId: `ob-pr-lim-${i}`,
+        execId: `exec-pr-lim-${i}`,
+        taskId: tid,
+        executionKind: ExecutionKind.LOCAL_TURN,
+        effectKind: OutboxEffectKind.GITHUB_EXTERNAL_PR,
+        targetChannel: "github",
+        status: OutboxStatus.AWAITING_APPROVAL,
+        payloadJson: JSON.stringify({ diff_sha256: diffSha, staged_while_tainted: false }),
+        nowMs: clock.nowMs()
+      });
+    }
+
+    const router = createHybridRouter({
+      session,
+      clock,
+      externalPrRateLimits: { maxPerHour: 2, maxPerDay: 5 }
+    });
+
+    assert.throws(
+      () => router.routeIngress({ rawText: "/approve github_external_pr ob-pr-nosha deadbeef", projectId: "proj-1" }),
+      (err: unknown) => err instanceof ApprovalError && err.code === "DIFF_SHA_MISSING"
+    );
+    assert.throws(
+      () => router.routeIngress({ rawText: "/approve deploy ob-notice-only", projectId: "proj-1" }),
+      (err: unknown) => err instanceof ApprovalError && err.code === "OUTBOX_EFFECT_KIND_MISMATCH"
+    );
+
+    router.routeIngress({ rawText: "/approve github_external_pr ob-pr-lim-1 deadbeef", projectId: "proj-1" });
+    router.routeIngress({ rawText: "/approve github_external_pr ob-pr-lim-2 deadbeef", projectId: "proj-1" });
+    assert.throws(
+      () => router.routeIngress({ rawText: "/approve github_external_pr ob-pr-lim-3 deadbeef", projectId: "proj-1" }),
+      RateLimitError
+    );
+
+    // 4. /cancel transitions RECONCILING executions and DISPATCHING outbox rows to FAILED
+    repos.tasks.create({
+      task_id: "task-rec-cancel",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-rec-c",
+      status: TaskStatus.RECONCILING,
+      reconcile_deadline_ms: clock.nowMs() + 60_000,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+    repos.executions.create({
+      exec_id: "exec-rec-cancel",
+      task_id: "task-rec-cancel",
+      execution_kind: ExecutionKind.REMOTE_ANTIGRAVITY,
+      step: 1,
+      idempotency_key: "exec-rec-cancel:1",
+      status: ExecutionStatus.RECONCILING,
+      started_at: clock.nowMs()
+    });
+    session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT INTO outbox_effects (
+           outbox_id, exec_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        "ob-rec-cancel",
+        "exec-rec-cancel",
+        "task-rec-cancel",
+        1,
+        "ob-rec-cancel:1",
+        OutboxEffectKind.ANTIGRAVITY_DISPATCH,
+        "ws:1",
+        JSON.stringify({ job_id: "job-rec-1" }),
+        OutboxStatus.DISPATCHING,
+        clock.nowMs(),
+        clock.nowMs()
+      );
+    });
+
+    router.routeIngress({ rawText: "/cancel task-rec-cancel", projectId: "proj-1" });
+    assert.equal(repos.tasks.getById("task-rec-cancel")?.status, TaskStatus.FAILED);
+    assert.equal(repos.executions.getById("exec-rec-cancel")?.status, ExecutionStatus.FAILED);
+    assert.equal(outbox.getById("ob-rec-cancel")?.status, OutboxStatus.FAILED);
   });
 });

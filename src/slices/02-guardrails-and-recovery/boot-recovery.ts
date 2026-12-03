@@ -147,10 +147,10 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
         tx.prepare(
           `UPDATE tasks
            SET status = 'RECONCILING',
-               reconcile_deadline_ms = ?,
+               reconcile_deadline_ms = COALESCE(reconcile_deadline_ms, ?),
                status_reason = 'BOOT_REMOTE_RECONCILE',
                updated_at = ?
-           WHERE task_id = ?`
+           WHERE task_id = ? AND status IN ('RUNNING', 'RECONCILING')`
         ).run(nowMs + reconcileWindowMs, nowMs, row.task_id);
         reconcilingCount++;
       } else {
@@ -178,7 +178,11 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
       }
     }
 
-    // 2. Scan remaining in-flight RUNNING executions (excluding AWAITING_APPROVAL, REJECTED, PENDING, DISPATCHING).
+    // 1b. Suppress unacknowledged PENDING notification rows BEFORE scanning in-flight executions
+    // so RUNNING executions paired with unacked notices are not skipped as zombies.
+    suppressedNotificationsCount = outbox.suppressUnackedNotifications(tx);
+
+    // 2. Scan remaining in-flight RUNNING executions (excluding AWAITING_APPROVAL, PENDING, DISPATCHING).
     const inFlightRows = tx
       .prepare(
         `SELECT e.exec_id, e.task_id, e.execution_kind, e.idempotency_key, e.account_id, t.recovery_attempts
@@ -188,7 +192,7 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
            AND NOT EXISTS (
              SELECT 1 FROM outbox_effects oe
              WHERE oe.exec_id = e.exec_id
-               AND oe.status IN ('AWAITING_APPROVAL', 'REJECTED', 'PENDING', 'DISPATCHING')
+               AND oe.status IN ('AWAITING_APPROVAL', 'PENDING', 'DISPATCHING')
            )
          ORDER BY e.started_at ASC`
       )
@@ -206,10 +210,10 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
         tx.prepare(
           `UPDATE tasks
            SET status = 'RECONCILING',
-               reconcile_deadline_ms = ?,
+               reconcile_deadline_ms = COALESCE(reconcile_deadline_ms, ?),
                status_reason = 'BOOT_REMOTE_RECONCILE',
                updated_at = ?
-           WHERE task_id = ?`
+           WHERE task_id = ? AND status IN ('RUNNING', 'RECONCILING')`
         ).run(nowMs + reconcileWindowMs, nowMs, row.task_id);
         reconcilingCount++;
       } else {
@@ -301,13 +305,14 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
       ).run(nextStatus, nowMs, orphan.task_id);
     }
 
-    // 4. Clear leaked pre-call token reservations and suppress unacknowledged notifications.
+    // 4. Clear leaked pre-call token reservations and prune stale budget_reconciled keys.
     const budgetRes = tx
       .prepare("UPDATE budget_buckets SET reserved_tokens = 0, updated_at = ? WHERE reserved_tokens > 0")
       .run(nowMs);
     clearedBudgetBucketsCount = Number(budgetRes.changes);
-
-    suppressedNotificationsCount = outbox.suppressUnackedNotifications(tx);
+    tx.prepare("DELETE FROM daemon_meta WHERE meta_key LIKE 'budget_reconciled:%' AND updated_at < ?").run(
+      nowMs - 2 * 3_600_000
+    );
   });
 
   // 5. After commit: unlink CLEAN_SHUTDOWN if present, refresh heartbeat_liveness, and log summary.

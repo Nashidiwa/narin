@@ -32,6 +32,10 @@ PrivateTmp=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 CapabilityBoundingSet=
+LimitCORE=0
+ProtectProc=invisible
+ProcSubset=pid
+SystemCallFilter=~@debug
 StateDirectory=narin
 ReadWritePaths=/var/lib/narin -/run/narin-ops/ops.sock
 

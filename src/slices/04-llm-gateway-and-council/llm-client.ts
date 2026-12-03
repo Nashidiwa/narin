@@ -1,5 +1,6 @@
 import { z } from "zod/v4";
 import {
+  ConfigError,
   NarinError,
   RateLimitError,
   SystemClock,
@@ -7,9 +8,14 @@ import {
   isNarinError,
   type Clock,
   type LlmCompletionRequest,
+  type LlmCompletionResult,
   type LlmTransportError,
+  type LlmTransportErrorKind,
   type LlmTransportPort,
-  type Logger
+  type Logger,
+  type NarinConfig,
+  type SafeEgressClient,
+  type SsrfEgressPolicy
 } from "../../shared/index.ts";
 import type { BudgetBreaker } from "../02-guardrails-and-recovery/index.ts";
 
@@ -424,6 +430,449 @@ export function createLlmClient(options: LlmClientOptions): LlmClient {
         input_tokens: turn.input_tokens,
         output_tokens: turn.output_tokens,
         finish_reason: turn.finish_reason
+      };
+    }
+  };
+}
+
+export type HttpLlmTransportOptions = {
+  readonly config: NarinConfig["llm"];
+  readonly egressClient: SafeEgressClient;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly clock?: Clock;
+  readonly logger?: Logger;
+  readonly timeoutMs?: number;
+};
+
+const DEFAULT_HTTP_LLM_TIMEOUT_MS = 60_000;
+const MAX_HTTP_LLM_BODY_BYTES = 1_048_576;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "[::1]", "localhost"]);
+
+const OpenAiChatResponseSchema = z.object({
+  id: z.string().optional(),
+  model: z.string().optional(),
+  choices: z
+    .array(
+      z.object({
+        message: z.object({
+          content: z.string().nullable().optional(),
+          tool_calls: z
+            .array(
+              z.object({
+                id: z.string().optional(),
+                type: z.string().optional(),
+                function: z.object({
+                  name: z.string().min(1),
+                  arguments: z.string().default("{}")
+                })
+              })
+            )
+            .optional()
+        }),
+        finish_reason: z.string().nullable().optional()
+      })
+    )
+    .min(1),
+  usage: z
+    .object({
+      prompt_tokens: z.number().int().nonnegative().optional(),
+      completion_tokens: z.number().int().nonnegative().optional()
+    })
+    .optional()
+});
+
+const AnthropicResponseSchema = z.object({
+  id: z.string().optional(),
+  model: z.string().optional(),
+  content: z
+    .array(
+      z.object({
+        type: z.string(),
+        text: z.string().optional(),
+        id: z.string().optional(),
+        name: z.string().optional(),
+        input: z.unknown().optional()
+      })
+    )
+    .default([]),
+  stop_reason: z.string().nullable().optional(),
+  usage: z
+    .object({
+      input_tokens: z.number().int().nonnegative().optional(),
+      output_tokens: z.number().int().nonnegative().optional()
+    })
+    .optional()
+});
+
+const GeminiResponseSchema = z.object({
+  candidates: z
+    .array(
+      z.object({
+        content: z
+          .object({
+            parts: z
+              .array(
+                z.object({
+                  text: z.string().optional(),
+                  functionCall: z
+                    .object({
+                      name: z.string().min(1),
+                      args: z.unknown().optional()
+                    })
+                    .optional()
+                })
+              )
+              .default([])
+          })
+          .optional(),
+        finishReason: z.string().optional()
+      })
+    )
+    .min(1),
+  usageMetadata: z
+    .object({
+      promptTokenCount: z.number().int().nonnegative().optional(),
+      candidatesTokenCount: z.number().int().nonnegative().optional()
+    })
+    .optional()
+});
+
+function resolveDefaultProviderBaseUrl(provider: string): string | null {
+  switch (provider) {
+    case "openai":
+      return "https://api.openai.com";
+    case "openrouter":
+      return "https://openrouter.ai/api";
+    case "anthropic":
+      return "https://api.anthropic.com";
+    case "gemini":
+      return "https://generativelanguage.googleapis.com";
+    default:
+      return null;
+  }
+}
+
+function joinEndpointPath(baseUrlRaw: string, suffixPath: string): string {
+  const url = new URL(baseUrlRaw);
+  const cleanBase = url.pathname.replace(/\/+$/, "");
+  const cleanSuffix = suffixPath.startsWith("/") ? suffixPath : `/${suffixPath}`;
+  if (cleanBase.endsWith("/v1") && cleanSuffix.startsWith("/v1/")) {
+    url.pathname = `${cleanBase}${cleanSuffix.slice(3)}`;
+  } else if (cleanBase.endsWith("/v1beta") && cleanSuffix.startsWith("/v1beta/")) {
+    url.pathname = `${cleanBase}${cleanSuffix.slice(7)}`;
+  } else {
+    url.pathname = `${cleanBase}${cleanSuffix}`;
+  }
+  return url.toString();
+}
+
+function parseRetryAfterHeaderMs(headers: Record<string, string | string[] | undefined>): number | null {
+  const raw = headers["retry-after"];
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (!val) {
+    return null;
+  }
+  const seconds = Number(val.trim());
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1000);
+  }
+  return null;
+}
+
+function classifyHttpErrorKind(status: number, bodyText: string): LlmTransportErrorKind {
+  if (status === 429) {
+    if (/daily|quota|limit exceeded/i.test(bodyText)) {
+      return "DAILY_QUOTA_EXHAUSTED";
+    }
+    return "TRANSIENT_RATE_LIMIT";
+  }
+  if (status === 402) {
+    return "BILLING_EXHAUSTED";
+  }
+  if (status === 401 || status === 403) {
+    return "AUTH_INVALID";
+  }
+  if (status === 503 || status === 529 || status >= 500) {
+    return "PROVIDER_OVERLOADED";
+  }
+  return "SCHEMA_OR_CONTEXT_ERROR";
+}
+
+function safeParseJsonString(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Creates a production `LlmTransportPort` backed by SSRF-hardened `SafeEgressClient`
+ * (zero vendor SDKs) using `narin.yaml` `llm.tiers` bindings.
+ */
+export function createHttpLlmTransport(options: HttpLlmTransportOptions): LlmTransportPort {
+  const clock = options.clock ?? new SystemClock();
+  const env = options.env ?? process.env;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_HTTP_LLM_TIMEOUT_MS;
+
+  return {
+    async completeTurn(request: LlmCompletionRequest, signal: AbortSignal): Promise<LlmCompletionResult> {
+      const tierBinding = options.config.tiers[request.tier];
+      const apiKey = env[tierBinding.secretRef]?.trim();
+      if (!apiKey) {
+        throw new ConfigError(
+          `Missing API key env var "${tierBinding.secretRef}" for LLM tier "${request.tier}"`,
+          { code: "LLM_API_KEY_MISSING", details: { tier: request.tier, secretRef: tierBinding.secretRef } }
+        );
+      }
+
+      const model = request.model_hint ?? tierBinding.model;
+      const baseUrl = tierBinding.baseUrl ?? resolveDefaultProviderBaseUrl(tierBinding.provider);
+      if (!baseUrl) {
+        throw new ConfigError(
+          `LLM tier "${request.tier}" provider "${tierBinding.provider}" requires baseUrl`,
+          { code: "LLM_BASE_URL_MISSING", details: { tier: request.tier, provider: tierBinding.provider } }
+        );
+      }
+
+      const parsedBase = new URL(baseUrl);
+      const normalizedHost = parsedBase.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      const isLoopback = LOOPBACK_HOSTS.has(parsedBase.hostname.toLowerCase()) || LOOPBACK_HOSTS.has(normalizedHost);
+      const policy: SsrfEgressPolicy = isLoopback ? "loopback_allowlisted" : "public_https";
+      const allowlistedHosts = isLoopback ? [normalizedHost] : undefined;
+
+      const conversationMsgs = request.messages && request.messages.length > 0
+        ? request.messages.map((m) => ({
+            role: m.role === "tool" ? "user" : m.role,
+            content: m.content
+          }))
+        : [{ role: "user" as const, content: request.user_prompt }];
+
+      let targetUrl: string;
+      let headers: Record<string, string>;
+      let requestBody: Record<string, unknown>;
+
+      if (tierBinding.provider === "anthropic") {
+        targetUrl = joinEndpointPath(baseUrl, "/v1/messages");
+        headers = {
+          "content-type": "application/json",
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01"
+        };
+        requestBody = {
+          model,
+          max_tokens: Math.max(1, request.max_tokens),
+          system: request.system_prompt,
+          messages: conversationMsgs,
+          ...(request.tools.length > 0
+            ? {
+                tools: request.tools.map((t) => ({
+                  name: t.name,
+                  description: t.description,
+                  input_schema: t.inputSchema
+                }))
+              }
+            : {})
+        };
+      } else if (tierBinding.provider === "gemini") {
+        targetUrl = joinEndpointPath(baseUrl, `/v1beta/models/${encodeURIComponent(model)}:generateContent`);
+        headers = {
+          "content-type": "application/json",
+          "x-goog-api-key": apiKey
+        };
+        requestBody = {
+          systemInstruction: { parts: [{ text: request.system_prompt }] },
+          contents: conversationMsgs.map((m) => ({
+            role: m.role === "assistant" ? "model" : "user",
+            parts: [{ text: m.content }]
+          })),
+          generationConfig: {
+            maxOutputTokens: Math.max(1, request.max_tokens)
+          },
+          ...(request.tools.length > 0
+            ? {
+                tools: [
+                  {
+                    functionDeclarations: request.tools.map((t) => ({
+                      name: t.name,
+                      description: t.description,
+                      parameters: t.inputSchema
+                    }))
+                  }
+                ]
+              }
+            : {})
+        };
+      } else {
+        // openai, openai_compat, openrouter
+        targetUrl = joinEndpointPath(baseUrl, "/v1/chat/completions");
+        headers = {
+          "content-type": "application/json",
+          authorization: `Bearer ${apiKey}`
+        };
+        requestBody = {
+          model,
+          max_tokens: Math.max(1, request.max_tokens),
+          messages: [
+            { role: "system", content: request.system_prompt },
+            ...conversationMsgs
+          ],
+          ...(request.tools.length > 0
+            ? {
+                tools: request.tools.map((t) => ({
+                  type: "function",
+                  function: {
+                    name: t.name,
+                    description: t.description,
+                    parameters: t.inputSchema
+                  }
+                }))
+              }
+            : {})
+        };
+      }
+
+      const startedMs = clock.nowMs();
+      const response = await options.egressClient.fetchSafe({
+        url: targetUrl,
+        method: "POST",
+        headers,
+        body: JSON.stringify(requestBody),
+        policy,
+        ...(allowlistedHosts ? { allowlistedHosts } : {}),
+        maxRedirects: 0,
+        maxBodyBytes: MAX_HTTP_LLM_BODY_BYTES,
+        maxDecompressedBytes: MAX_HTTP_LLM_BODY_BYTES,
+        timeoutMs,
+        signal
+      });
+      const latencyMs = Math.max(0, clock.nowMs() - startedMs);
+      const bodyText = response.bodyBuffer.toString("utf8");
+
+      if (response.status < 200 || response.status >= 300) {
+        const err: LlmTransportError = {
+          kind: classifyHttpErrorKind(response.status, bodyText),
+          provider_id: tierBinding.provider,
+          http_status: response.status,
+          retry_after_ms: parseRetryAfterHeaderMs(response.headers),
+          reset_at_ms: null,
+          pre_first_byte: true,
+          message: `HTTP ${response.status} from ${tierBinding.provider}: ${bodyText.slice(0, 240)}`
+        };
+        throw err;
+      }
+
+      let rawJson: unknown;
+      try {
+        rawJson = JSON.parse(bodyText);
+      } catch (err) {
+        throw new ValidationError(
+          `LLM provider "${tierBinding.provider}" returned invalid JSON`,
+          { cause: err }
+        );
+      }
+
+      if (tierBinding.provider === "anthropic") {
+        const parsed = AnthropicResponseSchema.safeParse(rawJson);
+        if (!parsed.success) {
+          throw new ValidationError(`Invalid Anthropic response: ${parsed.error.message}`);
+        }
+        const textParts: string[] = [];
+        const toolCalls: Array<{ readonly call_id?: string; readonly name: string; readonly arguments: unknown }> = [];
+        for (const block of parsed.data.content) {
+          if (block.type === "text" && typeof block.text === "string") {
+            textParts.push(block.text);
+          } else if (block.type === "tool_use" && typeof block.name === "string" && block.name.length > 0) {
+            toolCalls.push({
+              ...(block.id ? { call_id: block.id } : {}),
+              name: block.name,
+              arguments: block.input ?? {}
+            });
+          }
+        }
+        const finishReason =
+          parsed.data.stop_reason === "tool_use" || toolCalls.length > 0
+            ? "tool_calls"
+            : parsed.data.stop_reason === "max_tokens"
+              ? "length"
+              : "stop";
+        return {
+          raw_text: textParts.join("\n"),
+          parsed_json: null,
+          tool_calls: toolCalls,
+          provider_id: tierBinding.provider,
+          model_id: parsed.data.model ?? model,
+          latency_ms: latencyMs,
+          input_tokens: parsed.data.usage?.input_tokens ?? null,
+          output_tokens: parsed.data.usage?.output_tokens ?? null,
+          finish_reason: finishReason
+        };
+      }
+
+      if (tierBinding.provider === "gemini") {
+        const parsed = GeminiResponseSchema.safeParse(rawJson);
+        if (!parsed.success) {
+          throw new ValidationError(`Invalid Gemini response: ${parsed.error.message}`);
+        }
+        const candidate = parsed.data.candidates[0]!;
+        const textParts: string[] = [];
+        const toolCalls: Array<{ readonly name: string; readonly arguments: unknown }> = [];
+        for (const part of candidate.content?.parts ?? []) {
+          if (typeof part.text === "string") {
+            textParts.push(part.text);
+          }
+          if (part.functionCall) {
+            toolCalls.push({
+              name: part.functionCall.name,
+              arguments: part.functionCall.args ?? {}
+            });
+          }
+        }
+        const finishReason =
+          toolCalls.length > 0
+            ? "tool_calls"
+            : candidate.finishReason === "MAX_TOKENS"
+              ? "length"
+              : "stop";
+        return {
+          raw_text: textParts.join("\n"),
+          parsed_json: null,
+          tool_calls: toolCalls,
+          provider_id: tierBinding.provider,
+          model_id: model,
+          latency_ms: latencyMs,
+          input_tokens: parsed.data.usageMetadata?.promptTokenCount ?? null,
+          output_tokens: parsed.data.usageMetadata?.candidatesTokenCount ?? null,
+          finish_reason: finishReason
+        };
+      }
+
+      const parsed = OpenAiChatResponseSchema.safeParse(rawJson);
+      if (!parsed.success) {
+        throw new ValidationError(`Invalid OpenAI-compatible response: ${parsed.error.message}`);
+      }
+      const choice = parsed.data.choices[0]!;
+      const toolCalls = (choice.message.tool_calls ?? []).map((tc) => ({
+        ...(tc.id ? { call_id: tc.id } : {}),
+        name: tc.function.name,
+        arguments: safeParseJsonString(tc.function.arguments)
+      }));
+      const finishReason =
+        choice.finish_reason === "tool_calls" || toolCalls.length > 0
+          ? "tool_calls"
+          : choice.finish_reason === "length"
+            ? "length"
+            : "stop";
+      return {
+        raw_text: choice.message.content ?? "",
+        parsed_json: null,
+        tool_calls: toolCalls,
+        provider_id: tierBinding.provider,
+        model_id: parsed.data.model ?? model,
+        latency_ms: latencyMs,
+        input_tokens: parsed.data.usage?.prompt_tokens ?? null,
+        output_tokens: parsed.data.usage?.completion_tokens ?? null,
+        finish_reason: finishReason
       };
     }
   };

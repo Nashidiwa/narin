@@ -1106,4 +1106,95 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
     assert.ok(out.approval_command.includes(`/approve github_external_pr ${out.outbox_id}`));
     assert.ok(out.approval_command.includes("--ack-tainted"));
   });
+
+  it("fails closed on DB-tainted tasks in github_create_pr/merge_pr, rejects uppercase .ENV/.GITHUB paths, and rejects index 120000 symlink modifications", async () => {
+    const { session, clock } = setupDb();
+    session.withWriteTx((tx) => {
+      tx.prepare("UPDATE tasks SET tainted_context = 1 WHERE task_id = 'task-gh-1'").run();
+    });
+
+    const pack = createGitHubPack({
+      config: {
+        enabled: true,
+        patFallbackEnvVar: "GITHUB_OWNED_PAT",
+        bot_account: {
+          enabled: false,
+          max_external_prs_per_hour: 2,
+          max_external_prs_per_day: 5,
+          max_diff_bytes: 65_536
+        }
+      },
+      session,
+      clock,
+      env: { GITHUB_OWNED_PAT: "owned-pat-123" }
+    });
+    const createPr = pack.tools().find((t) => t.name === "github_create_pr")!;
+    const mergePr = pack.tools().find((t) => t.name === "github_merge_pr")!;
+
+    await assert.rejects(
+      () =>
+        createPr.execute(
+          makeToolCtx({ taintedContext: false }),
+          {
+            owner: "org",
+            repo: "repo",
+            base_branch: "main",
+            head_branch: "feat/x",
+            title: "T",
+            body: "B",
+            files: [{ path: "src/a.ts", content_utf8: "export const a = 1;" }]
+          },
+          new AbortController().signal
+        ),
+      (err: unknown) => err instanceof SecurityError && err.code === "TAINTED_CONTEXT_BLOCKED"
+    );
+    await assert.rejects(
+      () =>
+        mergePr.execute(
+          makeToolCtx({ taintedContext: false }),
+          { owner: "org", repo: "repo", pr_number: 5, merge_method: "squash" },
+          new AbortController().signal
+        ),
+      (err: unknown) => err instanceof SecurityError && err.code === "TAINTED_CONTEXT_BLOCKED"
+    );
+
+    assert.equal(
+      GitHubCreatePrInputSchema.safeParse({
+        owner: "org",
+        repo: "repo",
+        base_branch: "main",
+        head_branch: "feat/x",
+        title: "T",
+        body: "B",
+        files: [{ path: ".GITHUB/workflows/ci.yml", content_utf8: "on: push" }]
+      }).success,
+      false
+    );
+    assert.equal(
+      GitHubCreatePrInputSchema.safeParse({
+        owner: "org",
+        repo: "repo",
+        base_branch: "main",
+        head_branch: "feat/x",
+        title: "T",
+        body: "B",
+        files: [{ path: ".ENV", content_utf8: "SECRET=1" }]
+      }).success,
+      false
+    );
+
+    const symlinkIndexDiff = [
+      "diff --git a/link.txt b/link.txt",
+      "index 1111111..2222222 120000",
+      "--- a/link.txt",
+      "+++ b/link.txt",
+      "@@ -1 +1 @@",
+      "-old",
+      "+/etc/passwd"
+    ].join("\n");
+    assert.throws(
+      () => scanExternalPrDiff({ title: "Modify symlink", body: "test", unifiedDiff: symlinkIndexDiff }, 65_536),
+      SecurityError
+    );
+  });
 });

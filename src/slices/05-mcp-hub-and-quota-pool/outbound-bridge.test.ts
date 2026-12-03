@@ -1208,5 +1208,35 @@ describe("05/outbound-bridge WorkerBridgePort over /bridge/ws", () => {
     assert.equal(h.repos.tasks.getById("task-q-quota")?.status, TaskStatus.SLEEPING_QUOTA);
     assert.equal(h.repos.tasks.getById("task-q-quota")?.reconcile_deadline_ms, null);
     assert.equal(h.repos.accounts.getById("acct-1")?.consecutive_opaque_errors, 1);
+
+    // Coalesced INFO notice must be staged on first SLEEPING_QUOTA entry.
+    const stagedQuotaNotices = h.session.withReadTx((tx) =>
+      tx
+        .prepare(
+          "SELECT effect_kind, payload_json FROM outbox_effects WHERE effect_kind = 'discord_notice' AND idempotency_key LIKE 'quota_sleep_info:%'"
+        )
+        .all()
+    ) as Array<{ effect_kind: string; payload_json: string }>;
+    assert.equal(stagedQuotaNotices.length, 1);
+
+    // Phantom exec_id JOB_RESULT is ignored without creating evidence or mutating account.
+    w.sendJson({
+      type: "JOB_RESULT",
+      job_id: "job-phantom",
+      exec_id: "exec-does-not-exist",
+      idempotency_key: "exec-does-not-exist:1",
+      account_id: "acct-1",
+      status: "SUCCEEDED",
+      exit_code: 0,
+      command: "agy -p",
+      summary: "phantom",
+      diff_stat: "",
+      evidence_chunk_utf8: "should not be written",
+      evidence_truncated: false,
+      finished_at_ms: h.clock.nowMs()
+    });
+    await flushMicrotasks();
+    assert.equal(fs.existsSync(path.join(h.evidenceDir, "exec-does-not-exist.log")), false);
+    assert.equal(h.repos.accounts.getById("acct-1")?.consecutive_opaque_errors, 1);
   });
 });

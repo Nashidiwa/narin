@@ -834,4 +834,96 @@ describe("shared/ssrf", () => {
     assert.equal(truncatedRes.truncated, true);
     assert.equal(truncatedRes.bodyBuffer.byteLength, 512);
   });
+
+  it("enforces allowedPorts on redirects, blocks HTTPS->HTTP downgrades, and enforces default daemonHttpPort self-guard", async () => {
+    let redirectLocation = "https://example.com:8443/internal";
+    const client = createSafeEgressClient({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      daemonHttpHost: "127.0.0.1",
+      daemonHttpPort: 8443,
+      request: (_protocol, _options, callback) => {
+        const req = new EventEmitter() as unknown as ClientRequest;
+        req.write = () => true;
+        req.end = () => {
+          queueMicrotask(() => {
+            callback(
+              makeMockResponse({
+                statusCode: 302,
+                headers: { location: redirectLocation },
+                body: Buffer.alloc(0)
+              })
+            );
+          });
+          return req;
+        };
+        req.destroy = () => req;
+        return req;
+      }
+    });
+
+    // Redirect to non-80/443 port blocked when allowedPorts=[80, 443]
+    await assert.rejects(
+      () =>
+        client.fetchSafe({
+          url: "https://example.com/start",
+          method: "GET",
+          policy: "public_https",
+          allowedPorts: [80, 443],
+          maxRedirects: 2,
+          maxBodyBytes: 4096,
+          maxDecompressedBytes: 4096,
+          timeoutMs: 5000
+        }),
+      SecurityError
+    );
+
+    // HTTPS -> HTTP downgrade redirect blocked even under loopback_allowlisted
+    redirectLocation = "http://localhost:3000/downgrade";
+    await assert.rejects(
+      () =>
+        client.fetchSafe({
+          url: "https://localhost:3443/start",
+          method: "GET",
+          policy: "loopback_allowlisted",
+          allowlistedHosts: ["localhost"],
+          maxRedirects: 2,
+          maxBodyBytes: 4096,
+          maxDecompressedBytes: 4096,
+          timeoutMs: 5000
+        }),
+      SecurityError
+    );
+
+    // Default daemonHttpHost/daemonHttpPort from client deps blocks self-target without per-call override
+    await assert.rejects(
+      () =>
+        client.fetchSafe({
+          url: "http://127.0.0.1:8443/api/status",
+          method: "GET",
+          policy: "loopback_allowlisted",
+          allowlistedHosts: ["127.0.0.1"],
+          maxRedirects: 0,
+          maxBodyBytes: 4096,
+          maxDecompressedBytes: 4096,
+          timeoutMs: 5000
+        }),
+      SecurityError
+    );
+
+    // Unconditional blocks for ::ffff:0:0:0/96, fec0::/10, and AWS IPv6 IMDS fd00:ec2::254 even under private_lan_allowlisted
+    for (const blockedV6 of ["::ffff:0:a9fe:a9fe", "fec0::1", "fd00:ec2::254"]) {
+      assert.throws(
+        () =>
+          validateIpForPolicy({
+            rawIp: blockedV6,
+            targetHostname: blockedV6,
+            targetPort: 80,
+            protocol: "http:",
+            policy: "private_lan_allowlisted",
+            allowlistedHosts: [blockedV6]
+          }),
+        SecurityError
+      );
+    }
+  });
 });

@@ -8,6 +8,7 @@ import {
   OutboxEffectKind,
   OutboxStatus,
   ProjectStatus,
+  RateLimitError,
   SourceChannel,
   SourceChannelSchema,
   StorageError,
@@ -274,6 +275,7 @@ export type HybridRouterOptions = {
   readonly appVersion?: string;
   readonly provider?: string;
   readonly loopBreakerLimits?: Partial<LoopBreakerLimits>;
+  readonly externalPrRateLimits?: { readonly maxPerHour: number; readonly maxPerDay: number };
 };
 
 export interface HybridRouter {
@@ -363,10 +365,16 @@ function approveOutboxRowInTx(
   outboxId: string,
   senderId: string,
   nowMs: number,
-  options: { readonly allowExternalPr: boolean; readonly shaPrefix?: string; readonly ackTainted?: boolean }
+  options: {
+    readonly allowExternalPr: boolean;
+    readonly requiredEffectKind?: string;
+    readonly shaPrefix?: string;
+    readonly ackTainted?: boolean;
+    readonly externalPrRateLimits?: { readonly maxPerHour: number; readonly maxPerDay: number };
+  }
 ): ApproveCommandData {
   const rawRow = tx
-    .prepare("SELECT outbox_id, effect_kind, status, payload_json FROM outbox_effects WHERE outbox_id = ?")
+    .prepare("SELECT outbox_id, effect_kind, status, payload_json, external_ack_at FROM outbox_effects WHERE outbox_id = ?")
     .get(outboxId);
 
   if (rawRow === undefined) {
@@ -388,7 +396,18 @@ function approveOutboxRowInTx(
     );
   }
 
-  if (row.status !== OutboxStatus.AWAITING_APPROVAL) {
+  if (options.requiredEffectKind !== undefined && row.effect_kind !== options.requiredEffectKind) {
+    throw new ApprovalError(
+      `Outbox effect "${outboxId}" has effect_kind "${row.effect_kind}", expected "${options.requiredEffectKind}"`,
+      {
+        code: "OUTBOX_EFFECT_KIND_MISMATCH",
+        details: { outboxId, effectKind: row.effect_kind, expectedEffectKind: options.requiredEffectKind }
+      }
+    );
+  }
+
+  const rawExternalAckAt = (rawRow as Record<string, unknown>)["external_ack_at"];
+  if (row.status !== OutboxStatus.AWAITING_APPROVAL || (rawExternalAckAt !== null && rawExternalAckAt !== undefined)) {
     throw new ApprovalError(
       `Outbox effect "${outboxId}" has status "${row.status}" and cannot be approved`,
       {
@@ -418,16 +437,44 @@ function approveOutboxRowInTx(
       );
     }
     const diffSha = typeof payload["diff_sha256"] === "string" ? payload["diff_sha256"] : null;
-    if (diffSha !== null) {
-      if (!options.shaPrefix || options.shaPrefix.length < 6 || !diffSha.startsWith(options.shaPrefix)) {
-        throw new ApprovalError(
-          `External PR "${outboxId}" approval requires matching diff_sha256 prefix`,
-          {
-            code: "DIFF_SHA_MISMATCH",
-            details: { outboxId }
-          }
-        );
-      }
+    if (diffSha === null) {
+      throw new ApprovalError(
+        `External PR "${outboxId}" is missing required diff_sha256`,
+        {
+          code: "DIFF_SHA_MISSING",
+          details: { outboxId }
+        }
+      );
+    }
+    if (!options.shaPrefix || options.shaPrefix.length < 6 || !diffSha.startsWith(options.shaPrefix)) {
+      throw new ApprovalError(
+        `External PR "${outboxId}" approval requires matching diff_sha256 prefix`,
+        {
+          code: "DIFF_SHA_MISMATCH",
+          details: { outboxId }
+        }
+      );
+    }
+
+    const rateLimits = options.externalPrRateLimits ?? { maxPerHour: 2, maxPerDay: 5 };
+    const counts = tx
+      .prepare(
+        "SELECT " +
+          "count(*) FILTER (WHERE updated_at >= ? AND status IN ('PENDING', 'DISPATCHING', 'ACKED', 'FAILED')) AS hourly_pr_count, " +
+          "count(*) FILTER (WHERE updated_at >= ? AND status IN ('PENDING', 'DISPATCHING', 'ACKED', 'FAILED')) AS daily_pr_count " +
+          "FROM outbox_effects WHERE effect_kind = 'github_external_pr'"
+      )
+      .get(nowMs - 3_600_000, nowMs - 86_400_000) as { hourly_pr_count: number; daily_pr_count: number } | undefined;
+
+    if (Number(counts?.hourly_pr_count ?? 0) >= rateLimits.maxPerHour) {
+      throw new RateLimitError("RateLimitError: rolling hourly external PR approval cap exceeded", {
+        details: { outboxId, maxPerHour: rateLimits.maxPerHour }
+      });
+    }
+    if (Number(counts?.daily_pr_count ?? 0) >= rateLimits.maxPerDay) {
+      throw new RateLimitError("RateLimitError: rolling daily external PR approval cap exceeded", {
+        details: { outboxId, maxPerDay: rateLimits.maxPerDay }
+      });
     }
   }
 
@@ -441,7 +488,7 @@ function approveOutboxRowInTx(
     .prepare(
       `UPDATE outbox_effects
        SET status = 'PENDING', payload_json = ?, updated_at = ?
-       WHERE outbox_id = ? AND status = 'AWAITING_APPROVAL'`
+       WHERE outbox_id = ? AND status = 'AWAITING_APPROVAL' AND external_ack_at IS NULL`
     )
     .run(updatedPayloadJson, nowMs, outboxId);
 
@@ -510,6 +557,7 @@ export function createHybridRouter(options: HybridRouterOptions): HybridRouter {
   const appVersion = options.appVersion ?? DEFAULT_APP_VERSION;
   const provider = options.provider ?? DEFAULT_PROVIDER;
   const taskWindowMs = options.loopBreakerLimits?.taskMs ?? DEFAULT_LOOP_BREAKER_LIMITS.taskMs;
+  const externalPrRateLimits = options.externalPrRateLimits ?? { maxPerHour: 2, maxPerDay: 5 };
 
   const projectRepo = createProjectRepo(session);
   const taskRepo = createTaskRepo(session);
@@ -753,7 +801,16 @@ export function createHybridRouter(options: HybridRouterOptions): HybridRouter {
                error_code = COALESCE(error_code, 'CANCELLED_BY_OPERATOR'),
                error_summary = COALESCE(error_summary, 'Cancelled by operator'),
                finished_at = COALESCE(finished_at, ?)
-           WHERE task_id = ? AND status = 'RUNNING'`
+           WHERE task_id = ? AND status IN ('RUNNING', 'RECONCILING')`
+        ).run(nowMs, taskId);
+
+        tx.prepare(
+          `UPDATE outbox_effects
+           SET status = 'FAILED',
+               updated_at = ?
+           WHERE task_id = ?
+             AND status IN ('AWAITING_APPROVAL', 'PENDING', 'DISPATCHING')
+             AND external_ack_at IS NULL`
         ).run(nowMs, taskId);
 
         if (taskRow.status === TaskStatus.SLEEPING_QUOTA) {
@@ -827,7 +884,10 @@ export function createHybridRouter(options: HybridRouterOptions): HybridRouter {
         throw new ValidationError("Usage: /approve deploy <outboxId>");
       }
       const data = session.withWriteTx((tx) =>
-        approveOutboxRowInTx(tx, outboxId, senderId, nowMs, { allowExternalPr: false })
+        approveOutboxRowInTx(tx, outboxId, senderId, nowMs, {
+          allowExternalPr: false,
+          requiredEffectKind: OutboxEffectKind.NARIN_OPS_ACTION
+        })
       );
       return {
         kind: "deterministic_cmd",
@@ -850,7 +910,8 @@ export function createHybridRouter(options: HybridRouterOptions): HybridRouter {
         approveOutboxRowInTx(tx, outboxId, senderId, nowMs, {
           allowExternalPr: true,
           shaPrefix,
-          ackTainted
+          ackTainted,
+          externalPrRateLimits
         })
       );
       return {

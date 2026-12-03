@@ -301,6 +301,44 @@ describe("06/ops-shim", () => {
     }
   });
 
+  it("caches ops_ipc_token in RAM at construction and succeeds even after token file removal", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-ops-token-cache-"));
+    try {
+      const tokenPath = path.join(tmpDir, "ops_ipc_token");
+      fs.writeFileSync(tokenPath, "cached-secret-token\n", { encoding: "utf8", mode: 0o600 });
+
+      let seenToken = "";
+      const client = createOpsShimClient({
+        allowlistedServices: ["narin.service"],
+        managedApps: ["demo-app"],
+        env: { CREDENTIALS_DIRECTORY: tmpDir },
+        async transport(req) {
+          seenToken = req.token;
+          return {
+            ok: true,
+            result: {
+              exitCode: 0,
+              serviceName: "narin.service",
+              activeState: "active",
+              subState: "running",
+              result: "success",
+              mainPid: 42,
+              currentSha256: null,
+              output: "active"
+            }
+          };
+        }
+      });
+
+      fs.unlinkSync(tokenPath);
+      const status = await client.status("narin.service");
+      assert.equal(status.activeState, "active");
+      assert.equal(seenToken, "cached-secret-token");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("contains zero sudo -n, shell: true, docker.sock, or Config.Env references in ops-shim.ts", () => {
     const source = fs.readFileSync(path.join(import.meta.dirname, "ops-shim.ts"), "utf8");
     assert.equal(/\bsudo\b/.test(source), false);

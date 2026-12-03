@@ -281,6 +281,7 @@ export type SsrfHttpRequestOptions = {
   readonly body?: string;
   readonly policy?: SsrfEgressPolicy;
   readonly allowlistedHosts?: readonly string[];
+  readonly allowedPorts?: readonly number[];
   readonly daemonHttpHost?: string;
   readonly daemonHttpPort?: number;
   readonly maxRedirects: number;

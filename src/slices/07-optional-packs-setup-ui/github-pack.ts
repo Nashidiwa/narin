@@ -51,7 +51,7 @@ export const DEFAULT_GITHUB_MAX_BODY_BYTES = 1_048_576;
 const GIT_SHA_PATTERN = new RegExp("^[a-f0-9]{40}(?:[a-f0-9]{24})?$");
 const GITHUB_OWNER_PATTERN = new RegExp("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$");
 const GITHUB_REPO_PATTERN = new RegExp("^(?!\\.{1,2}$)[A-Za-z0-9_.-]{1,100}$");
-const FORBIDDEN_PR_FILE_PATH_RE = new RegExp("(?:^|/)(?:\\.env[^/]*|\\.github/(?:workflows|actions)/|\\.\\.)");
+const FORBIDDEN_PR_FILE_PATH_RE = new RegExp("(?:^|/)(?:\\.env[^/]*|\\.github/(?:workflows|actions)/|\\.\\.)", "i");
 const FORBIDDEN_DIFF_PATH_RE = new RegExp(
   "(?:^|/)(?:\\.env[^/]*|\\.github/(?:workflows|actions)/|\\.gitmodules$|\\.gitattributes$|\\.husky/|.*\\.(?:pem|key)$)",
   "i"
@@ -468,7 +468,7 @@ export function scanExternalPrDiff(
 
   for (const rawLine of input.unifiedDiff.split("\n")) {
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    if (/\bmode 120000\b/.test(line)) {
+    if (/\bmode 120000\b/.test(line) || /^index\s+[0-9a-f]+\.\.[0-9a-f]+\s+120000\b/i.test(line)) {
       throw new SecurityError("SecurityError: symlinks are forbidden in external PR diffs");
     }
     const isRenameCopy =
@@ -1552,17 +1552,40 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
   };
 }
 
-function buildTurnStateFromContext(ctx: ToolExecutionContext, override?: TurnSecurityContext): TurnSecurityContext {
-  return (
+function isTaskTaintedInDb(session: DbSession | undefined, taskId: string): boolean {
+  if (!session || taskId.trim().length === 0) {
+    return false;
+  }
+  return session.withReadTx((tx) => {
+    const row = tx.prepare("SELECT tainted_context FROM tasks WHERE task_id = ?").get(taskId) as
+      | { tainted_context?: unknown }
+      | undefined;
+    if (!row) {
+      return true;
+    }
+    return row.tainted_context !== 0;
+  });
+}
+
+function buildTurnStateFromContext(
+  ctx: ToolExecutionContext,
+  override?: TurnSecurityContext,
+  session?: DbSession
+): TurnSecurityContext {
+  const dbTainted = isTaskTaintedInDb(session, ctx.taskId);
+  const base =
     override ?? {
       taskId: ctx.taskId,
       tier: "medium",
       sourceChannel: ctx.sourceChannel,
       isScheduledCron: ctx.isScheduledCron,
-      tainted_context: ctx.taintedContext,
+      tainted_context: ctx.taintedContext !== false,
       userIntentProvenance: ctx.userIntentProvenance
-    }
-  );
+    };
+  if (dbTainted && !base.tainted_context) {
+    return { ...base, tainted_context: true };
+  }
+  return base;
 }
 
 /**
@@ -1676,7 +1699,11 @@ export function createGitHubPack(options: CreateGitHubPackOptions = {}): ToolPac
           allowedWhenTainted: false,
 
           async execute(ctx, rawInput): Promise<GitHubCreatePrOutput> {
-            if (ctx.taintedContext || options.turnState?.tainted_context) {
+            if (
+              ctx.taintedContext !== false ||
+              options.turnState?.tainted_context === true ||
+              isTaskTaintedInDb(options.session, ctx.taskId)
+            ) {
               throw new SecurityError("SecurityError: TAINTED_CONTEXT_BLOCKED for mutating tool \"github_create_pr\"", {
                 code: "TAINTED_CONTEXT_BLOCKED"
               });
@@ -1712,7 +1739,11 @@ export function createGitHubPack(options: CreateGitHubPackOptions = {}): ToolPac
           allowedWhenTainted: false,
 
           async execute(ctx, rawInput): Promise<GitHubMergePrOutput> {
-            if (ctx.taintedContext || options.turnState?.tainted_context) {
+            if (
+              ctx.taintedContext !== false ||
+              options.turnState?.tainted_context === true ||
+              isTaskTaintedInDb(options.session, ctx.taskId)
+            ) {
               throw new SecurityError("SecurityError: TAINTED_CONTEXT_BLOCKED for mutating tool \"github_merge_pr\"", {
                 code: "TAINTED_CONTEXT_BLOCKED"
               });
@@ -1749,7 +1780,7 @@ export function createGitHubPack(options: CreateGitHubPackOptions = {}): ToolPac
                 `Invalid github_propose_external_fork_pr input: ${formatZodIssues(parsed.error.issues)}`
               );
             }
-            const turnState = buildTurnStateFromContext(ctx, options.turnState);
+            const turnState = buildTurnStateFromContext(ctx, options.turnState, options.session);
             if (!options.session) {
               const staged = await githubPort.stageExternalForkPr({
                 upstreamOwner: parsed.data.upstream_owner,

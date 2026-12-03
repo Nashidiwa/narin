@@ -304,6 +304,7 @@ export function createInboundMcpHandler(options: InboundMcpHandlerOptions): Inbo
   });
 
   const sessions = new Map<string, McpSessionRecord>();
+  let pendingSessionCreations = 0;
 
   async function closeSessionRecord(record: McpSessionRecord): Promise<void> {
     sessions.delete(record.sessionId);
@@ -658,7 +659,7 @@ export function createInboundMcpHandler(options: InboundMcpHandlerOptions): Inbo
     }
 
     if (isInit) {
-      if (sessions.size >= maxMcpSessions) {
+      if (sessions.size + pendingSessionCreations >= maxMcpSessions) {
         writeJsonRpcHttpError(
           res,
           503,
@@ -669,33 +670,35 @@ export function createInboundMcpHandler(options: InboundMcpHandlerOptions): Inbo
         return;
       }
 
+      pendingSessionCreations += 1;
       const server = createSessionServer(token);
       let createdRecord: McpSessionRecord | undefined;
-      const transport = new NodeStreamableHTTPServerTransport({
-        sessionIdGenerator: () => crypto.randomUUID(),
-        enableJsonResponse,
-        onsessioninitialized: (sessionId) => {
-          createdRecord = {
-            sessionId,
-            tokenId: token.id,
-            server,
-            transport,
-            lastActivityMs: clock.nowMs()
-          };
-          sessions.set(sessionId, createdRecord);
-        },
-        onsessionclosed: async (sessionId) => {
-          const existing = sessions.get(sessionId);
-          if (existing) {
-            await closeSessionRecord(existing);
-          }
-        }
-      });
-
-      await server.connect(transport);
       try {
+        const transport = new NodeStreamableHTTPServerTransport({
+          sessionIdGenerator: () => crypto.randomUUID(),
+          enableJsonResponse,
+          onsessioninitialized: (sessionId) => {
+            createdRecord = {
+              sessionId,
+              tokenId: token.id,
+              server,
+              transport,
+              lastActivityMs: clock.nowMs()
+            };
+            sessions.set(sessionId, createdRecord);
+          },
+          onsessionclosed: async (sessionId) => {
+            const existing = sessions.get(sessionId);
+            if (existing) {
+              await closeSessionRecord(existing);
+            }
+          }
+        });
+
+        await server.connect(transport);
         await dispatchThroughTransport(authedReq, res, transport, parsedBody);
       } finally {
+        pendingSessionCreations = Math.max(0, pendingSessionCreations - 1);
         if (!createdRecord) {
           try {
             await server.close();

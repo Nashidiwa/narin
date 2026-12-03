@@ -104,8 +104,32 @@ function withWrite<T>(target: DbSession | WriteTx, fn: (wtx: WriteTx) => T): T {
   return target.withWriteTx(fn);
 }
 
-function isTaintedOutputPayload(value: unknown): boolean {
-  return value !== null && typeof value === "object" && (value as Record<string, unknown>).tainted === true;
+export function isTaintedOutputPayload(value: unknown): boolean {
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  const rec = value as Record<string, unknown>;
+  if (rec["tainted"] === true) {
+    return true;
+  }
+  if (
+    typeof rec["canonical_path"] === "string" &&
+    rec["canonical_path"].startsWith("/memory/external/")
+  ) {
+    return true;
+  }
+  if (Array.isArray(rec["results"])) {
+    for (const item of rec["results"]) {
+      if (
+        item !== null &&
+        typeof item === "object" &&
+        (item as Record<string, unknown>)["tainted"] === true
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function formatZodIssues(issues: readonly z.core.$ZodIssue[]): string {
@@ -190,12 +214,12 @@ export function compileAuthorizedToolNames(
         (tool) =>
           FAST_ALLOWED_TOOL_SET.has(tool.name) &&
           !tool.mutating &&
-          (!turnState.tainted_context || tool.allowedWhenTainted)
+          (turnState.tainted_context === false || tool.allowedWhenTainted)
       )
       .map((tool) => tool.name);
   }
   return registeredTools
-    .filter((tool) => !turnState.tainted_context || !tool.mutating || tool.allowedWhenTainted)
+    .filter((tool) => turnState.tainted_context === false || !tool.mutating || tool.allowedWhenTainted)
     .map((tool) => tool.name);
 }
 
@@ -217,7 +241,7 @@ export function assertToolExecutionAllowed(
       );
     }
   }
-  if (turnState.tainted_context && descriptor.mutating && !descriptor.allowedWhenTainted) {
+  if (turnState.tainted_context !== false && descriptor.mutating && !descriptor.allowedWhenTainted) {
     throw new SecurityError(
       `SecurityError: TAINTED_CONTEXT_BLOCKED for mutating tool "${descriptor.name}"`,
       {

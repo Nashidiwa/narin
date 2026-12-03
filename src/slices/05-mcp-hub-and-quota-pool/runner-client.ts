@@ -65,7 +65,7 @@ export const DEFAULT_RECONNECT_MAX_MS = 30_000;
 const MAX_LINE_BUFFER_BYTES = 65_536;
 const MAX_DIFF_STAT_BYTES = 16_384;
 
-const SAFE_JOB_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const SAFE_JOB_ID_RE = /^(?!-)(?!.*\.\.)[A-Za-z0-9._-]{1,128}$/;
 const SAFE_PATH_SEGMENT_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const SAFE_KEY_ENV_PATTERNS = [
   /API_KEY/i,
@@ -705,16 +705,20 @@ function buildWorkstationChildEnv(
   return out;
 }
 
+const DEFAULT_GIT_TIMEOUT_MS = 30_000;
+
 function runBoundedProcess(
   spawner: ChildSpawner,
   command: string,
   args: readonly string[],
   cwd: string,
-  maxBytes: number = MAX_DIFF_STAT_BYTES
+  maxBytes: number = MAX_DIFF_STAT_BYTES,
+  timeoutMs: number = DEFAULT_GIT_TIMEOUT_MS
 ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawner(command, args, {
       cwd,
+      env: buildWorkstationChildEnv({}),
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true
@@ -722,6 +726,37 @@ function runBoundedProcess(
     const outBuf = new BoundedEvidenceAccumulator(maxBytes);
     const errBuf = new BoundedEvidenceAccumulator(8192);
     let settled = false;
+    let killEscalationTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanupTimers = (): void => {
+      clearTimeout(timeoutTimer);
+      if (killEscalationTimer !== null) {
+        clearTimeout(killEscalationTimer);
+        killEscalationTimer = null;
+      }
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Ignore kill error on already-exited child.
+      }
+      killEscalationTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore escalation kill error.
+        }
+      }, DEFAULT_KILL_GRACE_MS);
+      killEscalationTimer.unref?.();
+      reject(new StorageError(`Subprocess "${command}" timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timeoutTimer.unref?.();
 
     child.stdout?.on("data", (chunk: Buffer | string) => {
       outBuf.append(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
@@ -732,12 +767,14 @@ function runBoundedProcess(
     child.on("error", (err) => {
       if (!settled) {
         settled = true;
+        cleanupTimers();
         reject(err);
       }
     });
     child.on("close", (code) => {
       if (!settled) {
         settled = true;
+        cleanupTimers();
         resolve({
           exitCode: code ?? -1,
           stdout: outBuf.finalize().text,
@@ -754,10 +791,16 @@ function runBoundedProcess(
 export class NodeGitWorktreeRunner implements GitWorktreeRunner {
   readonly #gitBinary: string;
   readonly #spawner: ChildSpawner;
+  readonly #timeoutMs: number;
 
-  constructor(gitBinary: string = "git", spawner: ChildSpawner = defaultChildSpawner) {
+  constructor(
+    gitBinary: string = "git",
+    spawner: ChildSpawner = defaultChildSpawner,
+    timeoutMs: number = DEFAULT_GIT_TIMEOUT_MS
+  ) {
     this.#gitBinary = gitBinary;
     this.#spawner = spawner;
+    this.#timeoutMs = timeoutMs;
   }
 
   async createWorktree(opts: {
@@ -770,11 +813,44 @@ export class NodeGitWorktreeRunner implements GitWorktreeRunner {
     if (!SAFE_REF_PATTERN.test(opts.repoRef)) {
       throw new ValidationError(`Unsafe repo_ref "${opts.repoRef}"`);
     }
+    if (!opts.detach && !SAFE_REF_PATTERN.test(opts.branchName)) {
+      throw new ValidationError(`Unsafe branchName "${opts.branchName}"`);
+    }
     const args = opts.detach
-      ? ["-C", opts.repoDir, "worktree", "add", "--detach", opts.worktreePath, opts.repoRef]
-      : ["-C", opts.repoDir, "worktree", "add", "-b", opts.branchName, opts.worktreePath, opts.repoRef];
+      ? [
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-C",
+          opts.repoDir,
+          "worktree",
+          "add",
+          "--detach",
+          "--",
+          opts.worktreePath,
+          opts.repoRef
+        ]
+      : [
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-C",
+          opts.repoDir,
+          "worktree",
+          "add",
+          "-b",
+          opts.branchName,
+          "--",
+          opts.worktreePath,
+          opts.repoRef
+        ];
 
-    const res = await runBoundedProcess(this.#spawner, this.#gitBinary, args, opts.repoDir);
+    const res = await runBoundedProcess(
+      this.#spawner,
+      this.#gitBinary,
+      args,
+      opts.repoDir,
+      MAX_DIFF_STAT_BYTES,
+      this.#timeoutMs
+    );
     if (res.exitCode !== 0) {
       throw new StorageError(`git worktree add failed (${res.exitCode}): ${res.stderr.trim() || res.stdout.trim()}`);
     }
@@ -785,7 +861,14 @@ export class NodeGitWorktreeRunner implements GitWorktreeRunner {
       return "";
     }
     try {
-      const res = await runBoundedProcess(this.#spawner, this.#gitBinary, ["-C", worktreePath, "diff", "--stat"], worktreePath);
+      const res = await runBoundedProcess(
+        this.#spawner,
+        this.#gitBinary,
+        ["-c", "core.hooksPath=/dev/null", "-C", worktreePath, "diff", "--stat"],
+        worktreePath,
+        MAX_DIFF_STAT_BYTES,
+        this.#timeoutMs
+      );
       return res.exitCode === 0 ? res.stdout.trim() : "";
     } catch {
       return "";
@@ -801,8 +884,20 @@ export class NodeGitWorktreeRunner implements GitWorktreeRunner {
       await runBoundedProcess(
         this.#spawner,
         this.#gitBinary,
-        ["-C", opts.repoDir, "worktree", "remove", "--force", opts.worktreePath],
-        opts.repoDir
+        [
+          "-c",
+          "core.hooksPath=/dev/null",
+          "-C",
+          opts.repoDir,
+          "worktree",
+          "remove",
+          "--force",
+          "--",
+          opts.worktreePath
+        ],
+        opts.repoDir,
+        MAX_DIFF_STAT_BYTES,
+        this.#timeoutMs
       );
     } catch {
       // Fall through to filesystem cleanup.
@@ -815,8 +910,10 @@ export class NodeGitWorktreeRunner implements GitWorktreeRunner {
         await runBoundedProcess(
           this.#spawner,
           this.#gitBinary,
-          ["-C", opts.repoDir, "branch", "-D", opts.branchName],
-          opts.repoDir
+          ["-c", "core.hooksPath=/dev/null", "-C", opts.repoDir, "branch", "-D", "--", opts.branchName],
+          opts.repoDir,
+          MAX_DIFF_STAT_BYTES,
+          this.#timeoutMs
         );
       } catch {
         // Ignore missing branch on detached worktree.
@@ -839,32 +936,30 @@ function ensureContainedPath(rootDir: string, candidatePath: string): string {
   return resolvedCandidate;
 }
 
-const StreamJsonEventSchema = z
-  .object({
-    type: z.string().optional(),
-    phase: z.enum(["planning", "coding", "testing", "finalizing"]).optional(),
-    summary: z.string().optional(),
-    result: z.string().optional(),
-    message: z.string().optional(),
-    quota_exhausted: z.boolean().optional(),
-    retry_after_ms: z.number().nullable().optional(),
-    retry_after_seconds: z.number().nullable().optional(),
-    opaque_error: z.boolean().optional(),
-    error_code: z.string().nullable().optional(),
-    error_kind: z.string().nullable().optional(),
-    error: z
-      .object({
-        code: z.string().nullable().optional(),
-        kind: z.string().nullable().optional(),
-        message: z.string().nullable().optional(),
-        status: z.number().nullable().optional(),
-        retry_after_ms: z.number().nullable().optional(),
-        retry_after_seconds: z.number().nullable().optional(),
-        opaque_error: z.boolean().optional()
-      })
-      .optional()
-  })
-  .passthrough();
+const StreamJsonEventSchema = z.looseObject({
+  type: z.string().optional(),
+  phase: z.enum(["planning", "coding", "testing", "finalizing"]).optional(),
+  summary: z.string().optional(),
+  result: z.string().optional(),
+  message: z.string().optional(),
+  quota_exhausted: z.boolean().optional(),
+  retry_after_ms: z.number().nullable().optional(),
+  retry_after_seconds: z.number().nullable().optional(),
+  opaque_error: z.boolean().optional(),
+  error_code: z.string().nullable().optional(),
+  error_kind: z.string().nullable().optional(),
+  error: z
+    .object({
+      code: z.string().nullable().optional(),
+      kind: z.string().nullable().optional(),
+      message: z.string().nullable().optional(),
+      status: z.number().nullable().optional(),
+      retry_after_ms: z.number().nullable().optional(),
+      retry_after_seconds: z.number().nullable().optional(),
+      opaque_error: z.boolean().optional()
+    })
+    .optional()
+});
 
 function boundErrorCode(raw: string): string {
   const trimmed = raw.trim();
@@ -977,6 +1072,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
   readonly #activeExecutionsByJobId = new Map<string, ActiveExecutionState>();
   readonly #activeIdempotencyKeys = new Set<string>();
   readonly #inFlightPromises = new Map<string, Promise<BridgeCompletionEvent>>();
+  readonly #pendingAborts = new Map<string, string>();
 
   #sessionEpoch = 0;
   #ws: WebSocketLike | null = null;
@@ -1088,6 +1184,17 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
         socket.terminate();
       }
     }
+    if (this.#inFlightPromises.size > 0) {
+      let graceTimer: ReturnType<typeof setTimeout> | null = null;
+      const gracePromise = new Promise<void>((resolve) => {
+        graceTimer = setTimeout(resolve, this.#killGraceMs + 500);
+        graceTimer.unref?.();
+      });
+      await Promise.race([Promise.allSettled([...this.#inFlightPromises.values()]), gracePromise]);
+      if (graceTimer !== null) {
+        clearTimeout(graceTimer);
+      }
+    }
   }
 
   async executeJob(req: BridgeDispatchRequest, callbacks: ExecutorCallbacks): Promise<BridgeCompletionEvent> {
@@ -1152,6 +1259,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
   async abortJob(jobId: string, reason: string): Promise<void> {
     const active = this.#activeExecutionsByJobId.get(jobId);
     if (!active) {
+      this.#pendingAborts.set(jobId, reason);
       return;
     }
     active.abort(reason, "ABORT");
@@ -1223,6 +1331,39 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       this.#injectPermissionsSettings(worktreePath, req.permissions_allow);
       const profile = await this.#credentialProvider.prepareProfile(req.account_id);
 
+      const pendingAbortReason = this.#pendingAborts.get(req.job_id);
+      if (pendingAbortReason !== undefined) {
+        this.#pendingAborts.delete(req.job_id);
+        const abortedAtMs = this.#clock.nowMs();
+        const abortedResult = this.#syntheticTerminalEvent(
+          req,
+          "ABORTED",
+          -1,
+          pendingAbortReason || "Aborted during worktree setup",
+          ""
+        );
+        this.#ledger.upsertJob(
+          {
+            job_id: req.job_id,
+            exec_id: req.exec_id,
+            idempotency_key: req.idempotency_key,
+            account_id: req.account_id,
+            state: "ABORTED",
+            received_at_ms: receivedAtMs,
+            updated_at_ms: abortedAtMs,
+            worktree_path: worktreePath,
+            result: abortedResult
+          },
+          this.#activeIdempotencyKeys
+        );
+        await this.#worktreeRunner.removeWorktree({
+          repoDir: this.#options.repoDir,
+          worktreePath,
+          branchName
+        });
+        return abortedResult;
+      }
+
       const startedAtMs = this.#clock.nowMs();
       this.#ledger.upsertJob(
         {
@@ -1256,7 +1397,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
         command: `${this.#options.agyBinary ?? "agy"} -p -- <prompt> --output-format stream-json`,
         summary: message,
         diff_stat: "",
-        evidence_chunk_utf8: message.slice(0, MAX_EVIDENCE_CHUNK_BYTES),
+        evidence_chunk_utf8: truncateUtf8WithoutSplitting(Buffer.from(message, "utf8"), MAX_EVIDENCE_CHUNK_BYTES).text,
         evidence_truncated: false,
         finished_at_ms: finishedAtMs
       };
@@ -1276,6 +1417,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       );
       return failedResult;
     } finally {
+      this.#pendingAborts.delete(req.job_id);
       this.#activeExecutionsByJobId.delete(req.job_id);
       this.#activeIdempotencyKeys.delete(req.idempotency_key);
     }
@@ -1337,6 +1479,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
       env: buildWorkstationChildEnv(envOverrides),
+      detached: process.platform !== "win32",
       windowsHide: true
     });
 
@@ -1360,23 +1503,30 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
     let killGraceTimer: ReturnType<typeof setTimeout> | null = null;
     let settled = false;
 
+    const killChildOrGroup = (sig: NodeJS.Signals): void => {
+      if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+        try {
+          process.kill(-child.pid, sig);
+        } catch {
+          // Ignore ESRCH on mocked or non-group child handles.
+        }
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // Best-effort signal delivery.
+      }
+    };
+
     const triggerKill = (reason: string, kind: "ABORT" | "SLEEP" | "IDLE_TIMEOUT" | "TIMEOUT"): void => {
       if (terminationKind !== "NONE") {
         return;
       }
       terminationKind = kind;
       terminationReason = reason;
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Best-effort SIGTERM.
-      }
+      killChildOrGroup("SIGTERM");
       killGraceTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Best-effort SIGKILL.
-        }
+        killChildOrGroup("SIGKILL");
       }, this.#killGraceMs);
       killGraceTimer.unref?.();
     };
@@ -1392,6 +1542,10 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
     });
 
     const processLine = (rawLine: string): void => {
+      const scrubbedLine = redactSecrets(rawLine);
+      if (scrubbedLine.length > 0) {
+        evidence.append(Buffer.from(`${scrubbedLine}\n`, "utf8"));
+      }
       const line = rawLine.trim();
       if (line.length === 0) {
         return;
@@ -1427,7 +1581,6 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
 
     const handleChunk = (chunk: Buffer | string): void => {
       const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-      evidence.append(buf);
       const nowMono = this.#monotonicNowMs();
       lastActivityMonoMs = nowMono;
 
@@ -1569,6 +1722,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
         }
 
         if (streamOutcome.quotaError && terminationKind === "NONE" && exitCode !== 0) {
+          const scrubbedErrorCode = boundErrorCode(redactSecrets(streamOutcome.quotaError.error_code));
           const quotaPayload = {
             job_id: req.job_id,
             exec_id: req.exec_id,
@@ -1576,7 +1730,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
             account_id: req.account_id,
             retry_after_ms: streamOutcome.quotaError.retry_after_ms,
             opaque_error: streamOutcome.quotaError.opaque_error,
-            error_code: streamOutcome.quotaError.error_code,
+            error_code: scrubbedErrorCode,
             ...(streamOutcome.quotaError.error_kind ? { error_kind: streamOutcome.quotaError.error_kind } : {}),
             occurred_at_ms: finishedAtMs
           };

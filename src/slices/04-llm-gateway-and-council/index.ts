@@ -1,8 +1,10 @@
 export {
   LlmToolCallSchema,
   LlmTurnResultSchema,
+  createHttpLlmTransport,
   createLlmClient,
   stripThinkingTags,
+  type HttpLlmTransportOptions,
   type LlmClient,
   type LlmClientCallInput,
   type LlmClientCallOutput,
@@ -17,6 +19,7 @@ export {
   buildTurnLlmPrivacyFields,
   compileAuthorizedToolNames,
   createToolRegistry,
+  isTaintedOutputPayload,
   latchTaintedContext,
   wrapUntrustedExternalContent,
   type BuiltinToolDescriptor,

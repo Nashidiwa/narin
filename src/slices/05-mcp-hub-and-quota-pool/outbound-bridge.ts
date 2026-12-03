@@ -6,6 +6,7 @@ import {
   ExecutionStatus,
   GuardrailError,
   NarinError,
+  OutboxEffectKind,
   SystemClock,
   TaskStatus,
   ValidationError,
@@ -421,6 +422,20 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
   const trackedExecutionsByKey = new Map<string, TrackedExecution>();
   const pendingQueries = new Map<string, PendingQuery>();
   const finalizedExecIds = new Set<string>();
+  const MAX_FINALIZED_EXEC_IDS = 2_048;
+  const markFinalizedExecId = (execId: string): void => {
+    if (finalizedExecIds.has(execId)) {
+      return;
+    }
+    finalizedExecIds.add(execId);
+    while (finalizedExecIds.size > MAX_FINALIZED_EXEC_IDS) {
+      const oldest = finalizedExecIds.values().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      finalizedExecIds.delete(oldest);
+    }
+  };
   const pendingAbortQueue: QueuedAbort[] = [];
   const reconcileTimersByTaskId = new Map<string, BridgeTimerHandle>();
 
@@ -875,12 +890,18 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     }
 
     const existingExec = repos.executions.getById(result.exec_id);
+    if (!existingExec) {
+      logger?.warn("Ignoring JOB_RESULT for unknown exec_id", {
+        execId: result.exec_id,
+        jobId: result.job_id
+      });
+      return;
+    }
     if (
-      existingExec &&
       existingExec.status !== ExecutionStatus.RUNNING &&
       existingExec.status !== ExecutionStatus.RECONCILING
     ) {
-      finalizedExecIds.add(result.exec_id);
+      markFinalizedExecId(result.exec_id);
       logger?.debug("Execution already terminal before JOB_RESULT arrival", {
         execId: result.exec_id,
         status: existingExec.status
@@ -888,19 +909,17 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       return;
     }
 
-    if (existingExec) {
-      const existingTask = repos.tasks.getById(existingExec.task_id);
-      if (existingTask && existingTask.status === TaskStatus.QUARANTINED_MANUAL) {
-        finalizedExecIds.add(result.exec_id);
-        logger?.warn("Ignoring late JOB_RESULT for already QUARANTINED_MANUAL task", {
-          execId: result.exec_id,
-          taskId: existingTask.task_id
-        });
-        return;
-      }
+    const existingTask = repos.tasks.getById(existingExec.task_id);
+    if (existingTask && existingTask.status === TaskStatus.QUARANTINED_MANUAL) {
+      markFinalizedExecId(result.exec_id);
+      logger?.warn("Ignoring late JOB_RESULT for already QUARANTINED_MANUAL task", {
+        execId: result.exec_id,
+        taskId: existingTask.task_id
+      });
+      return;
     }
 
-    finalizedExecIds.add(result.exec_id);
+    markFinalizedExecId(result.exec_id);
 
     const safeCommand = result.command.trim().length > 0 ? result.command : "agy-remote";
     const finishedIso = new Date(result.finished_at_ms).toISOString();
@@ -980,38 +999,60 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     }
 
     const dbExec = repos.executions.getById(frame.exec_id);
+    if (!dbExec) {
+      logger?.warn("Ignoring QUOTA_EXHAUSTED for unknown exec_id", {
+        execId: frame.exec_id,
+        jobId: frame.job_id
+      });
+      return;
+    }
     if (
-      dbExec &&
       dbExec.status !== ExecutionStatus.RUNNING &&
       dbExec.status !== ExecutionStatus.RECONCILING
     ) {
-      finalizedExecIds.add(frame.exec_id);
+      markFinalizedExecId(frame.exec_id);
       return;
     }
 
-    finalizedExecIds.add(frame.exec_id);
+    markFinalizedExecId(frame.exec_id);
 
-    if (dbExec) {
-      const vpsNowMs = clock.nowMs();
-      session.withWriteTx((wtx) => {
-        quotaPool.recordQuotaExhaustion(
+    const vpsNowMs = clock.nowMs();
+    session.withWriteTx((wtx) => {
+      const exhaustion = quotaPool.recordQuotaExhaustion(
+        {
+          accountId: frame.account_id,
+          provider: quotaProvider,
+          execId: frame.exec_id,
+          taskId: dbExec.task_id,
+          retryAfterMs: frame.retry_after_ms,
+          opaqueError: frame.opaque_error,
+          errorCode: frame.error_code,
+          vpsNowMs
+        },
+        wtx
+      );
+      if (exhaustion.emitCoalescedInfo) {
+        outboxDispatcher.stageNoticeOutbox(
           {
-            accountId: frame.account_id,
-            provider: quotaProvider,
             execId: frame.exec_id,
             taskId: dbExec.task_id,
-            retryAfterMs: frame.retry_after_ms,
-            opaqueError: frame.opaque_error,
-            errorCode: frame.error_code,
-            vpsNowMs
+            idempotencyKey: `quota_sleep_info:${frame.exec_id}:${vpsNowMs}`,
+            effectKind: OutboxEffectKind.DISCORD_NOTICE,
+            targetChannel: "discord:alerts",
+            payload: {
+              severity: "INFO",
+              title: "Worker quota pool exhausted; task entering SLEEPING_QUOTA",
+              body: `Account "${frame.account_id}" hit ${frame.error_code}. Coalesced SLEEPING_QUOTA alerts active.`
+            },
+            nowMs: vpsNowMs
           },
           wtx
         );
-        wtx
-          .prepare("UPDATE tasks SET reconcile_deadline_ms = NULL WHERE task_id = ? AND status != 'RECONCILING'")
-          .run(dbExec.task_id);
-      });
-    }
+      }
+      wtx
+        .prepare("UPDATE tasks SET reconcile_deadline_ms = NULL WHERE task_id = ? AND status != 'RECONCILING'")
+        .run(dbExec.task_id);
+    });
 
     quotaExhaustedListeners.emit({
       job_id: frame.job_id,
@@ -1034,51 +1075,55 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     }
 
     const dbExec = repos.executions.getById(frame.exec_id);
+    if (!dbExec) {
+      logger?.warn("Ignoring PAUSED_SLEEP for unknown exec_id", {
+        execId: frame.exec_id,
+        jobId: frame.job_id
+      });
+      return;
+    }
     if (
-      dbExec &&
       dbExec.status !== ExecutionStatus.RUNNING &&
       dbExec.status !== ExecutionStatus.RECONCILING
     ) {
-      finalizedExecIds.add(frame.exec_id);
+      markFinalizedExecId(frame.exec_id);
       return;
     }
 
-    finalizedExecIds.add(frame.exec_id);
+    markFinalizedExecId(frame.exec_id);
 
-    if (dbExec) {
-      const nowMs = clock.nowMs();
-      session.withWriteTx((wtx) => {
-        repos.executions.complete(
-          {
-            exec_id: frame.exec_id,
-            status: ExecutionStatus.FAILED,
-            finished_at: frame.occurred_at_ms,
-            error_code: "PAUSED_SLEEP",
-            error_summary: `Workstation sleep jump detected (${frame.detected_jump_ms} ms, ${frame.action_taken})`
-          },
-          wtx
-        );
-
+    const nowMs = clock.nowMs();
+    session.withWriteTx((wtx) => {
+      repos.executions.complete(
+        {
+          exec_id: frame.exec_id,
+          status: ExecutionStatus.FAILED,
+          finished_at: frame.occurred_at_ms,
+          error_code: "PAUSED_SLEEP",
+          error_summary: `Workstation sleep jump detected (${frame.detected_jump_ms} ms, ${frame.action_taken})`
+        },
         wtx
-          .prepare(
-            `UPDATE outbox_effects
-             SET status = 'FAILED', updated_at = ?
-             WHERE exec_id = ? AND status IN ('PENDING', 'DISPATCHING')`
-          )
-          .run(nowMs, frame.exec_id);
+      );
 
-        repos.tasks.transitionStatus(
-          {
-            task_id: dbExec.task_id,
-            status: TaskStatus.QUEUED,
-            status_reason: "PAUSED_SLEEP",
-            reconcile_deadline_ms: null,
-            updated_at: nowMs
-          },
-          wtx
-        );
-      });
-    }
+      wtx
+        .prepare(
+          `UPDATE outbox_effects
+           SET status = 'FAILED', updated_at = ?
+           WHERE exec_id = ? AND status IN ('PENDING', 'DISPATCHING')`
+        )
+        .run(nowMs, frame.exec_id);
+
+      repos.tasks.transitionStatus(
+        {
+          task_id: dbExec.task_id,
+          status: TaskStatus.QUEUED,
+          status_reason: "PAUSED_SLEEP",
+          reconcile_deadline_ms: null,
+          updated_at: nowMs
+        },
+        wtx
+      );
+    });
 
     pausedSleepListeners.emit({
       job_id: frame.job_id,

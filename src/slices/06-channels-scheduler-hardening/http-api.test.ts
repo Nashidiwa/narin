@@ -643,4 +643,65 @@ describe("06/http-api server, auth, AGPL-3.0 §13, /mcp, /bridge/ws, and /dashbo
     await outboundBridge.close();
     await inboundMcp.close();
   });
+
+  it("serves GET /about with AGPL Link header, normalized /dashboard/events/ cap, and apiEnabled=false gating", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-http-step5-"));
+    tempDirs.push(dir);
+    const socketPath = makeTestSocketPath(dir, "http-step5");
+    const licensePath = path.join(dir, "LICENSE");
+    fs.writeFileSync(licensePath, "AGPL-3.0\n", "utf8");
+
+    const mockDashboard: DashboardUiPort = {
+      enabled: true,
+      mountRoutes(register) {
+        register("GET", "/dashboard/events", (_req, res) => {
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "text/event-stream");
+          res.end("event: ping\ndata: {}\n\n");
+        });
+      },
+      publishTelemetryEvent() {},
+      async dispose() {}
+    };
+
+    const server = createHttpApiServer({
+      http: {
+        host: "127.0.0.1",
+        port: 0,
+        tls: { enabled: false, requireClientCert: false }
+      },
+      apiEnabled: false,
+      listenSocketPath: socketPath,
+      tokens: [],
+      sourceUrl: "https://github.com/example/narin",
+      appVersion: "1.0.0",
+      gitCommit: "deadbeef",
+      licensePath,
+      dashboardUi: mockDashboard,
+      dashboardGuard: { enabled: true, maxSseClients: 1 }
+    });
+    servers.push(server);
+    await server.start();
+
+    const health = await httpRequest(socketPath, "GET", "/health", { headers: { Host: "127.0.0.1" } });
+    assert.equal(health.status, 200);
+    assert.equal(health.headers.link, '<https://github.com/example/narin>; rel="source"');
+
+    const about = await httpRequest(socketPath, "GET", "/about");
+    assert.equal(about.status, 200);
+    assert.equal(about.headers.link, '<https://github.com/example/narin>; rel="source"');
+    const aboutJson = JSON.parse(about.body) as Record<string, unknown>;
+    assert.equal(aboutJson.name, "narin");
+    assert.equal(aboutJson.version, "1.0.0");
+    assert.equal(aboutJson.commit, "deadbeef");
+    assert.equal(aboutJson.license, "AGPL-3.0-or-later");
+
+    const disabledApi = await httpRequest(socketPath, "GET", "/api/status");
+    assert.equal(disabledApi.status, 404);
+
+    const trailingSse = await httpRequest(socketPath, "GET", "/dashboard/events/", {
+      headers: { Host: "127.0.0.1", "Sec-Fetch-Site": "same-origin" }
+    });
+    assert.equal(trailingSse.status, 200);
+  });
 });

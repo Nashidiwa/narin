@@ -560,4 +560,177 @@ describe("02/boot-recovery synchronous boot gate & reconcile expiry", () => {
       0
     );
   });
+
+  it("recovers RUNNING executions/tasks paired with PENDING notification outbox or REJECTED outbox on first boot", () => {
+    const env = setupEnv({ initialMs: 1_700_000_000_000 });
+    fs.writeFileSync(env.cgroupEventsPath, "oom 0\noom_kill 0\n", "utf8");
+    const now = env.clock.nowMs();
+
+    env.repos.tasks.create({
+      task_id: "t-pending-notice",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-pn",
+      status: TaskStatus.RUNNING,
+      payload_json: "{}",
+      now_ms: now
+    });
+    env.repos.executions.create({
+      exec_id: "exec-pn",
+      task_id: "t-pending-notice",
+      execution_kind: ExecutionKind.LOCAL_TURN,
+      step: 1,
+      idempotency_key: "exec-pn:1",
+      status: ExecutionStatus.RUNNING,
+      started_at: now
+    });
+    env.session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT INTO outbox_effects (
+           outbox_id, exec_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        "ob-pn",
+        "exec-pn",
+        "t-pending-notice",
+        1,
+        "ob-pn:1",
+        OutboxEffectKind.DISCORD_NOTICE,
+        "discord:alerts",
+        JSON.stringify({ severity: "INFO", title: "Notice", body: "Pending notice" }),
+        OutboxStatus.PENDING,
+        now,
+        now
+      );
+    });
+
+    env.repos.tasks.create({
+      task_id: "t-rejected-ob",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-ro",
+      status: TaskStatus.RUNNING,
+      payload_json: "{}",
+      now_ms: now
+    });
+    env.repos.executions.create({
+      exec_id: "exec-ro",
+      task_id: "t-rejected-ob",
+      execution_kind: ExecutionKind.LOCAL_TURN,
+      step: 1,
+      idempotency_key: "exec-ro:1",
+      status: ExecutionStatus.RUNNING,
+      started_at: now
+    });
+    env.session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT INTO outbox_effects (
+           outbox_id, exec_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        "ob-ro",
+        "exec-ro",
+        "t-rejected-ob",
+        1,
+        "ob-ro:1",
+        OutboxEffectKind.NARIN_OPS_ACTION,
+        "narin-ops",
+        JSON.stringify({ app_id: "demo" }),
+        OutboxStatus.REJECTED,
+        now,
+        now
+      );
+    });
+
+    const boot = runBootRecoveryGate({
+      session: env.session,
+      cgroupTelemetry: env.cgroupTelemetry,
+      outbox: env.outbox,
+      stateDir: env.stateDir,
+      clock: env.clock,
+      logger: env.logger
+    });
+
+    assert.equal(boot.suppressedNotificationsCount, 1);
+    assert.equal(boot.inFlightCount, 2);
+    assert.equal(env.outbox.getById("ob-pn")?.status, OutboxStatus.RECOVERED_SUPPRESSED);
+    assert.equal(env.repos.executions.getById("exec-pn")?.status, ExecutionStatus.CRASHED_UNKNOWN);
+    assert.equal(env.repos.executions.getById("exec-ro")?.status, ExecutionStatus.CRASHED_UNKNOWN);
+    assert.equal(env.repos.tasks.getById("t-pending-notice")?.status, TaskStatus.CRASHED_UNKNOWN);
+    assert.equal(env.repos.tasks.getById("t-rejected-ob")?.status, TaskStatus.CRASHED_UNKNOWN);
+  });
+
+  it("preserves reconcile_deadline_ms across repeated boots and never resurrects FAILED cancelled tasks", () => {
+    const env = setupEnv({ initialMs: 1_700_000_000_000 });
+    fs.writeFileSync(env.cgroupEventsPath, "oom 0\noom_kill 0\n", "utf8");
+    const firstNow = env.clock.nowMs();
+
+    env.repos.tasks.create({
+      task_id: "t-rec-keep",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-rk",
+      status: TaskStatus.RECONCILING,
+      reconcile_deadline_ms: firstNow + 900_000,
+      payload_json: "{}",
+      now_ms: firstNow
+    });
+    env.repos.executions.create({
+      exec_id: "exec-rk",
+      task_id: "t-rec-keep",
+      execution_kind: ExecutionKind.REMOTE_ANTIGRAVITY,
+      step: 1,
+      idempotency_key: "exec-rk:1",
+      status: ExecutionStatus.RECONCILING,
+      started_at: firstNow
+    });
+    env.session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT INTO outbox_effects (
+           outbox_id, exec_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, created_at, updated_at
+         ) VALUES ('ob-rk', 'exec-rk', 't-rec-keep', 1, 'ob-rk:1', 'antigravity_dispatch', 'ws:1', '{}', 'DISPATCHING', ?, ?)`
+      ).run(firstNow, firstNow);
+    });
+
+    env.repos.tasks.create({
+      task_id: "t-cancelled-keep",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-ck",
+      status: TaskStatus.FAILED,
+      status_reason: "CANCELLED_BY_OPERATOR",
+      payload_json: "{}",
+      now_ms: firstNow
+    });
+    env.repos.executions.create({
+      exec_id: "exec-ck",
+      task_id: "t-cancelled-keep",
+      execution_kind: ExecutionKind.REMOTE_ANTIGRAVITY,
+      step: 1,
+      idempotency_key: "exec-ck:1",
+      status: ExecutionStatus.FAILED,
+      started_at: firstNow
+    });
+    env.session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT INTO outbox_effects (
+           outbox_id, exec_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, created_at, updated_at
+         ) VALUES ('ob-ck', 'exec-ck', 't-cancelled-keep', 1, 'ob-ck:1', 'antigravity_dispatch', 'ws:1', '{}', 'DISPATCHING', ?, ?)`
+      ).run(firstNow, firstNow);
+    });
+
+    env.clock.advanceBy(300_000);
+    runBootRecoveryGate({
+      session: env.session,
+      cgroupTelemetry: env.cgroupTelemetry,
+      outbox: env.outbox,
+      stateDir: env.stateDir,
+      clock: env.clock,
+      logger: env.logger
+    });
+
+    assert.equal(env.repos.tasks.getById("t-rec-keep")?.reconcile_deadline_ms, firstNow + 900_000);
+    assert.equal(env.repos.tasks.getById("t-cancelled-keep")?.status, TaskStatus.FAILED);
+    assert.equal(env.repos.tasks.getById("t-cancelled-keep")?.status_reason, "CANCELLED_BY_OPERATOR");
+  });
 });

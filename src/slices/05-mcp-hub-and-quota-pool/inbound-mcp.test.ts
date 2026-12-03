@@ -791,4 +791,26 @@ describe("05/inbound-mcp Streamable HTTP /mcp router", () => {
       "ext-log-032"
     );
   });
+
+  it("enforces maxMcpSessions reservation under concurrent initialize requests", async () => {
+    const { mcpUrl, socketFetch } = await setupEnv({ maxMcpSessions: 1 });
+    const initPayload = (id: number) => ({
+      jsonrpc: "2.0",
+      id,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: `concurrent-${id}`, version: "1.0.0" }
+      }
+    });
+
+    const [resA, resB] = await Promise.all([
+      rawMcpPost(mcpUrl, socketFetch, TOK_READ_1, initPayload(301)),
+      rawMcpPost(mcpUrl, socketFetch, TOK_READ_1, initPayload(302))
+    ]);
+
+    const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 503]);
+  });
 });

@@ -295,4 +295,65 @@ describe("06/scheduler CronScheduler", () => {
     assert.equal(recRow?.["status"], TaskStatus.QUARANTINED_MANUAL);
     assert.equal(recRow?.["status_reason"], "RECONCILE_DEADLINE_EXPIRED");
   });
+
+  it("isolates AuditorService failures on health_probe anomalies so PROBE_ANOMALY transitions to FAILED and onProbeAnomaly still fires", async () => {
+    const { dbPath, stateDir, evidenceDir, cgroupEventsPath, clock, session } = setupTestEnv();
+
+    const walWatchdog = createWalWatchdog({ session, dbPath });
+    const evidenceStore = createEvidenceStore({ evidenceDir, clock });
+    const cgroupTelemetry = createCgroupTelemetry({
+      stateDir,
+      cgroupEventsPath,
+      session,
+      clock
+    });
+    const quotaPool = createQuotaPoolService({ session, clock });
+    const outbox = createOutboxDispatcher({ session, clock });
+    const auditorService = createAuditorService({ session, clock });
+
+    let anomalyCallbackCount = 0;
+    const scheduler = createCronScheduler({
+      session,
+      stateDir,
+      walWatchdog,
+      evidenceStore,
+      cgroupTelemetry,
+      quotaPool,
+      outbox,
+      hostOps: createHealthyHostOps(),
+      auditorService,
+      auditorEvaluate: async () => {
+        throw new Error("Upstream LLM timeout during probe audit");
+      },
+      httpHealthProbe: async () => ({
+        ok: false,
+        statusCode: 503,
+        url: "http://127.0.0.1:8443/health",
+        error: "service unavailable"
+      }),
+      onProbeAnomaly: async () => {
+        anomalyCallbackCount += 1;
+      },
+      clock
+    });
+    schedulers.push(scheduler);
+
+    const status = await scheduler.runJobNow("health_probe");
+    assert.equal(status, "ANOMALY");
+    assert.equal(anomalyCallbackCount, 1);
+
+    const runningCount = session.withReadTx((tx) =>
+      tx.prepare("SELECT COUNT(*) AS cnt FROM tasks WHERE status = 'RUNNING'").get()
+    ) as { cnt: number };
+    assert.equal(runningCount.cnt, 0);
+
+    const failedProbe = session.withReadTx((tx) =>
+      tx.prepare("SELECT status, status_reason FROM tasks WHERE task_kind = 'probe_anomaly'").get()
+    );
+    assert.equal(failedProbe?.["status"], TaskStatus.FAILED);
+    assert.equal(failedProbe?.["status_reason"], "AUDITOR_ERROR");
+
+    // Idle WAL checkpoint succeeds because no task is stranded in RUNNING.
+    assert.equal(await scheduler.runJobNow("wal_checkpoint"), "OK");
+  });
 });

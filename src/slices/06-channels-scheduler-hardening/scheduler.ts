@@ -587,33 +587,58 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
         auditorTaskId = created.taskId;
         auditorExecId = created.execId;
 
-        const auditRes = await auditorService.auditExecution({
-          taskId: created.taskId,
-          execId: created.execId,
-          taskKind: TaskKind.PROBE_ANOMALY,
-          conflictDetected: false,
-          summary: anomalies.join("; "),
-          nowMs: checkedAtMs,
-          ...(auditorEvaluate ? { evaluate: auditorEvaluate } : {})
-        });
-        auditorWoken = auditRes.woken;
+        try {
+          const auditRes = await auditorService.auditExecution({
+            taskId: created.taskId,
+            execId: created.execId,
+            taskKind: TaskKind.PROBE_ANOMALY,
+            conflictDetected: false,
+            summary: anomalies.join("; "),
+            nowMs: checkedAtMs,
+            ...(auditorEvaluate ? { evaluate: auditorEvaluate } : {})
+          });
+          auditorWoken = auditRes.woken;
 
-        if (auditRes.verdict?.severity !== "VETO_BLOCKING") {
-          const finishedAt = clock.nowMs();
+          if (auditRes.verdict?.severity !== "VETO_BLOCKING") {
+            const finishedAt = clock.nowMs();
+            session.withWriteTx((tx) => {
+              tx.prepare(
+                `UPDATE executions
+                 SET status = 'COMPLETED', finished_at = COALESCE(finished_at, ?)
+                 WHERE exec_id = ? AND status = 'RUNNING'`
+              ).run(finishedAt, created.execId);
+              tx.prepare(
+                `UPDATE tasks
+                 SET status = 'COMPLETED',
+                     status_reason = ?,
+                     completed_at = COALESCE(completed_at, ?),
+                     updated_at = ?
+                 WHERE task_id = ? AND status = 'RUNNING'`
+              ).run(auditRes.verdict?.reason ?? "PROBE_AUDITED", finishedAt, finishedAt, created.taskId);
+            });
+          }
+        } catch (err) {
+          const failedAt = clock.nowMs();
+          const errMsg = err instanceof Error ? err.message : String(err);
+          logger?.warn("AuditorService evaluation failed for health probe anomaly", {
+            taskId: created.taskId,
+            execId: created.execId,
+            error: errMsg
+          });
           session.withWriteTx((tx) => {
             tx.prepare(
               `UPDATE executions
-               SET status = 'COMPLETED', finished_at = COALESCE(finished_at, ?)
+               SET status = 'FAILED', error_code = 'AUDITOR_ERROR', error_summary = ?, finished_at = COALESCE(finished_at, ?)
                WHERE exec_id = ? AND status = 'RUNNING'`
-            ).run(finishedAt, created.execId);
+            ).run(errMsg.slice(0, 240), failedAt, created.execId);
             tx.prepare(
               `UPDATE tasks
-               SET status = 'COMPLETED',
-                   status_reason = ?,
+               SET status = 'FAILED',
+                   status_reason = 'AUDITOR_ERROR',
                    completed_at = COALESCE(completed_at, ?),
                    updated_at = ?
                WHERE task_id = ? AND status = 'RUNNING'`
-            ).run(auditRes.verdict?.reason ?? "PROBE_AUDITED", finishedAt, finishedAt, created.taskId);
+            ).run(failedAt, failedAt, created.taskId);
           });
         }
       }

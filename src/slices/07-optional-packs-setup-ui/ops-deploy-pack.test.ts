@@ -868,4 +868,127 @@ describe("07/ops-deploy-pack FORK-6 staging gate, taint guard, and 30s auto-roll
       RateLimitError
     );
   });
+
+  it("quarantines task and returns FAILED when post-swap rollbackProd throws or exits non-zero, and fails closed on missing task row", async () => {
+    const fx = setupFixture();
+
+    // 1. Missing task row fails closed on mutating ops_stage_deploy.
+    const pack = createOpsDeployPack({
+      session: fx.session,
+      hostOps: {
+        async status() {
+          return { exitCode: 0, serviceName: "narin.service", activeState: "active", subState: "running", result: "success", mainPid: 1, currentSha256: null };
+        },
+        async readLogs() {
+          return { exitCode: 0, lines: [] };
+        },
+        async restartService() {
+          return { exitCode: 0, output: "ok" };
+        },
+        async stageDeploy(appId, sha) {
+          return { exitCode: 0, appId, artifactSha256: sha, stagedPath: `/opt/apps/${appId}/releases/${sha}`, smokePassed: true, output: "ok" };
+        },
+        async promoteProd(appId, sha) {
+          return { exitCode: 0, appId, artifactSha256: sha, swapped: true, outcome: "PROMOTED", activeSha256: sha, probeSeconds: 30, output: "ok" };
+        },
+        async rollbackProd(appId) {
+          return { exitCode: 0, appId, activeSha256: SHA_A, output: "rolled back" };
+        }
+      },
+      evidenceStore: fx.evidenceStore,
+      clock: fx.clock
+    });
+    const smokeTool = pack.tools().find((t) => t.name === "staging_smoke")!;
+    await assert.rejects(
+      () =>
+        smokeTool.execute(
+          {
+            ...fx.makeCtx(false),
+            taskId: "non-existent-task-id"
+          },
+          { app_id: "demo-app", artifact_sha256: SHA_A },
+          new AbortController().signal
+        ),
+      (err: unknown) => err instanceof SecurityError && err.code === "TAINTED_CONTEXT_BLOCKED"
+    );
+
+    // 2. Post-swap rollbackProd returning exitCode 1 marks outbox FAILED and quarantines task.
+    stageExecutionAndOutbox(fx.session, {
+      execId: "exec-rb-fail-exit",
+      outboxId: "ob-rb-fail-exit",
+      taskId: fx.task.task_id,
+      executionKind: "local_script",
+      effectKind: OutboxEffectKind.NARIN_OPS_ACTION,
+      targetChannel: "narin-ops",
+      payloadJson: JSON.stringify({ action: "promote-prod", app_id: "demo-app", artifact_sha256: SHA_B }),
+      status: "PENDING",
+      nowMs: fx.clock.nowMs()
+    });
+    const resNonZero = await promoteProdWithAutoRollback(
+      fx.session,
+      {
+        async promoteProd() {
+          return { exitCode: 1, swapped: true, outcome: "FAILED", activeSha256: SHA_B };
+        },
+        async rollbackProd() {
+          return { exitCode: 1, activeSha256: SHA_B };
+        }
+      },
+      {
+        outbox_id: "ob-rb-fail-exit",
+        idempotency_key: "exec-rb-fail-exit:1",
+        payload_json: JSON.stringify({ action: "promote-prod", app_id: "demo-app", artifact_sha256: SHA_B }),
+        status: "PENDING",
+        external_ack_at: null
+      },
+      () => fx.clock.advanceBy(100)
+    );
+    assert.equal(resNonZero.outcome, "FAILED");
+    assert.equal(fx.repos.tasks.getById(fx.task.task_id)?.status, TaskStatus.QUARANTINED_MANUAL);
+    assert.equal(fx.repos.tasks.getById(fx.task.task_id)?.status_reason, "PROD_ROLLBACK_FAILED");
+
+    // 3. Post-swap rollbackProd throwing IPC error marks outbox FAILED and quarantines task.
+    fx.repos.tasks.create({
+      task_id: "task-rb-throw",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-rb-throw",
+      status: TaskStatus.RUNNING,
+      payload_json: "{}",
+      now_ms: fx.clock.nowMs()
+    });
+    stageExecutionAndOutbox(fx.session, {
+      execId: "exec-rb-throw",
+      outboxId: "ob-rb-throw",
+      taskId: "task-rb-throw",
+      executionKind: "local_script",
+      effectKind: OutboxEffectKind.NARIN_OPS_ACTION,
+      targetChannel: "narin-ops",
+      payloadJson: JSON.stringify({ action: "promote-prod", app_id: "demo-app", artifact_sha256: SHA_B }),
+      status: "PENDING",
+      nowMs: fx.clock.nowMs()
+    });
+    const resThrow = await promoteProdWithAutoRollback(
+      fx.session,
+      {
+        async promoteProd() {
+          return { exitCode: 1, swapped: true, outcome: "FAILED", activeSha256: SHA_B };
+        },
+        async rollbackProd() {
+          throw new Error("ops.sock connection reset");
+        }
+      },
+      {
+        outbox_id: "ob-rb-throw",
+        idempotency_key: "exec-rb-throw:1",
+        payload_json: JSON.stringify({ action: "promote-prod", app_id: "demo-app", artifact_sha256: SHA_B }),
+        status: "PENDING",
+        external_ack_at: null
+      },
+      () => fx.clock.advanceBy(100)
+    );
+    assert.equal(resThrow.outcome, "FAILED");
+    assert.equal(fx.repos.tasks.getById("task-rb-throw")?.status, TaskStatus.QUARANTINED_MANUAL);
+    assert.equal(fx.repos.executions.getById("exec-rb-throw")?.error_code, "PROD_ROLLBACK_FAILED");
+  });
 });

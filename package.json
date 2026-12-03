@@ -12,7 +12,8 @@
     "start": "node --max-old-space-size=128 --optimize-for-size dist/app/daemon.js",
     "test": "node --max-old-space-size=128 --optimize-for-size --test \"src/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "build": "tsc -p tsconfig.build.json"
+    "build": "tsc -p tsconfig.build.json",
+    "check:licenses": "node scripts/check-licenses.mjs"
   },
   "dependencies": {
     "@clack/prompts": "^1.9.0",

@@ -7,6 +7,7 @@ import { z } from "zod/v4";
 import {
   AgentTier,
   BudgetExceededError,
+  ConfigError,
   NarinError,
   RateLimitError,
   TestClock,
@@ -15,11 +16,14 @@ import {
   type LlmCompletionRequest,
   type LlmCompletionResult,
   type LlmTransportError,
-  type LlmTransportPort
+  type LlmTransportPort,
+  type SafeEgressClient,
+  type SsrfHttpRequestOptions
 } from "../../shared/index.ts";
 import { openDbSession, runMigrations } from "../01-runtime-and-storage/index.ts";
 import { createBudgetBreaker, type BudgetBreaker } from "../02-guardrails-and-recovery/index.ts";
 import {
+  createHttpLlmTransport,
   createLlmClient,
   stripThinkingTags,
   type LlmClientCallOutput
@@ -581,6 +585,134 @@ describe("04/llm-client pre-call reservation, abort reconciliation & structured 
     assert.equal(
       withoutIdempotencyKey.tool_calls[0]?.call_id,
       `${withoutIdempotencyKey.reservationId}:call:0`
+    );
+  });
+
+  it("createHttpLlmTransport dispatches openai, anthropic, and gemini via SafeEgressClient and maps errors", async () => {
+    const clock = new TestClock(1_700_000_500_000);
+    const seen: SsrfHttpRequestOptions[] = [];
+    let nextStatus = 200;
+    let nextBody: unknown = {};
+
+    const mockEgress: SafeEgressClient = {
+      async fetchSafe(opts) {
+        seen.push(opts);
+        return {
+          finalUrl: opts.url,
+          status: nextStatus,
+          headers: { "content-type": "application/json", "retry-after": "3" },
+          bodyBuffer: Buffer.from(JSON.stringify(nextBody), "utf8"),
+          truncated: false
+        };
+      }
+    };
+
+    const transport = createHttpLlmTransport({
+      config: {
+        tierHourlyTokenLimits: { fast: 1000, medium: 2000, heavy: 5000 },
+        globalHourlyTokenLimit: 10_000,
+        tiers: {
+          fast: { provider: "openai", model: "gpt-4o-mini", secretRef: "OPENAI_API_KEY" },
+          medium: { provider: "anthropic", model: "claude-sonnet", secretRef: "ANTHROPIC_API_KEY" },
+          heavy: { provider: "gemini", model: "gemini-2.5-pro", secretRef: "GEMINI_API_KEY" }
+        }
+      },
+      egressClient: mockEgress,
+      env: {
+        OPENAI_API_KEY: "sk-openai-test",
+        ANTHROPIC_API_KEY: "sk-ant-test",
+        GEMINI_API_KEY: "gk-gemini-test"
+      },
+      clock
+    });
+
+    const ac = new AbortController();
+
+    // 1. OpenAI
+    nextBody = {
+      model: "gpt-4o-mini",
+      choices: [
+        {
+          message: {
+            content: "ok-openai",
+            tool_calls: [{ id: "tc_1", type: "function", function: { name: "get_status", arguments: "{\"task_id\":\"t1\"}" } }]
+          },
+          finish_reason: "tool_calls"
+        }
+      ],
+      usage: { prompt_tokens: 11, completion_tokens: 7 }
+    };
+    const oaRes = await transport.completeTurn(createBaseRequest({ tier: AgentTier.FAST }), ac.signal);
+    assert.equal(oaRes.raw_text, "ok-openai");
+    assert.equal(oaRes.finish_reason, "tool_calls");
+    assert.equal(oaRes.tool_calls[0]?.name, "get_status");
+    assert.deepEqual(oaRes.tool_calls[0]?.arguments, { task_id: "t1" });
+    assert.equal(seen.at(-1)?.url, "https://api.openai.com/v1/chat/completions");
+
+    // 2. Anthropic
+    nextBody = {
+      model: "claude-sonnet",
+      content: [
+        { type: "text", text: "ok-anthropic" },
+        { type: "tool_use", id: "toolu_1", name: "search_memory", input: { query: "wal" } }
+      ],
+      stop_reason: "tool_use",
+      usage: { input_tokens: 15, output_tokens: 9 }
+    };
+    const antRes = await transport.completeTurn(createBaseRequest({ tier: AgentTier.MEDIUM }), ac.signal);
+    assert.equal(antRes.raw_text, "ok-anthropic");
+    assert.equal(antRes.tool_calls[0]?.call_id, "toolu_1");
+    assert.equal(antRes.input_tokens, 15);
+    assert.equal(seen.at(-1)?.url, "https://api.anthropic.com/v1/messages");
+
+    // 3. Gemini
+    nextBody = {
+      candidates: [
+        {
+          content: { parts: [{ text: "ok-gemini" }, { functionCall: { name: "get_status", args: {} } }] },
+          finishReason: "STOP"
+        }
+      ],
+      usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 5 }
+    };
+    const gemRes = await transport.completeTurn(createBaseRequest({ tier: AgentTier.HEAVY }), ac.signal);
+    assert.equal(gemRes.raw_text, "ok-gemini");
+    assert.equal(gemRes.tool_calls[0]?.name, "get_status");
+    assert.equal(gemRes.output_tokens, 5);
+    assert.match(seen.at(-1)?.url ?? "", /https:\/\/generativelanguage\.googleapis\.com\/v1beta\/models\/gemini-2\.5-pro:generateContent/);
+    assert.equal(seen.at(-1)?.headers?.["x-goog-api-key"], "gk-gemini-test");
+
+    // 4. Missing API key throws ConfigError
+    const noKeyTransport = createHttpLlmTransport({
+      config: {
+        tierHourlyTokenLimits: { fast: 1000, medium: 2000, heavy: 5000 },
+        globalHourlyTokenLimit: 10_000,
+        tiers: {
+          fast: { provider: "openai", model: "gpt-4o-mini", secretRef: "MISSING_KEY" },
+          medium: { provider: "anthropic", model: "claude-sonnet", secretRef: "MISSING_KEY" },
+          heavy: { provider: "gemini", model: "gemini-2.5-pro", secretRef: "MISSING_KEY" }
+        }
+      },
+      egressClient: mockEgress,
+      env: {},
+      clock
+    });
+    await assert.rejects(
+      () => noKeyTransport.completeTurn(createBaseRequest({ tier: AgentTier.FAST }), ac.signal),
+      ConfigError
+    );
+
+    // 5. HTTP 429 maps to LlmTransportError with pre_first_byte: true & retry_after_ms
+    nextStatus = 429;
+    nextBody = { error: "rate limit" };
+    await assert.rejects(
+      () => transport.completeTurn(createBaseRequest({ tier: AgentTier.FAST }), ac.signal),
+      (err: unknown) =>
+        typeof err === "object" &&
+        err !== null &&
+        (err as LlmTransportError).kind === "TRANSIENT_RATE_LIMIT" &&
+        (err as LlmTransportError).retry_after_ms === 3000 &&
+        (err as LlmTransportError).pre_first_byte === true
     );
   });
 });

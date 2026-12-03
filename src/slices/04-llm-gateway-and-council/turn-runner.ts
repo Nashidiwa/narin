@@ -69,6 +69,7 @@ import type { LlmClient, LlmClientCallOutput } from "./llm-client.ts";
 import {
   assertToolExecutionAllowed,
   buildTurnLlmPrivacyFields,
+  isTaintedOutputPayload,
   latchTaintedContext,
   wrapUntrustedExternalContent,
   type BuiltinToolDescriptor,
@@ -459,7 +460,14 @@ async function dispatchRemoteAntigravityWork(params: {
         .prepare(
           `UPDATE outbox_effects
            SET status = 'FAILED', updated_at = ?
-           WHERE outbox_id = ? AND external_ack_at IS NULL`
+           WHERE outbox_id = ?
+             AND external_ack_at IS NULL
+             AND NOT EXISTS (
+               SELECT 1
+               FROM executions e
+               WHERE e.exec_id = outbox_effects.exec_id
+                 AND e.status = 'RECONCILING'
+             )`
         )
         .run(failMs, staged.outboxId);
       wtx
@@ -637,6 +645,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             readonly idempotencyKey: string;
             readonly resolvedAgentId: string | null;
             readonly effectiveTier: AgentTierType;
+            readonly hasExplicitAllowlist: boolean;
             readonly allowedTools: readonly string[];
             readonly initialTainted: boolean;
             readonly initialConflict: boolean;
@@ -801,10 +810,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           wtx
         );
 
+        const hasExplicitAllowlist = parsedInput.allowedTools !== undefined || agentAllowedTools !== null;
         const allowedTools =
           parsedInput.allowedTools ??
           agentAllowedTools ??
-          toolRegistry.listDescriptors().map((descriptor) => descriptor.name);
+          [...toolRegistry.listDescriptors().map((descriptor) => descriptor.name), "escalate_turn"];
 
         return {
           kind: "ready",
@@ -814,6 +824,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           idempotencyKey: createdExec.idempotency_key,
           resolvedAgentId,
           effectiveTier,
+          hasExplicitAllowlist,
           allowedTools,
           initialTainted,
           initialConflict,
@@ -920,9 +931,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       };
 
       let releaseSlot: (() => void) | null = null;
-      if (parsedInput.acquireExecutionSlot !== undefined) {
-        releaseSlot = await executionSlotLock.acquire(parsedInput.acquireExecutionSlot, signal);
-      }
 
       const markExecutionFailed = (
         errorCode: string,
@@ -942,10 +950,29 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             },
             wtx
           );
+          wtx
+            .prepare(
+              `UPDATE tasks
+               SET status = 'FAILED',
+                   status_reason = ?,
+                   completed_at = COALESCE(completed_at, ?),
+                   updated_at = ?
+               WHERE task_id = ?
+                 AND status = 'RUNNING'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM executions e
+                   WHERE e.task_id = tasks.task_id AND e.status IN ('RUNNING', 'RECONCILING')
+                 )`
+            )
+            .run(errorCode, failMs, failMs, preTurn.task.task_id);
         });
       };
 
       try {
+        if (parsedInput.acquireExecutionSlot !== undefined) {
+          releaseSlot = await executionSlotLock.acquire(parsedInput.acquireExecutionSlot, signal);
+        }
+
         let llmResult: LlmClientCallOutput;
         try {
           llmResult = await llmClient.completeTurn(
@@ -978,7 +1005,18 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         let remoteDispatched = false;
         let remoteDispatchOutcome: RemoteDispatchOutcome | null = null;
 
+        const allowedToolSet = new Set(preTurn.allowedTools);
         for (const toolCall of llmResult.tool_calls) {
+          if (preTurn.hasExplicitAllowlist && !allowedToolSet.has(toolCall.name)) {
+            throw new SecurityError(
+              `Agent "${preTurn.resolvedAgentId ?? "unknown"}" is not permitted to invoke tool "${toolCall.name}"`,
+              {
+                code: "AGENT_TOOL_NOT_ALLOWED",
+                details: { agentId: preTurn.resolvedAgentId, toolName: toolCall.name }
+              }
+            );
+          }
+
           const toolCtx: ToolExecutionContext = {
             taskId: preTurn.task.task_id,
             execId: preTurn.execId,
@@ -1077,11 +1115,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
 
           if (turnState.tainted_context && !wasTaintedBeforeTool) {
             latchTaintedContext(session, turnState, `tool:${toolCall.name}`, clock.nowMs());
-          } else if (
-            toolOutput !== null &&
-            typeof toolOutput === "object" &&
-            (toolOutput as Record<string, unknown>)["tainted"] === true
-          ) {
+          } else if (isTaintedOutputPayload(toolOutput)) {
             latchTaintedContext(session, turnState, `tool:${toolCall.name}`, clock.nowMs());
           }
 
@@ -1540,6 +1574,21 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
                 auditorResult,
                 evidenceVerified
               };
+            }
+
+            if (councilResult.resolution === "WARN_DEGRADED") {
+              applyAuditorVerdict(
+                session,
+                preTurn.task.task_id,
+                preTurn.execId,
+                "WARN_DEGRADED",
+                "Council resolution WARN_DEGRADED",
+                clock.nowMs()
+              );
+              logger?.warn("Post-auditor Council issued WARN_DEGRADED verdict", {
+                task_id: preTurn.task.task_id,
+                exec_id: preTurn.execId
+              });
             }
           }
         }

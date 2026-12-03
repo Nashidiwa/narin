@@ -391,12 +391,18 @@ export class OpsShimClient implements HostOpsShimPort {
   readonly #timeoutMs: number;
   readonly #logger: Logger;
   readonly #options: OpsShimClientOptions;
+  #cachedToken: string | null = null;
 
   constructor(options: OpsShimClientOptions = {}) {
     this.socketPath = options.socketPath ?? DEFAULT_OPS_SOCKET_PATH;
     this.#options = options;
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_OPS_TIMEOUT_MS;
     this.#logger = options.logger ?? createRedactingLogger({ component: "ops-shim" });
+    try {
+      this.#cachedToken = resolveOpsIpcToken(options);
+    } catch {
+      this.#cachedToken = null;
+    }
 
     const services = new Set<string>();
     for (const entry of options.allowlistedServices ?? ["narin.service"]) {
@@ -599,7 +605,11 @@ export class OpsShimClient implements HostOpsShimPort {
   }
 
   #readToken(): string {
-    return resolveOpsIpcToken(this.#options);
+    if (this.#cachedToken !== null) {
+      return this.#cachedToken;
+    }
+    this.#cachedToken = resolveOpsIpcToken(this.#options);
+    return this.#cachedToken;
   }
 
   #assertReadOnlyServiceAllowed(serviceName: string): string {

@@ -164,8 +164,15 @@ export function createDocReader(options: CreateDocReaderOptions): DocReader {
         if (!fs.existsSync(principlesCandidate)) {
           throw new PathTraversalError("principles.md does not exist under repoRoot");
         }
+        if (fs.lstatSync(principlesCandidate).isSymbolicLink()) {
+          throw new PathTraversalError("Symlink escape detected for principles.md");
+        }
         const principlesReal = fs.realpathSync(principlesCandidate);
-        if (normTarget !== normalizeForPlatformCompare(principlesReal)) {
+        const expectedPrinciples = normalizeForPlatformCompare(principlesCandidate);
+        if (
+          normTarget !== expectedPrinciples ||
+          normalizeForPlatformCompare(principlesReal) !== expectedPrinciples
+        ) {
           throw new PathTraversalError("Symlink escape detected for principles.md");
         }
       } else {
@@ -174,14 +181,21 @@ export function createDocReader(options: CreateDocReaderOptions): DocReader {
         if (!fs.existsSync(allowedRootCandidate)) {
           throw new PathTraversalError(`Allowed directory "/${rootDirName}" does not exist under repoRoot`);
         }
+        if (fs.lstatSync(allowedRootCandidate).isSymbolicLink()) {
+          throw new PathTraversalError(`Symlink escape detected for allowed root "/${rootDirName}"`);
+        }
         const allowedRootReal = fs.realpathSync(allowedRootCandidate);
+        if (normalizeForPlatformCompare(allowedRootReal) !== normalizeForPlatformCompare(allowedRootCandidate)) {
+          throw new PathTraversalError(`Allowed root "/${rootDirName}" escapes repoRoot`);
+        }
         const allowedRootStat = fs.statSync(allowedRootReal);
         if (!allowedRootStat.isDirectory()) {
           throw new PathTraversalError(`Allowed root "/${rootDirName}" is not a directory`);
         }
 
         const normAllowedPrefix = normalizeForPlatformCompare(allowedRootReal + path.sep);
-        if (!normTarget.startsWith(normAllowedPrefix)) {
+        const normRepoPrefix = normalizeForPlatformCompare(repoRootReal + path.sep);
+        if (!normTarget.startsWith(normAllowedPrefix) || !normTarget.startsWith(normRepoPrefix)) {
           throw new PathTraversalError(`Path "${parsedInput.data.path}" escapes "/${rootDirName}" root jail`);
         }
 

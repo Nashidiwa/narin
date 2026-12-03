@@ -707,7 +707,12 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
           outboxId = staged.outboxId;
         }
         if (existing === undefined || existing.status === "PENDING") {
-          outbox.claimPendingOutbox(outboxId, OutboxEffectKind.DISCORD_NOTICE, undefined, nowMs);
+          const claimed = outbox.claimPendingOutbox(outboxId, OutboxEffectKind.DISCORD_NOTICE, undefined, nowMs);
+          if (!claimed) {
+            return {
+              remoteRef: "discord:in_flight"
+            };
+          }
         }
       }
 

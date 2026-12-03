@@ -133,6 +133,7 @@ export type HttpApiServerOptions = {
   readonly http: HttpBindOptions;
   readonly tokens: readonly ConfiguredTokenInput[];
   readonly sourceUrl: string;
+  readonly apiEnabled?: boolean | undefined;
   readonly session?: DbSession | undefined;
   readonly hybridRouter?: HybridRouter | undefined;
   readonly precedents?: PrecedentGovernancePort | undefined;
@@ -450,6 +451,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
   const verifier = createBearerTokenVerifier(options.tokens);
   const appVersion = options.appVersion ?? "1.0.0";
   const gitCommit = options.gitCommit ?? process.env["NARIN_BUILD_COMMIT"] ?? "unknown";
+  const apiEnabled = options.apiEnabled ?? true;
   const licensePath = options.licensePath ?? resolveDefaultLicensePath();
   const maxBodyBytes = options.maxBodyBytes ?? MAX_HTTP_BODY_BYTES;
   if (!Number.isInteger(maxBodyBytes) || maxBodyBytes < 1024) {
@@ -598,13 +600,37 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
       : 0;
     const workerConnected = options.outboundBridge ? options.outboundBridge.isWorkerConnected() : false;
 
-    writeJson(res, 200, {
-      status: "ok",
-      uptime_s: uptimeS,
-      db_wal_bytes: dbWalBytes,
-      oom_kill_delta: oomKillDelta,
-      worker_connected: workerConnected
-    });
+    writeJson(
+      res,
+      200,
+      {
+        status: "ok",
+        uptime_s: uptimeS,
+        db_wal_bytes: dbWalBytes,
+        oom_kill_delta: oomKillDelta,
+        worker_connected: workerConnected
+      },
+      { Link: linkHeader }
+    );
+  }
+
+  function handleGetAbout(req: IncomingMessage, res: ServerResponse): void {
+    if ((req.method ?? "GET").toUpperCase() !== "GET") {
+      writeJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET", Link: linkHeader });
+      return;
+    }
+    writeJson(
+      res,
+      200,
+      {
+        name: "narin",
+        version: appVersion,
+        commit: gitCommit,
+        license: "AGPL-3.0-or-later",
+        source_url: sourceUrl
+      },
+      { Link: linkHeader }
+    );
   }
 
   function handleGetSource(req: IncomingMessage, res: ServerResponse): void {
@@ -1128,7 +1154,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
       return;
     }
 
-    if (pathname === "/dashboard/events") {
+    if (matched.route.segments.join("/") === "dashboard/events") {
       if (activeSseResponses.size >= maxSseClients) {
         writeJson(res, 503, { error: `Maximum SSE clients (${maxSseClients}) reached` });
         return;
@@ -1187,6 +1213,11 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
       return;
     }
 
+    if (pathname === "/about") {
+      handleGetAbout(req, res);
+      return;
+    }
+
     if (pathname === "/source") {
       handleGetSource(req, res);
       return;
@@ -1198,6 +1229,10 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
     }
 
     if (pathname.startsWith("/api/")) {
+      if (!apiEnabled) {
+        writeJson(res, 404, { error: "HTTP API endpoint is disabled" }, { Link: linkHeader });
+        return;
+      }
       await handleApiRoute(req, res, url);
       return;
     }

@@ -5,6 +5,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { z } from "zod/v4";
 import {
@@ -1032,9 +1033,19 @@ async function main(): Promise<void> {
   });
 }
 
-const isEntrypoint =
-  typeof process.argv[1] === "string" && path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
-if (isEntrypoint) {
+function isDirectEntrypoint(argv1: string | undefined, moduleUrl: string): boolean {
+  if (typeof argv1 !== "string" || argv1.length === 0) {
+    return false;
+  }
+  const modulePath = fileURLToPath(moduleUrl);
+  try {
+    return fs.realpathSync(argv1) === fs.realpathSync(modulePath);
+  } catch {
+    return path.resolve(argv1) === path.resolve(modulePath);
+  }
+}
+
+if (isDirectEntrypoint(process.argv[1], import.meta.url)) {
   main().catch((err) => {
     const message = err instanceof Error ? err.message : String(err);
     process.stderr.write(`${redactSecrets(message)}\n`);

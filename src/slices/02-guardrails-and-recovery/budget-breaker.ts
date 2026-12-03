@@ -256,6 +256,10 @@ export function reconcileBudgetTokens(
       return { reconciled: false, chargedTokens: 0 };
     }
 
+    wtx
+      .prepare("DELETE FROM daemon_meta WHERE meta_key LIKE 'budget_reconciled:%' AND updated_at < ?")
+      .run(nowMs - 2 * 3_600_000);
+
     const bucketIds = [`${input.tier}:${input.hourEpoch}`, `global:${input.hourEpoch}`] as const;
     const updateStmt = wtx.prepare(
       `UPDATE budget_buckets

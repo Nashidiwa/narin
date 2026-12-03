@@ -19,6 +19,7 @@ import {
   AtomicWorkstationLedger,
   LocalAccountCredentialProvider,
   MAX_EVIDENCE_CHUNK_BYTES,
+  NodeGitWorktreeRunner,
   WorkstationRunnerClient,
   truncateUtf8WithoutSplitting,
   type ChildProcessHandle,
@@ -26,7 +27,11 @@ import {
   type GitWorktreeRunner,
   type WebSocketLike
 } from "./runner-client.ts";
-import { BridgeFrameSchema, type BridgeFrame } from "./bridge-schemas.ts";
+import {
+  BridgeFrameSchema,
+  JobResultPayloadSchema,
+  type BridgeFrame
+} from "./bridge-schemas.ts";
 
 const tempDirs: string[] = [];
 
@@ -703,5 +708,259 @@ describe("05/runner-client workstation adapter and bridge client", () => {
     } finally {
       await client.stop();
     }
+  });
+
+  it("isolates git env, enforces -c core.hooksPath=/dev/null, -- guards, timeout, strict job_id, and scrubs secrets in evidence/quota", async () => {
+    const dir = createTempDir();
+    const repoDir = path.join(dir, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const prevBridgeTok = process.env["NARIN_BRIDGE_TOKEN"];
+    process.env["NARIN_BRIDGE_TOKEN"] = "bridge-secret-must-not-leak";
+
+    try {
+      const recordedSpawns: Array<{ cmd: string; args: readonly string[]; env: NodeJS.ProcessEnv | undefined }> = [];
+      const runner = new NodeGitWorktreeRunner(
+        "git",
+        (cmd, args, opts) => {
+          recordedSpawns.push({ cmd, args, env: opts.env });
+          const child = new FakeChildProcess(false);
+          queueMicrotask(() => {
+            child.stdout.end();
+            child.stderr.end();
+            child.emit("close", 0, null);
+          });
+          return child;
+        },
+        50
+      );
+
+      await runner.createWorktree({
+        repoDir,
+        worktreePath: path.join(dir, "wt1"),
+        branchName: "narin/job-1",
+        repoRef: "main",
+        detach: true
+      });
+      await runner.removeWorktree({
+        repoDir,
+        worktreePath: path.join(dir, "wt1"),
+        branchName: "narin/job-1"
+      });
+
+      assert.equal(recordedSpawns.length, 3);
+      for (const call of recordedSpawns) {
+        assert.equal(call.env?.["NARIN_BRIDGE_TOKEN"], undefined);
+        assert.equal(call.args[0], "-c");
+        assert.equal(call.args[1], "core.hooksPath=/dev/null");
+        assert.ok(call.args.includes("--"));
+      }
+
+      await assert.rejects(
+        () =>
+          runner.createWorktree({
+            repoDir,
+            worktreePath: path.join(dir, "wt2"),
+            branchName: "--evil-flag",
+            repoRef: "main",
+            detach: false
+          }),
+        ValidationError
+      );
+
+      const hangingRunner = new NodeGitWorktreeRunner(
+        "git",
+        () => new FakeChildProcess(false),
+        25
+      );
+      await assert.rejects(
+        () =>
+          hangingRunner.createWorktree({
+            repoDir,
+            worktreePath: path.join(dir, "wt-hang"),
+            branchName: "narin/hang",
+            repoRef: "main",
+            detach: true
+          }),
+        /timed out/
+      );
+
+      // Secret scrubbing in evidence_chunk_utf8 + quota error_code + strict SAFE_JOB_ID_RE
+      const ledgerPath = path.join(dir, "ledger.json");
+      const clock = new TestClock(1_700_000_000_000);
+      let quotaCaptured: BridgeQuotaEvent | null = null;
+      const client = new WorkstationRunnerClient({
+        workerId: "w-scrub",
+        bridgeUrl: "wss://bridge.example.test/bridge/ws",
+        authToken: "worker-tok",
+        ledgerPath,
+        repoDir,
+        worktreesDir: path.join(dir, "wt-scrub"),
+        accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+        gitWorktreeRunner: createFakeWorktreeRunner(),
+        childSpawner: () => {
+          const child = new FakeChildProcess(true);
+          queueMicrotask(() => {
+            child.stdout.write("Bearer sk-ant-api03-verysecretkey1234567890\n");
+            child.stdout.write(
+              JSON.stringify({
+                quota_exhausted: true,
+                error_code: "QUOTA Authorization: Bearer supersecret999"
+              })
+            );
+            child.stdout.end();
+            child.stderr.end();
+            child.emit("close", 1, null);
+          });
+          return child;
+        },
+        clock,
+        allowFastTimersForTest: true
+      });
+
+      await assert.rejects(
+        () => client.executeJob(makeDispatchReq({ job_id: "--flag-inject" }), {
+          onStarted: () => {},
+          onHeartbeat: () => {},
+          onQuotaExhausted: () => {},
+          onPausedSleep: () => {}
+        }),
+        ValidationError
+      );
+
+      const res = await client.executeJob(makeDispatchReq({ job_id: "job-scrub-1" }), {
+        onStarted: () => {},
+        onHeartbeat: () => {},
+        onQuotaExhausted: (q) => {
+          quotaCaptured = q;
+        },
+        onPausedSleep: () => {}
+      });
+      assert.equal(res.evidence_chunk_utf8.includes("verysecretkey"), false);
+      assert.equal(res.evidence_chunk_utf8.includes("supersecret999"), false);
+      assert.ok(quotaCaptured !== null);
+      assert.equal((quotaCaptured as BridgeQuotaEvent).error_code.includes("supersecret999"), false);
+
+      const rawLedger = fs.readFileSync(ledgerPath, "utf8");
+      assert.equal(rawLedger.includes("verysecretkey"), false);
+      assert.equal(rawLedger.includes("supersecret999"), false);
+    } finally {
+      if (prevBridgeTok === undefined) {
+        delete process.env["NARIN_BRIDGE_TOKEN"];
+      } else {
+        process.env["NARIN_BRIDGE_TOKEN"] = prevBridgeTok;
+      }
+    }
+  });
+
+  it("enforces UTF-8 byte cap on evidence_chunk_utf8, honors pending aborts during worktree setup, and awaits in-flight jobs on stop()", async () => {
+    // 1. 3-byte UTF-8 chars <= 786_432 UTF-16 code units but > 786_432 UTF-8 bytes must fail schema.
+    const oversizedUtf8 = "\u20ac".repeat(300_000); // 300k chars (< 786_432), 900k UTF-8 bytes (> 786_432)
+    const parsedOversized = JobResultPayloadSchema.safeParse({
+      job_id: "job-utf8",
+      exec_id: "exec-utf8",
+      idempotency_key: "exec-utf8:1",
+      account_id: "acct-1",
+      status: "SUCCEEDED",
+      exit_code: 0,
+      command: "agy -p",
+      summary: "ok",
+      diff_stat: "",
+      evidence_chunk_utf8: oversizedUtf8,
+      evidence_truncated: false,
+      finished_at_ms: 1_700_000_000_000
+    });
+    assert.equal(parsedOversized.success, false);
+
+    // 2. abortJob during async createWorktree prevents spawning agy and yields ABORTED.
+    const dir = createTempDir();
+    const clock = new TestClock(1_700_000_000_000);
+    let agySpawnCount = 0;
+    let releaseCreateWorktree!: () => void;
+    const setupGate = new Promise<void>((resolve) => {
+      releaseCreateWorktree = resolve;
+    });
+    const baseWorktree = createFakeWorktreeRunner();
+    const gatedWorktree: GitWorktreeRunner = {
+      async createWorktree(opts) {
+        await setupGate;
+        await baseWorktree.createWorktree(opts);
+      },
+      diffStat: baseWorktree.diffStat,
+      removeWorktree: baseWorktree.removeWorktree
+    };
+
+    const client = new WorkstationRunnerClient({
+      workerId: "w-abort-setup",
+      bridgeUrl: "wss://bridge.example.test/bridge/ws",
+      authToken: "tok",
+      ledgerPath: path.join(dir, "ledger.json"),
+      repoDir: dir,
+      worktreesDir: path.join(dir, "wt"),
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      gitWorktreeRunner: gatedWorktree,
+      childSpawner: () => {
+        agySpawnCount += 1;
+        return new FakeChildProcess(true);
+      },
+      clock,
+      allowFastTimersForTest: true
+    });
+
+    const jobPromise = client.executeJob(makeDispatchReq({ job_id: "job-setup-abort" }), {
+      onStarted: () => {},
+      onHeartbeat: () => {},
+      onQuotaExhausted: () => {},
+      onPausedSleep: () => {}
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    await client.abortJob("job-setup-abort", "Aborted before spawn");
+    releaseCreateWorktree();
+    const setupAbortedRes = await jobPromise;
+    assert.equal(setupAbortedRes.status, "ABORTED");
+    assert.equal(agySpawnCount, 0);
+
+    // 3. stop() awaits in-flight job promise settlement.
+    const dir2 = createTempDir();
+    let inFlightFinished = false;
+    const client2 = new WorkstationRunnerClient({
+      workerId: "w-stop-await",
+      bridgeUrl: "wss://bridge.example.test/bridge/ws",
+      authToken: "tok",
+      ledgerPath: path.join(dir2, "ledger2.json"),
+      repoDir: dir2,
+      worktreesDir: path.join(dir2, "wt"),
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(),
+      childSpawner: () => {
+        const child = new FakeChildProcess(false);
+        const origKill = child.kill.bind(child);
+        child.kill = ((sig?: NodeJS.Signals | number) => {
+          const ok = origKill(sig);
+          setTimeout(() => {
+            inFlightFinished = true;
+            child.stdout.end();
+            child.stderr.end();
+            child.emit("close", 143, null);
+          }, 25);
+          return ok;
+        }) as typeof child.kill;
+        return child;
+      },
+      clock,
+      allowFastTimersForTest: true,
+      killGraceMs: 200
+    });
+
+    const runningPromise = client2.executeJob(makeDispatchReq({ job_id: "job-stop-wait" }), {
+      onStarted: () => {},
+      onHeartbeat: () => {},
+      onQuotaExhausted: () => {},
+      onPausedSleep: () => {}
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    await client2.stop();
+    assert.equal(inFlightFinished, true);
+    const stoppedRes = await runningPromise;
+    assert.equal(stoppedRes.status, "ABORTED");
   });
 });

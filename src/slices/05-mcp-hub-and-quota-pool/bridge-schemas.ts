@@ -116,7 +116,10 @@ export const JobResultPayloadSchema = z
     command: z.string().min(1),
     summary: z.string(),
     diff_stat: z.string(),
-    evidence_chunk_utf8: z.string().max(786_432),
+    evidence_chunk_utf8: z
+      .string()
+      .max(786_432)
+      .refine((s) => Buffer.byteLength(s, "utf8") <= 786_432, "evidence_chunk_utf8 exceeds 786432 UTF-8 bytes"),
     evidence_truncated: z.boolean(),
     finished_at_ms: z.int().min(0)
   })

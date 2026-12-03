@@ -397,4 +397,57 @@ describe("02/budget-breaker pre-call token reservation & idempotent reconciliati
       ValidationError
     );
   });
+
+  it("prunes stale budget_reconciled rows older than 2 hours from daemon_meta", () => {
+    const clock = new TestClock(3_600_000 * 100);
+    const { dir, session } = setupDb(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const tierHourlyLimits = { fast: 2_000, medium: 2_000, heavy: 2_000 };
+    const breaker = createBudgetBreaker({
+      session,
+      clock,
+      tierHourlyLimits,
+      globalHourlyLimit: 5_000
+    });
+
+    const rOld = breaker.reserveTokens({
+      tier: AgentTier.FAST,
+      estimatedPromptTokens: 50,
+      maxTokens: 50
+    });
+    breaker.reconcileTokens({
+      reservationId: rOld.reservationId,
+      tier: rOld.tier,
+      hourEpoch: rOld.hourEpoch,
+      reservedTokens: rOld.reservedTokens,
+      actualInputTokens: 20,
+      actualOutputTokens: 20
+    });
+
+    // Advance 3 hours (> 2h retention window) and reconcile a new reservation.
+    clock.advanceBy(3 * 3_600_000);
+    const rNew = breaker.reserveTokens({
+      tier: AgentTier.FAST,
+      estimatedPromptTokens: 50,
+      maxTokens: 50
+    });
+    breaker.reconcileTokens({
+      reservationId: rNew.reservationId,
+      tier: rNew.tier,
+      hourEpoch: rNew.hourEpoch,
+      reservedTokens: rNew.reservedTokens,
+      actualInputTokens: 10,
+      actualOutputTokens: 10
+    });
+
+    const remainingKeys = session.withReadTx((tx) =>
+      tx.prepare("SELECT meta_key FROM daemon_meta WHERE meta_key LIKE 'budget_reconciled:%'").all()
+    ) as Array<{ meta_key: string }>;
+    assert.deepEqual(
+      remainingKeys.map((r) => r.meta_key),
+      [`budget_reconciled:${rNew.reservationId}`]
+    );
+  });
 });

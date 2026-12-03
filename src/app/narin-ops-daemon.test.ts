@@ -598,6 +598,10 @@ describe("app/narin-ops-daemon", () => {
     assert.match(narinService, /ExecStart=\/usr\/bin\/node --max-old-space-size=128 --optimize-for-size/);
     assert.match(narinService, /SupplementaryGroups=narin-ops/);
     assert.match(narinService, /LoadCredential=ops_ipc_token/);
+    assert.match(narinService, /LimitCORE=0/);
+    assert.match(narinService, /ProtectProc=invisible/);
+    assert.match(narinService, /ProcSubset=pid/);
+    assert.match(narinService, /SystemCallFilter=~@debug/);
     assert.match(narinService, /MemoryMax=256M/);
 
     const opsService = fs.readFileSync(path.join(repoRoot, "deploy", "narin-ops.service"), "utf8");
@@ -610,8 +614,12 @@ describe("app/narin-ops-daemon", () => {
     assert.match(opsSocket, /SocketMode=0660/);
 
     const nft = fs.readFileSync(path.join(repoRoot, "deploy", "nftables.conf"), "utf8");
+    assert.match(nft, /flush table inet narin_egress/);
     assert.match(nft, /ct state established,related accept/);
+    assert.match(nft, /ct state invalid drop/);
     assert.match(nft, /169\.254\.0\.0\/16 drop/);
+    assert.match(nft, /ip6 daddr fd00:ec2::254 drop/);
+    assert.match(nft, /ip6 daddr ::ffff:0:0\/96 drop/);
     assert.match(nft, /socket cgroupv2 level 2 "system\.slice\/narin-workloads\.slice"/);
   });
 });

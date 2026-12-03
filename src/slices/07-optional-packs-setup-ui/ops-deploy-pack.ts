@@ -574,11 +574,25 @@ export async function promoteProdWithAutoRollback(
   const healthy = promoteRes.exitCode === 0 && promoteRes.outcome === "PROMOTED";
   if (!healthy) {
     let activeSha256: string | null = promoteRes.activeSha256;
+    let rollbackFailed = false;
     if (promoteRes.swapped && promoteRes.outcome !== "ROLLED_BACK") {
-      const rollbackRes = await hostOps.rollbackProd(parsed.app_id);
-      activeSha256 = rollbackRes.activeSha256;
+      try {
+        const rollbackRes = await hostOps.rollbackProd(parsed.app_id);
+        activeSha256 = rollbackRes.activeSha256;
+        if (rollbackRes.exitCode !== 0) {
+          rollbackFailed = true;
+        }
+      } catch {
+        rollbackFailed = true;
+      }
     }
-    const finalOutcome = promoteRes.swapped ? "ROLLED_BACK" : "FAILED";
+    const finalOutcome = promoteRes.swapped && !rollbackFailed ? "ROLLED_BACK" : "FAILED";
+    const remoteRefPrefix = rollbackFailed ? "ROLLBACK_FAILED" : finalOutcome;
+    const errCode = rollbackFailed
+      ? "PROD_ROLLBACK_FAILED"
+      : finalOutcome === "ROLLED_BACK"
+        ? "PROD_ROLLBACK"
+        : "PROD_PROMOTE_FAILED";
     const failedAtMs = nowFn();
     runWrite(target, (tx) => {
       const linked = tx
@@ -586,16 +600,16 @@ export async function promoteProdWithAutoRollback(
         .get(outboxRow.outbox_id) as { exec_id: string | null; task_id: string | null } | undefined;
       tx.prepare(
         "UPDATE outbox_effects SET status = 'FAILED', remote_ref = ?, updated_at = ? WHERE outbox_id = ? AND external_ack_at IS NULL"
-      ).run(`${finalOutcome}:${activeSha256 ?? "none"}`, failedAtMs, outboxRow.outbox_id);
+      ).run(`${remoteRefPrefix}:${activeSha256 ?? "none"}`, failedAtMs, outboxRow.outbox_id);
       if (linked?.exec_id) {
         tx.prepare(
           "UPDATE executions SET status = 'FAILED', error_code = ?, finished_at = ? WHERE exec_id = ?"
-        ).run(finalOutcome === "ROLLED_BACK" ? "PROD_ROLLBACK" : "PROD_PROMOTE_FAILED", failedAtMs, linked.exec_id);
+        ).run(errCode, failedAtMs, linked.exec_id);
       }
       if (linked?.task_id) {
         tx.prepare(
-          "UPDATE tasks SET status = 'FAILED', status_reason = ?, updated_at = ? WHERE task_id = ? AND status = 'RUNNING'"
-        ).run(finalOutcome === "ROLLED_BACK" ? "PROD_ROLLBACK" : "PROD_PROMOTE_FAILED", failedAtMs, linked.task_id);
+          "UPDATE tasks SET status = ?, status_reason = ?, updated_at = ? WHERE task_id = ? AND status = 'RUNNING'"
+        ).run(rollbackFailed ? "QUARANTINED_MANUAL" : "FAILED", errCode, failedAtMs, linked.task_id);
       }
     });
     return { outcome: finalOutcome, outboxId: outboxRow.outbox_id };
@@ -669,7 +683,7 @@ function readDbTaskTaintedAndAgent(
       .prepare("SELECT tainted_context, agent_id FROM tasks WHERE task_id = ?")
       .get(taskId) as { tainted_context?: unknown; agent_id?: unknown } | undefined;
     if (!row) {
-      return { tainted: false, agentId: null };
+      return { tainted: true, agentId: null };
     }
     return {
       tainted: row.tainted_context === 1,
@@ -744,7 +758,7 @@ export function createOpsDeployPack(options: CreateOpsDeployPackOptions): ToolPa
 
   const assertUntaintedTurn = (ctx: ToolExecutionContext, toolName: string): { readonly agentId: string | null } => {
     const dbState = readDbTaskTaintedAndAgent(session, ctx.taskId);
-    if (ctx.taintedContext || dbState.tainted) {
+    if (ctx.taintedContext !== false || dbState.tainted) {
       throw new SecurityError(`SecurityError: TAINTED_CONTEXT_BLOCKED for mutating tool "${toolName}"`, {
         code: "TAINTED_CONTEXT_BLOCKED",
         details: { toolName, taskId: ctx.taskId }

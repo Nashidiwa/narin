@@ -10,7 +10,7 @@
 |---|---|---|---|
 | **M1** | Exploratory Research, Red-Team Critique & Decision Forks | [`./docs/research/README.md`](./docs/research/README.md), [`./docs/research/DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md), [`./docs/research/rounds/r1-r2/RESEARCH_NOTES.md`](./docs/research/rounds/r1-r2/RESEARCH_NOTES.md), [`./docs/research/rounds/r1-r2/r1-red-team-report.md`](./docs/research/rounds/r1-r2/r1-red-team-report.md), [`./docs/research/rounds/r1-r2/r2-red-team-report.md`](./docs/research/rounds/r1-r2/r2-red-team-report.md) | `COMPLETE` |
 | **M2** | Target Architecture & Engineering Conventions | [`./ARCHITECTURE.md`](./ARCHITECTURE.md), [`./CONVENTIONS.md`](./CONVENTIONS.md) | `COMPLETE` |
-| **M3** | Sequential `v1.0.0` & `v1.1.0` Roadmaps & Milestone Index | [`./TASK_BOARD.md`](./TASK_BOARD.md), [`./docs/roadmap/README.md`](./docs/roadmap/README.md), [`./docs/roadmap/v1.0.0/README.md`](./docs/roadmap/v1.0.0/README.md), [Slices `01`–`07` Index](#2-v100-implementation-milestone-index-slices-0107) | `COMPLETE` |
+| **M3** | Sequential `v1.0.0` & `v1.1.0` Roadmaps & Milestone Index | [`./TASK_BOARD.md`](./TASK_BOARD.md), [`./docs/roadmap/README.md`](./docs/roadmap/README.md), [`./docs/roadmap/v1.0.0/README.md`](./docs/roadmap/v1.0.0/README.md), [Completed Releases](#2-completed-releases) | `COMPLETE` |
 | **M4** | Versioned Interface Contracts, DDL & Recovery Blueprints | [`./docs/blueprints/README.md`](./docs/blueprints/README.md), [`./docs/blueprints/v1.0.0/README.md`](./docs/blueprints/v1.0.0/README.md), [`./docs/blueprints/v1.1.0/README.md`](./docs/blueprints/v1.1.0/README.md), [`./docs/blueprints/v1.2.0/README.md`](./docs/blueprints/v1.2.0/README.md) | `COMPLETE` |
 | **ADRs** | Immutable Architecture Decision Records (`ADR-0001`–`ADR-0030`) | [`./docs/adr/README.md`](./docs/adr/README.md), [`./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md`](./docs/adr/ADR-0024-documentation-scalability-and-lifecycle.md) | `COMPLETE` |
 | **Ecosystem Catalog** | Open-Source MCPs, LLM Providers/Harnesses & Skills (`AGPL-3.0 §13`) | [`./docs/catalogs/README.md`](./docs/catalogs/README.md), [`./docs/catalogs/MCP_AND_SKILLS_CATALOG.md`](./docs/catalogs/MCP_AND_SKILLS_CATALOG.md) | `COMPLETE` |
@@ -19,21 +19,15 @@
 
 ---
 
-## 2. `v1.0.0` Implementation Milestone Index (Slices `01`–`07`)
+## 2. Completed Releases
 
-Execution proceeds strictly sequentially along the acyclic downward DAG (`shared` <- `01` <- `02` <- `03` <- `04` <- `05` <- `06` <- `07`) defined in [`./CONVENTIONS.md`](./CONVENTIONS.md) §3.2 and indexed in [`./docs/roadmap/v1.0.0/README.md`](./docs/roadmap/v1.0.0/README.md).
+Execution followed the acyclic downward DAG (`shared` <- `01` <- `02` <- `03` <- `04` <- `05` <- `06` <- `07`) defined in [`./CONVENTIONS.md`](./CONVENTIONS.md) §3.2 and indexed in [`./docs/roadmap/v1.0.0/README.md`](./docs/roadmap/v1.0.0/README.md).
 
-| Order / Slice | Roadmap Spec | Target Components | Owned SQLite Tables | Prerequisites (DAG) | Status |
+| Release | Roadmap & Blueprints | Delivered Scope | Storage Footprint | Approved Forks | Status |
 |---|---|---|---|---|---|
-| **01** | [`01-runtime-and-storage.md`](./docs/roadmap/v1.0.0/01-runtime-and-storage.md) | Package manifest, TypeScript configs, shared kernel (`9` modules w/ `ssrf.ts`), Slice `01` runtime & storage (`7` modules) | `projects`, `tasks`, `executions`, `accounts`, `daemon_meta` (plus `PRAGMA user_version` DDL for all `14` canonical tables) | `M1`–`M4` specs; Node `>= 24.0.0` | `COMPLETE` |
-| **02** | [`02-guardrails-and-recovery.md`](./docs/roadmap/v1.0.0/02-guardrails-and-recovery.md) | Slice `02` guardrails, outbox & boot recovery (`7` modules) | `outbox_effects`, `loop_breaker_windows`, `budget_buckets` | Slice `01` | `COMPLETE` |
-| **03** | [`03-governance-and-memory.md`](./docs/roadmap/v1.0.0/03-governance-and-memory.md) | Slice `03` governance, precedents & crash-safe memory (`7` modules) | `agents_registry`, `proposed_precedents`, `memory_files`, `memory_fts` | Slices `01`–`02` | `COMPLETE` |
-| **04** | [`04-llm-gateway-and-council.md`](./docs/roadmap/v1.0.0/04-llm-gateway-and-council.md) | Slice `04` LLM gateway, hybrid router, `tainted_context` & council (`8` modules) | `council_debates` | Slices `01`–`03` | `COMPLETE` |
-| **05** | [`05-mcp-hub-and-quota-pool.md`](./docs/roadmap/v1.0.0/05-mcp-hub-and-quota-pool.md) | Slice `05` MCP hub, bridge, quota pool & `workstation.ts` / `bridge-schemas.ts` parity (`8` modules) + workstation `runner` entrypoint | Operates on `accounts`, `tasks`, `executions`, `outbox_effects`, `daemon_meta` via `01`/`02` ports | Slices `01`–`04` | `COMPLETE` |
-| **06** | [`06-channels-scheduler-hardening.md`](./docs/roadmap/v1.0.0/06-channels-scheduler-hardening.md) | Slice `06` channels, scheduler, 6-subcommand `ops-shim` & hardening (`6` modules), `daemon` & `cli` entrypoints, `narin.service` | `schedules` | Slices `01`–`05` | `COMPLETE` (`FORK-3`, `FORK-5` approved) |
-| **07** | [`07-optional-packs-setup-ui.md`](./docs/roadmap/v1.0.0/07-optional-packs-setup-ui.md) | Slice `07` optional `ToolPackPort` packs (`web`, `github`, `ops_deploy`), `DashboardUiPort`, `@clack/prompts` setup wizard (`7` modules) | Reuses `outbox_effects`, `executions`, `daemon_meta`, `schedules` (`0` new tables) | Slices `01`–`06` | `COMPLETE` (`FORK-6`, `FORK-7`, `FORK-9` approved) |
+| **`v1.0.0`** | [`docs/roadmap/v1.0.0/README.md`](./docs/roadmap/v1.0.0/README.md), [`docs/blueprints/v1.0.0/README.md`](./docs/blueprints/v1.0.0/README.md) | Slices `01`–`07` + Post-Implementation Audit Remediated (`shared` 9 modules, `narin` + `narin-ops` + `runner` + `cli`) | `14` canonical SQLite tables (`0` new tables in Slice `07`) | `FORK-1`–`FORK-9` | `COMPLETE` |
 
-> **Release-Lifecycle Compaction Rule ([`CONVENTIONS.md` §8](./CONVENTIONS.md#8-documentation-scalability-size-budgets--split-thresholds)):** Retain granular slice rows (`01`–`0N`) strictly for the currently active release (`v1.0.0`) plus next-release deferred stubs (`v1.1.0`). Upon release sign-off (`COMPLETE`), compact the completed release's multi-row slice table into a single summary row inside a `Completed Releases` table linking [`./docs/roadmap/README.md`](./docs/roadmap/README.md) (`docs/roadmap/<version>/README.md`) and [`./docs/blueprints/README.md`](./docs/blueprints/README.md) (`docs/blueprints/<version>/README.md`), keeping `TASK_BOARD.md <= 120` NE lines (`<= 15,360` B; `200` NE hard cap).
+> **Release-Lifecycle Compaction Rule ([`CONVENTIONS.md` §8](./CONVENTIONS.md#8-documentation-scalability-size-budgets--split-thresholds)):** Retain granular slice rows (`01`–`0N`) strictly for the currently active release plus next-release deferred stubs (`v1.1.0`). Upon release sign-off (`COMPLETE`), compact the completed release's multi-row slice table into a single summary row inside a `Completed Releases` table linking [`./docs/roadmap/README.md`](./docs/roadmap/README.md) (`docs/roadmap/<version>/README.md`) and [`./docs/blueprints/README.md`](./docs/blueprints/README.md) (`docs/blueprints/<version>/README.md`), keeping `TASK_BOARD.md <= 120` NE lines (`<= 15,360` B; `200` NE hard cap).
 
 ---
 

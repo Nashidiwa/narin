@@ -28,6 +28,8 @@ export type SsrfRequestTransportFn = (
 export type SafeEgressClientDeps = {
   readonly lookup?: SsrfDnsLookupFn;
   readonly request?: SsrfRequestTransportFn;
+  readonly daemonHttpHost?: string | (() => string);
+  readonly daemonHttpPort?: number | (() => number);
 };
 
 type IpClassification =
@@ -93,12 +95,15 @@ function ipv6FromHextets(
 const V6_UNSPECIFIED: CidrV6 = [0n, 128];
 const V6_LOOPBACK: CidrV6 = [1n, 128];
 const V6_IPV4_MAPPED: CidrV6 = [ipv6FromHextets(0, 0, 0, 0, 0, 0xffff, 0, 0), 96];
+const V6_IPV4_TRANSLATED: CidrV6 = [ipv6FromHextets(0, 0, 0, 0, 0xffff, 0, 0, 0), 96];
 const V6_IPV4_COMPAT: CidrV6 = [0n, 96];
+const V6_AWS_IMDS: CidrV6 = [ipv6FromHextets(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254), 128];
 const V6_ULA: CidrV6 = [ipv6FromHextets(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7];
 
 const ALWAYS_BLOCKED_V6_CIDRS: readonly CidrV6[] = [
   V6_UNSPECIFIED,
   V6_IPV4_COMPAT,
+  V6_IPV4_TRANSLATED,
   [ipv6FromHextets(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96],
   [ipv6FromHextets(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0), 48],
   [ipv6FromHextets(0x0100, 0, 0, 0, 0, 0, 0, 0), 64],
@@ -107,6 +112,7 @@ const ALWAYS_BLOCKED_V6_CIDRS: readonly CidrV6[] = [
   [ipv6FromHextets(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32],
   [ipv6FromHextets(0x2002, 0, 0, 0, 0, 0, 0, 0), 16],
   [ipv6FromHextets(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10],
+  [ipv6FromHextets(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10],
   [ipv6FromHextets(0xff00, 0, 0, 0, 0, 0, 0, 0), 8]
 ];
 
@@ -254,6 +260,9 @@ function classifyIpv6BigInt(ipVal: bigint): IpClassification {
   }
   if (isIpv6InCidr(ipVal, V6_LOOPBACK)) {
     return "loopback";
+  }
+  if (isIpv6InCidr(ipVal, V6_AWS_IMDS)) {
+    return "imds_link_local";
   }
   for (const cidr of ALWAYS_BLOCKED_V6_CIDRS) {
     if (isIpv6InCidr(ipVal, cidr)) {
@@ -502,7 +511,10 @@ function isIpLiteral(hostname: string): boolean {
   return parseIpv4ToUint32(hostname) !== null || parseIpv6ToBigInt(hostname) !== null;
 }
 
-function buildDecompressor(encodingHeader: string | string[] | undefined): {
+function buildDecompressor(
+  encodingHeader: string | string[] | undefined,
+  maxDecompressedBytes: number
+): {
   readonly stream: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null;
 } {
   if (encodingHeader === undefined) {
@@ -513,14 +525,18 @@ function buildDecompressor(encodingHeader: string | string[] | undefined): {
   if (normalized === "" || normalized === "identity") {
     return { stream: null };
   }
+  const zlibOpts: zlib.ZlibOptions = {
+    chunkSize: 16 * 1024,
+    maxOutputLength: maxDecompressedBytes + 1
+  };
   if (normalized === "gzip" || normalized === "x-gzip") {
-    return { stream: zlib.createGunzip() };
+    return { stream: zlib.createGunzip(zlibOpts) };
   }
   if (normalized === "deflate") {
-    return { stream: zlib.createInflate() };
+    return { stream: zlib.createInflate(zlibOpts) };
   }
   if (normalized === "br") {
-    return { stream: zlib.createBrotliDecompress() };
+    return { stream: zlib.createBrotliDecompress({ chunkSize: 16 * 1024, maxOutputLength: maxDecompressedBytes + 1 }) };
   }
   throw new SecurityError(`SSRF blocked: unsupported or chained content-encoding "${normalized}"`);
 }
@@ -533,7 +549,7 @@ function readBoundedResponseBody(
   return new Promise((resolve, reject) => {
     let decompressor: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null;
     try {
-      decompressor = buildDecompressor(res.headers["content-encoding"]).stream;
+      decompressor = buildDecompressor(res.headers["content-encoding"], maxDecompressedBytes).stream;
     } catch (err) {
       res.destroy();
       reject(err);
@@ -638,10 +654,21 @@ function readBoundedResponseBody(
     });
 
     decoder.on("error", (err) => {
+      if ((err as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE") {
+        outTruncated = true;
+      }
       if (rawTruncated || outTruncated) {
+        res.destroy();
+        decoder.destroy();
         finish();
       } else {
         finish(new SecurityError(`Failed to decompress HTTP response: ${err.message}`, { cause: err }));
+      }
+    });
+
+    decoder.on("drain", () => {
+      if (!settled && !rawTruncated && !outTruncated) {
+        res.resume();
       }
     });
 
@@ -662,7 +689,9 @@ function readBoundedResponseBody(
         return;
       }
       rawBytes += buf.length;
-      decoder.write(buf);
+      if (!decoder.write(buf)) {
+        res.pause();
+      }
     });
 
     res.on("end", () => {
@@ -720,6 +749,10 @@ function sanitizeRedirectHeaders(
 export function createSafeEgressClient(deps: SafeEgressClientDeps = {}): SafeEgressClient {
   const lookupFn = deps.lookup ?? defaultDnsLookup;
   const requestFn = deps.request ?? defaultRequestTransport;
+  const resolveDaemonHost = (): string | undefined =>
+    typeof deps.daemonHttpHost === "function" ? deps.daemonHttpHost() : deps.daemonHttpHost;
+  const resolveDaemonPort = (): number | undefined =>
+    typeof deps.daemonHttpPort === "function" ? deps.daemonHttpPort() : deps.daemonHttpPort;
 
   return {
     async fetchSafe(opts: SsrfHttpRequestOptions): Promise<SsrfResponseStream> {
@@ -769,6 +802,13 @@ export function createSafeEgressClient(deps: SafeEgressClientDeps = {}): SafeEgr
           }
 
           const parsed = parseAndValidateUrlBase(currentUrlRaw, policy);
+          if (opts.allowedPorts !== undefined && !opts.allowedPorts.includes(parsed.port)) {
+            throw new SecurityError(
+              `SSRF blocked: port ${parsed.port} is not in allowedPorts`
+            );
+          }
+          const effectiveDaemonHost = opts.daemonHttpHost ?? resolveDaemonHost();
+          const effectiveDaemonPort = opts.daemonHttpPort ?? resolveDaemonPort();
           let pinnedRecords: SsrfLookupRecord[];
 
           if (isIpLiteral(parsed.hostname)) {
@@ -779,8 +819,8 @@ export function createSafeEgressClient(deps: SafeEgressClientDeps = {}): SafeEgr
               protocol: parsed.protocol,
               policy,
               allowlistedHosts: opts.allowlistedHosts,
-              daemonHttpHost: opts.daemonHttpHost,
-              daemonHttpPort: opts.daemonHttpPort
+              daemonHttpHost: effectiveDaemonHost,
+              daemonHttpPort: effectiveDaemonPort
             });
             pinnedRecords = [validated];
           } else {
@@ -796,8 +836,8 @@ export function createSafeEgressClient(deps: SafeEgressClientDeps = {}): SafeEgr
                 protocol: parsed.protocol,
                 policy,
                 allowlistedHosts: opts.allowlistedHosts,
-                daemonHttpHost: opts.daemonHttpHost,
-                daemonHttpPort: opts.daemonHttpPort
+                daemonHttpHost: effectiveDaemonHost,
+                daemonHttpPort: effectiveDaemonPort
               })
             );
           }
@@ -848,6 +888,9 @@ export function createSafeEgressClient(deps: SafeEgressClientDeps = {}): SafeEgr
               nextUrl = new URL(location, parsed.url);
             } catch (err) {
               throw new SecurityError(`SSRF blocked: invalid redirect location "${location}"`, { cause: err });
+            }
+            if (parsed.protocol === "https:" && nextUrl.protocol === "http:") {
+              throw new SecurityError("SSRF blocked: HTTPS-to-HTTP redirect downgrade is forbidden");
             }
             currentHeaders = sanitizeRedirectHeaders(currentHeaders, parsed.url.origin, nextUrl.origin);
             if ((status === 301 || status === 302 || status === 303) && currentMethod === "POST") {

@@ -822,6 +822,7 @@ export function createWebPack(options: CreateWebPackOptions = {}): ToolPackPort 
                 "accept-encoding": "gzip, deflate, br"
               },
               policy: "public_https",
+              allowedPorts: [80, 443],
               maxRedirects,
               maxBodyBytes,
               maxDecompressedBytes: effectiveMaxHtmlBytes,

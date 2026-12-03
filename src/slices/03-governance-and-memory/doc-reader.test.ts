@@ -182,4 +182,45 @@ describe("03/doc-reader createDocReader", () => {
     assert.throws(() => reader.readDocs({ path: "/agents/liaison.md", limit_lines: 401 }), ValidationError);
     assert.throws(() => reader.readDocs({ path: "/agents/missing.md" }), StorageError);
   });
+
+  it("blocks symlink escapes on principles.md and top-level allowed directories", (t) => {
+    const repoRoot = makeRepoFixture();
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-outside-root-"));
+    tempDirs.push(outsideDir);
+    const outsideSecret = path.join(outsideDir, "secret.md");
+    fs.writeFileSync(outsideSecret, "root secret", "utf8");
+
+    const reader = createDocReader({ repoRoot });
+    const origLstatSync = fs.lstatSync;
+    const origRealpathSync = fs.realpathSync;
+
+    // Case 1: principles.md itself is a symlink escaping repoRoot.
+    t.mock.method(fs, "lstatSync", (targetPath: fs.PathLike) => {
+      const stat = origLstatSync(targetPath);
+      if (String(targetPath).endsWith("principles.md")) {
+        return {
+          ...stat,
+          isSymbolicLink: () => true,
+          isFile: () => stat.isFile(),
+          isDirectory: () => stat.isDirectory()
+        } as fs.Stats;
+      }
+      return stat;
+    });
+    assert.throws(() => reader.readDocs({ path: "principles.md" }), PathTraversalError);
+
+    t.mock.restoreAll();
+
+    // Case 2: /memory top-level directory resolves outside repoRoot.
+    t.mock.method(fs, "realpathSync", (targetPath: fs.PathLike) => {
+      if (String(targetPath).endsWith(`${path.sep}memory`)) {
+        return outsideDir;
+      }
+      if (String(targetPath).endsWith(`${path.sep}memory${path.sep}2026-01-01-alpha.md`)) {
+        return outsideSecret;
+      }
+      return origRealpathSync(targetPath);
+    });
+    assert.throws(() => reader.readDocs({ path: "/memory/2026-01-01-alpha.md" }), PathTraversalError);
+  });
 });
