@@ -56,6 +56,29 @@ const FORBIDDEN_DIFF_PATH_RE = new RegExp(
   "i"
 );
 const PULL_REQUEST_TARGET_RE = /\bpull_request_target\b/;
+const GIT_BRANCH_FORBIDDEN_CHAR_RE = /[\x00-\x20\x7f~^:?*[\]\\]/;
+
+function isValidGitBranchName(branch: string): boolean {
+  if (branch.length === 0 || branch.length > 128) {
+    return false;
+  }
+  if (
+    branch.startsWith("/") ||
+    branch.endsWith("/") ||
+    branch.startsWith("-") ||
+    branch.startsWith(".") ||
+    branch.endsWith(".") ||
+    branch.endsWith(".lock") ||
+    branch.includes("//") ||
+    branch.includes("..") ||
+    branch.includes("@{") ||
+    GIT_BRANCH_FORBIDDEN_CHAR_RE.test(branch)
+  ) {
+    return false;
+  }
+  const segments = branch.split("/");
+  return !segments.some((seg) => seg.length === 0 || seg === "." || seg === ".." || seg.endsWith(".lock"));
+}
 
 function normalizeOwnedPrFilePath(rawPath: string): string | null {
   if (rawPath.length === 0 || rawPath.includes("\0") || rawPath.includes("\\") || rawPath.startsWith("/")) {
@@ -144,8 +167,18 @@ export const GitHubCreatePrInputSchema = z
   .object({
     owner: z.string().regex(GITHUB_OWNER_PATTERN).describe("Installed repository owner"),
     repo: z.string().regex(GITHUB_REPO_PATTERN).describe("Installed repository name"),
-    base_branch: z.string().min(1).max(128).describe("Protected target branch"),
-    head_branch: z.string().min(1).max(128).describe("Feature source branch"),
+    base_branch: z
+      .string()
+      .min(1)
+      .max(128)
+      .refine(isValidGitBranchName, "Invalid or traversing git branch name")
+      .describe("Protected target branch"),
+    head_branch: z
+      .string()
+      .min(1)
+      .max(128)
+      .refine(isValidGitBranchName, "Invalid or traversing git branch name")
+      .describe("Feature source branch"),
     title: z.string().min(1).max(200).describe("Pull request title"),
     body: z.string().min(1).max(16_384).describe("Pull request summary body"),
     files: z
@@ -181,8 +214,18 @@ export const GitHubProposeExternalForkPrInputSchema = z
   .object({
     upstream_owner: z.string().regex(GITHUB_OWNER_PATTERN).describe("Third-party upstream repository owner"),
     upstream_repo: z.string().regex(GITHUB_REPO_PATTERN).describe("Third-party upstream repository name"),
-    base_branch: z.string().min(1).max(128).describe("Target upstream branch"),
-    head_branch: z.string().min(1).max(128).describe("Bot fork feature branch name"),
+    base_branch: z
+      .string()
+      .min(1)
+      .max(128)
+      .refine(isValidGitBranchName, "Invalid or traversing git branch name")
+      .describe("Target upstream branch"),
+    head_branch: z
+      .string()
+      .min(1)
+      .max(128)
+      .refine(isValidGitBranchName, "Invalid or traversing git branch name")
+      .describe("Bot fork feature branch name"),
     title: z.string().min(1).max(200).describe("Proposed external PR title"),
     body: z.string().min(1).max(16_384).describe("Proposed external PR description"),
     unified_diff: z
@@ -511,6 +554,9 @@ export function scanExternalPrDiff(
           continue;
         }
         const stripped = rawTok.replace(/^[ab]\//, "");
+        if (stripped.split("/").some((seg) => seg === ".." || seg === ".")) {
+          throw new SecurityError(`SecurityError: forbidden or traversing diff path "${rawTok}"`);
+        }
         const norm = path.posix.normalize(stripped);
         if (norm.startsWith("/") || norm.startsWith("..") || norm.includes("/../") || FORBIDDEN_DIFF_PATH_RE.test(norm)) {
           throw new SecurityError(`SecurityError: forbidden or traversing diff path "${rawTok}"`);
@@ -873,7 +919,14 @@ function parseUnifiedDiff(unifiedDiff: string): UnifiedDiffFilePatch[] {
     const isNewFile = oldHeader === "/dev/null";
     const isDeleteFile = newHeader === "/dev/null";
     const targetRaw = isDeleteFile ? oldHeader : newHeader;
-    const filePath = targetRaw.replace(/^[ab]\//, "");
+    const strippedTarget = targetRaw.replace(/^[ab]\//, "");
+    if (strippedTarget.split("/").some((seg) => seg.length === 0 || seg === "." || seg === "..")) {
+      throw new ValidationError(`Invalid or traversing diff path "${targetRaw}"`);
+    }
+    const filePath = path.posix.normalize(strippedTarget);
+    if (filePath.startsWith("/") || filePath === "." || filePath === ".." || filePath.startsWith("../")) {
+      throw new ValidationError(`Invalid or traversing diff path "${targetRaw}"`);
+    }
     const hunks: Array<{ oldStart: number; oldCount: number; lines: string[] }> = [];
 
     while (i < rawLines.length) {
@@ -950,10 +1003,11 @@ function applyHunksToContent(originalUtf8: string, patch: UnifiedDiffFilePatch):
 }
 
 function encodeGitHubRepoPath(filePath: string): string {
-  return filePath
-    .split("/")
-    .map((seg) => encodeURIComponent(seg))
-    .join("/");
+  const segments = filePath.split("/");
+  if (segments.some((seg) => seg.length === 0 || seg === "." || seg === "..")) {
+    throw new ValidationError(`Invalid or traversing GitHub path "${filePath}"`);
+  }
+  return segments.map((seg) => encodeURIComponent(seg)).join("/");
 }
 
 /**
@@ -1459,6 +1513,9 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
       const payload = parseJsonWithSchema(row.data.payload_json, ExternalPrPayloadSchema, "ExternalPrPayload");
       if (!payload.approved_by) {
         throw new ApprovalError(`ApprovalError: external PR "${outboxId}" lacks human approved_by provenance`);
+      }
+      if (!isValidGitBranchName(payload.base_branch) || !isValidGitBranchName(payload.head_branch)) {
+        throw new ValidationError(`Invalid git branch name in external PR outbox "${outboxId}"`);
       }
 
       const rescan = scanExternalPrDiff(

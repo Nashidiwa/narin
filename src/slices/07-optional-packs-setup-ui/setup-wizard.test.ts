@@ -261,7 +261,7 @@ describe("07-optional-packs-setup-ui setup-wizard", () => {
     assert.match(narinOpsService, /MemoryMax=64M/);
     assert.match(narinOpsSocket, /SocketGroup=narin-ops/);
     assert.match(tmpfiles, /d \/var\/lib\/narin 0750 narin narin -/);
-    assert.match(installSh, /install -d -o narin -g narin -m 0750 "\/var\/lib\/narin"/);
+    assert.match(installSh, /install -d -o narin -g narin -m 0750 '\/var\/lib\/narin'/);
 
     const parsedAllowlist = JSON.parse(allowlistRaw) as {
       readOnlyServices: string[];
@@ -489,5 +489,60 @@ describe("07-optional-packs-setup-ui setup-wizard", () => {
     const pair = generateCsprngBearerToken();
     assert.match(pair.rawToken, /^[a-f0-9]{64}$/);
     assert.equal(pair.tokenSha256, crypto.createHash("sha256").update(pair.rawToken, "utf8").digest("hex"));
+
+    // L3: shell metacharacters are single-quoted and newlines/NUL are rejected in install-systemd.sh.
+    const injOutDir = path.join(dir, "o'reilly $(touch pwn)");
+    const injConfigOut = path.join(injOutDir, "narin.yaml");
+    const injEnvOut = path.join(injOutDir, ".env");
+    const injIpcOut = path.join(injOutDir, "ipc.token");
+    const injBootstrap = path.join(dir, "inj-bootstrap.json");
+    fs.writeFileSync(
+      injBootstrap,
+      JSON.stringify({
+        mcp: { sourceUrl: "https://git.example.org/org/narin" },
+        channels: { discord: { enabled: false } },
+        llm: {
+          tiers: {
+            fast: { provider: "gemini", model: "gemini-2.5-flash", secretRef: "GEMINI_API_KEY" },
+            medium: { provider: "anthropic", model: "claude-sonnet-4-5", secretRef: "ANTHROPIC_API_KEY" },
+            heavy: { provider: "anthropic", model: "claude-opus-4-5", secretRef: "ANTHROPIC_API_KEY" }
+          }
+        }
+      }),
+      "utf8"
+    );
+    const injOutcome = await executeSetupWizard([
+      "--non-interactive",
+      "--config",
+      injBootstrap,
+      "--out-dir",
+      injOutDir,
+      "--config-out",
+      injConfigOut,
+      "--env-out",
+      injEnvOut,
+      "--ipc-token-out",
+      injIpcOut
+    ]);
+    assert.equal(injOutcome.status, "completed");
+    if (injOutcome.status === "completed") {
+      const injInstallSh = fs.readFileSync(path.join(injOutcome.paths.deployOut, "install-systemd.sh"), "utf8");
+      assert.ok(injInstallSh.includes("o'\\''reilly $(touch pwn)"));
+      assert.equal(injInstallSh.includes('"$(touch'), false);
+    }
+
+    await assert.rejects(
+      () =>
+        runSetupWizard([
+          "--non-interactive",
+          "--config",
+          injBootstrap,
+          "--out-dir",
+          injOutDir,
+          "--config-out",
+          `${dir}/bad\npath/narin.yaml`
+        ]),
+      ValidationError
+    );
   });
 });

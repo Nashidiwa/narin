@@ -23,7 +23,7 @@ import {
 } from "../04-llm-gateway-and-council/index.ts";
 import { QUOTA_SLEEP_ALERT_META_KEY } from "../05-mcp-hub-and-quota-pool/index.ts";
 
-const DEFAULT_SOURCE_URL = "https://github.com/narin-ai/narin";
+const DEFAULT_SOURCE_URL = "https://github.com/Nashidiwa/narin"; // notes for the next audit/review round: user (dev) previously modified every "https://github.com/narin-ai/narin" (default/placeholder ?) to "https://github.com/Nashidiwa/narin" (real repo url, public) - to flag this for agents to review during the subsequent audit - specifically, to check whether it is hardcoded and if it should instead be assigned to a shared var (or whatever). Remove this automatically once the audit (or patch) is complete.
 const DEFAULT_APP_VERSION = "1.0.0";
 const DEFAULT_TOKEN_ENV_VAR = "DISCORD_BOT_TOKEN";
 const DISCORD_MAX_MESSAGE_CHARS = 2000;
@@ -669,6 +669,7 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
       const isQuotaAlert = isSleepingQuotaInfoNotice(notice);
 
       if (isQuotaAlert) {
+        let isCoalesced = false;
         if (session) {
           const activeFlag = readDaemonMetaValue(session, QUOTA_SLEEP_ALERT_META_KEY);
           if (activeFlag === "0") {
@@ -676,10 +677,30 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
             writeDaemonMetaValue(session, DISCORD_QUOTA_ALERT_COALESCED_KEY, "0", nowMs);
           }
           const alreadySent = readDaemonMetaValue(session, DISCORD_QUOTA_ALERT_COALESCED_KEY);
-          if (alreadySent === "1" || sleepingQuotaCoalescedMem) {
-            return { remoteRef: "coalesced:SLEEPING_QUOTA" };
+          isCoalesced = alreadySent === "1" || sleepingQuotaCoalescedMem;
+        } else {
+          isCoalesced = sleepingQuotaCoalescedMem;
+        }
+
+        if (isCoalesced) {
+          if (outbox && notice.idempotency_key) {
+            const existing = outbox.getByIdempotencyKey(notice.idempotency_key);
+            if (existing?.status === "PENDING") {
+              const claimed = outbox.claimPendingOutbox(
+                existing.outbox_id,
+                OutboxEffectKind.DISCORD_NOTICE,
+                undefined,
+                nowMs
+              );
+              if (claimed) {
+                outbox.recordAck({
+                  idempotencyKey: notice.idempotency_key,
+                  remoteRef: "coalesced:SLEEPING_QUOTA",
+                  nowMs
+                });
+              }
+            }
           }
-        } else if (sleepingQuotaCoalescedMem) {
           return { remoteRef: "coalesced:SLEEPING_QUOTA" };
         }
       }

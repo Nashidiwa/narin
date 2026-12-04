@@ -590,4 +590,24 @@ describe("04/council-debate conflict-only 2-round JSON-diff arbiter", () => {
     assert.equal(second.attempt, 2);
     assert.ok(second.conflictTokensUsed > 0);
   });
+
+  it("strips <think> tags with attributes and outer markdown JSON fences from CouncilRound strings", async () => {
+    const env = setupEnv(true);
+    tempDirs.push(env.dir);
+    sessions.push(env.session);
+
+    const arbiter = createCouncilArbiter({
+      session: env.session,
+      clock: env.clock,
+      runSpeakerRound: (input) =>
+        `<think mode="deep">internal notes</think>\n\`\`\`json\n${JSON.stringify({
+          claims: [makeClaim({ claim_id: `fenced-${input.speakerRole}` })],
+          resolution: input.speakerRole === "auditor" ? "RESOLVED" : "PENDING"
+        })}\n\`\`\``
+    });
+
+    const result = await arbiter.arbitrate({ taskId: env.taskId, execId: env.execId });
+    assert.equal(result.resolution, "RESOLVED");
+    assert.equal(result.rounds.length, 2);
+  });
 });

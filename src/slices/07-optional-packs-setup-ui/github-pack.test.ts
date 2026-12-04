@@ -1197,5 +1197,43 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
       () => scanExternalPrDiff({ title: "Modify symlink", body: "test", unifiedDiff: symlinkIndexDiff }, 65_536),
       SecurityError
     );
+
+    // M1: branch traversal and raw non-normalized '..' segments in diff paths are rejected.
+    assert.equal(
+      GitHubCreatePrInputSchema.safeParse({
+        owner: "org",
+        repo: "repo",
+        base_branch: "../../../../../victim/repo/git/ref/heads/main",
+        head_branch: "feat/x",
+        title: "T",
+        body: "B",
+        files: [{ path: "src/a.ts", content_utf8: "export const a = 1;" }]
+      }).success,
+      false
+    );
+    assert.equal(
+      GitHubProposeExternalForkPrInputSchema.safeParse({
+        upstream_owner: "org",
+        upstream_repo: "repo",
+        base_branch: "main",
+        head_branch: "feat/../evil",
+        title: "T",
+        body: "B",
+        unified_diff: CLEAN_UNIFIED_DIFF
+      }).success,
+      false
+    );
+    const rawDotDotDiff = [
+      "diff --git a/foo/bar/../baz.txt b/foo/bar/../baz.txt",
+      "--- a/foo/bar/../baz.txt",
+      "+++ b/foo/bar/../baz.txt",
+      "@@ -1 +1 @@",
+      "-a",
+      "+b"
+    ].join("\n");
+    assert.throws(
+      () => scanExternalPrDiff({ title: "Raw dotdot", body: "test", unifiedDiff: rawDotDotDiff }, 65_536),
+      SecurityError
+    );
   });
 });

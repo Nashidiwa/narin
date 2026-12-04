@@ -18,6 +18,7 @@ import { serializeMarkdownWithFrontmatter } from "./frontmatter-schemas.ts";
 import { createMemorySearch } from "./memory-search.ts";
 import {
   APPEND_LOGS_MAX_BYTES,
+  AppendLogsInputSchema,
   FTS_BATCH_MAX_BYTES,
   FTS_BATCH_MAX_FILES,
   createMemoryStore,
@@ -478,5 +479,39 @@ describe("03/memory-store createMemoryStore", () => {
     if (symlinkCreated) {
       await assert.rejects(() => store.reconcileStartupMicroBatches(), PathTraversalError);
     }
+  });
+
+  it("rejects > 54-char topic and project_id directly in AppendLogsInputSchema", () => {
+    const tooLong = "a".repeat(55);
+    assert.equal(
+      AppendLogsInputSchema.safeParse({
+        project_id: tooLong,
+        topic: "valid-topic",
+        severity: "info",
+        title: "Title",
+        body: "Body"
+      }).success,
+      false
+    );
+    assert.equal(
+      AppendLogsInputSchema.safeParse({
+        project_id: "valid-proj",
+        topic: tooLong,
+        severity: "info",
+        title: "Title",
+        body: "Body"
+      }).success,
+      false
+    );
+    assert.equal(
+      AppendLogsInputSchema.safeParse({
+        project_id: "a".repeat(54),
+        topic: "b".repeat(54),
+        severity: "info",
+        title: "Title",
+        body: "Body"
+      }).success,
+      true
+    );
   });
 });

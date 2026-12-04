@@ -1030,17 +1030,40 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
     ""
   ].join("\n");
 
-  const configDir = path.posix.dirname(paths.configOut.replace(/\\/g, "/"));
-  const ipcDir = path.posix.dirname(paths.ipcTokenOut.replace(/\\/g, "/"));
+  const assertNoControlLinebreaks = (value: string, label: string): string => {
+    if (/[\r\n\0]/.test(value)) {
+      throw new ValidationError(`${label} contains forbidden newline or NUL byte`);
+    }
+    return value;
+  };
+  const posixShellSingleQuote = (value: string, label: string): string => {
+    assertNoControlLinebreaks(value, label);
+    return `'${value.replaceAll("'", "'\\''")}'`;
+  };
+
+  const configDir = assertNoControlLinebreaks(path.posix.dirname(paths.configOut.replace(/\\/g, "/")), "configOut");
+  const ipcDir = assertNoControlLinebreaks(path.posix.dirname(paths.ipcTokenOut.replace(/\\/g, "/")), "ipcTokenOut");
+  const safeStateDir = assertNoControlLinebreaks(config.stateDir, "stateDir");
+  const safeRepoDir = assertNoControlLinebreaks(config.repoDir, "repoDir");
+  const safeEvidenceDir = assertNoControlLinebreaks(config.evidenceDir, "evidenceDir");
   const tmpfilesConf = [
     "# systemd-tmpfiles configuration for narin mutable state and config directories",
-    `d ${config.stateDir} 0750 narin narin -`,
-    `d ${config.repoDir} 0750 narin narin -`,
-    `d ${config.evidenceDir} 0750 narin narin -`,
+    `d ${safeStateDir} 0750 narin narin -`,
+    `d ${safeRepoDir} 0750 narin narin -`,
+    `d ${safeEvidenceDir} 0750 narin narin -`,
     `d ${configDir} 0750 root narin -`,
     `d ${ipcDir} 0750 root root -`,
     ""
   ].join("\n");
+
+  const qStateDir = posixShellSingleQuote(safeStateDir, "stateDir");
+  const qRepoDir = posixShellSingleQuote(safeRepoDir, "repoDir");
+  const qEvidenceDir = posixShellSingleQuote(safeEvidenceDir, "evidenceDir");
+  const qConfigDir = posixShellSingleQuote(configDir, "configDir");
+  const qIpcDir = posixShellSingleQuote(ipcDir, "ipcDir");
+  const qConfigOut = posixShellSingleQuote(paths.configOut, "configOut");
+  const qEnvOut = posixShellSingleQuote(paths.envOut, "envOut");
+  const qIpcTokenOut = posixShellSingleQuote(paths.ipcTokenOut, "ipcTokenOut");
 
   const installScript = [
     "#!/usr/bin/env sh",
@@ -1050,12 +1073,12 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
     "getent group narin >/dev/null || groupadd --system narin",
     "id -u narin >/dev/null 2>&1 || useradd --system --gid narin --groups narin-ops --home-dir /nonexistent --shell /usr/sbin/nologin narin",
     "",
-    `install -d -o narin -g narin -m 0750 "${config.stateDir}" "${config.repoDir}" "${config.evidenceDir}"`,
-    `install -d -o root -g narin -m 0750 "${path.posix.dirname(paths.configOut.replace(/\\/g, "/"))}"`,
-    `install -d -o root -g root -m 0750 "${path.posix.dirname(paths.ipcTokenOut.replace(/\\/g, "/"))}"`,
+    `install -d -o narin -g narin -m 0750 ${qStateDir} ${qRepoDir} ${qEvidenceDir}`,
+    `install -d -o root -g narin -m 0750 ${qConfigDir}`,
+    `install -d -o root -g root -m 0750 ${qIpcDir}`,
     "",
-    `chown root:narin "${paths.configOut}" && chmod 0640 "${paths.configOut}"`,
-    `chown root:root "${paths.envOut}" "${paths.ipcTokenOut}" && chmod 0600 "${paths.envOut}" "${paths.ipcTokenOut}"`,
+    `chown root:narin ${qConfigOut} && chmod 0640 ${qConfigOut}`,
+    `chown root:root ${qEnvOut} ${qIpcTokenOut} && chmod 0600 ${qEnvOut} ${qIpcTokenOut}`,
     "",
     'install -m 0644 -o root -g root "$(dirname "$0")/narin-ops-allowlist.json" /etc/narin-ops/allowlist.json',
     'install -m 0644 -o root -g root "$(dirname "$0")/narin.service" /etc/systemd/system/narin.service',

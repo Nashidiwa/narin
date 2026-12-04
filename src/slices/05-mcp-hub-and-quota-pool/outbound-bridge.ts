@@ -1771,23 +1771,37 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       const prevPending = pendingUpgradeCountByToken.get(token.id) ?? 0;
       pendingUpgradeCountByToken.set(token.id, prevPending + 1);
 
-      try {
-        wss.handleUpgrade(request, socket, head, (ws) => {
-          const curPending = pendingUpgradeCountByToken.get(token.id) ?? 0;
-          if (curPending <= 1) {
-            pendingUpgradeCountByToken.delete(token.id);
-          } else {
-            pendingUpgradeCountByToken.set(token.id, curPending - 1);
-          }
-          attachSocketLifecycle(ws, token);
-        });
-      } catch (err) {
+      let pendingReleased = false;
+      const releasePending = (): void => {
+        if (pendingReleased) {
+          return;
+        }
+        pendingReleased = true;
         const curPending = pendingUpgradeCountByToken.get(token.id) ?? 0;
         if (curPending <= 1) {
           pendingUpgradeCountByToken.delete(token.id);
         } else {
           pendingUpgradeCountByToken.set(token.id, curPending - 1);
         }
+      };
+
+      let upgraded = false;
+      socket.once("close", releasePending);
+
+      try {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          upgraded = true;
+          socket.off("close", releasePending);
+          releasePending();
+          attachSocketLifecycle(ws, token);
+        });
+        if (!upgraded && (socket.destroyed || socket.writableEnded)) {
+          socket.off("close", releasePending);
+          releasePending();
+        }
+      } catch (err) {
+        socket.off("close", releasePending);
+        releasePending();
         rejectHttpUpgrade(socket, 400, err instanceof Error ? err.message : "Upgrade failed");
       }
 

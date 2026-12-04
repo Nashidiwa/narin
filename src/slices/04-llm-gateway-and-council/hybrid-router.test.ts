@@ -875,5 +875,24 @@ describe("04/hybrid-router Stage 0 commands, gatekeepers & loop-breaker gating",
       ApprovalError
     );
     assert.equal(outbox.getById("ob-deploy-cross")?.status, OutboxStatus.AWAITING_APPROVAL);
+
+    // 6. /resume rejects RECONCILING tasks with ConflictError (TASK_CANNOT_RESUME).
+    seedAgent(session, "agent-liaison", "active", "fast", clock.nowMs());
+    repos.tasks.create({
+      task_id: "task-rec-no-resume",
+      project_id: "proj-1",
+      agent_id: "agent-liaison",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-rec-no-resume",
+      status: TaskStatus.RECONCILING,
+      reconcile_deadline_ms: clock.nowMs() + 900_000,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+    assert.throws(
+      () => router.routeIngress({ rawText: "/resume task-rec-no-resume", projectId: "proj-1" }),
+      (err: unknown) => err instanceof ConflictError && err.code === "TASK_CANNOT_RESUME"
+    );
+    assert.equal(repos.tasks.getById("task-rec-no-resume")?.status, TaskStatus.RECONCILING);
   });
 });

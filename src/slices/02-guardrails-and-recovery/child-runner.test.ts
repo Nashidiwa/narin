@@ -516,4 +516,91 @@ describe("02/child-runner", () => {
     assert.equal(slotLock.isLocked(), false);
     evidenceStore.verifyEvidenceHeader(drainRes.evidencePath);
   });
+
+  it("rejects cleanly and releases ExecutionSlotLockPort when evidence write or finalize throws ENOSPC", async () => {
+    const dir = makeTempDir();
+    const clock = new TestClock(1_700_000_000_000);
+    const slotLock = createExecutionSlotLock();
+    const enospc = Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+
+    // 1. write() throws mid-stream
+    const failWriteRunner = createLocalChildRunner({
+      allowlist: [{ command: process.execPath, argPatterns: ["^-e$", "^console\\.log\\("], maxArgs: 2 }],
+      evidenceStore: {
+        evidenceDir: dir,
+        openWriter: (execId) => ({
+          execId,
+          filePath: path.join(dir, "w1.log"),
+          bodyBytesWritten: 0,
+          truncated: false,
+          write() {
+            throw enospc;
+          },
+          finalize() {}
+        }),
+        verifyEvidenceHeader: () => {
+          throw new Error("unused");
+        },
+        reapExpired: () => 0
+      },
+      slotLock,
+      clock,
+      timeoutMs: 5_000,
+      killGraceMs: 50,
+      logger: createSilentLogger()
+    });
+
+    await assert.rejects(
+      () =>
+        failWriteRunner.run({
+          execId: "exec-enospc-write",
+          command: process.execPath,
+          args: ["-e", "console.log('hi')"]
+        }),
+      /ENOSPC/
+    );
+    assert.equal(slotLock.isLocked(), false);
+    assert.equal(failWriteRunner.activeCount(), 0);
+
+    // 2. finalize() throws on close
+    const failFinalizeRunner = createLocalChildRunner({
+      allowlist: [{ command: process.execPath, argPatterns: ["^-e$", "^console\\.log\\("], maxArgs: 2 }],
+      evidenceStore: {
+        evidenceDir: dir,
+        openWriter: (execId) => ({
+          execId,
+          filePath: path.join(dir, "w2.log"),
+          bodyBytesWritten: 3,
+          truncated: false,
+          write() {
+            return true;
+          },
+          finalize() {
+            throw enospc;
+          }
+        }),
+        verifyEvidenceHeader: () => {
+          throw new Error("unused");
+        },
+        reapExpired: () => 0
+      },
+      slotLock,
+      clock,
+      timeoutMs: 5_000,
+      killGraceMs: 50,
+      logger: createSilentLogger()
+    });
+
+    await assert.rejects(
+      () =>
+        failFinalizeRunner.run({
+          execId: "exec-enospc-finalize",
+          command: process.execPath,
+          args: ["-e", "console.log('hi')"]
+        }),
+      /ENOSPC/
+    );
+    assert.equal(slotLock.isLocked(), false);
+    assert.equal(failFinalizeRunner.activeCount(), 0);
+  });
 });

@@ -15,10 +15,10 @@ import {
   type PrecedentRecord
 } from "../../shared/index.ts";
 
+import { stripOuterJsonFence, stripThinkingTags } from "./llm-client.ts";
+
 export const MAX_COUNCIL_ROUNDS = 2 as const;
 export const DEFAULT_CONFLICT_TOKEN_BUDGET = 16_000;
-
-const THINKING_TAG_RE = /<think>[\s\S]*?<\/think>/gi;
 
 export const CouncilSpeakerRoleSchema = z
   .enum(["dispatcher", "auditor"])
@@ -204,14 +204,10 @@ function validateEpochMs(value: number, label: string): number {
   return parsed.data;
 }
 
-function stripThinkingTagsLocal(rawText: string): string {
-  return rawText.replace(THINKING_TAG_RE, "").trim();
-}
-
 function parseCouncilRoundPayload(rawPayload: unknown): CouncilRound {
   let candidate: unknown = rawPayload;
   if (typeof rawPayload === "string") {
-    const cleaned = stripThinkingTagsLocal(rawPayload);
+    const cleaned = stripOuterJsonFence(stripThinkingTags(rawPayload));
     if (cleaned.length === 0) {
       throw new ValidationError("CouncilRound payload cannot be empty or free-form prose");
     }

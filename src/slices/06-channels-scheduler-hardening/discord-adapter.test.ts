@@ -631,4 +631,61 @@ describe("06/discord-adapter", () => {
     assert.deepEqual(order, ["defer", "command", "reply:done"]);
     await adapter.stop();
   });
+
+  it("claims and ACKs pre-staged PENDING SLEEPING_QUOTA outbox rows when coalesced", async () => {
+    const session = setupTempDb();
+    const clock = new TestClock(1_700_000_000_000);
+    const outbox = createOutboxDispatcher({ session, clock });
+    const fake = createFakeDiscordClient("bot-1");
+
+    const adapter = createDiscordAdapter({
+      config: {
+        enabled: true,
+        alertChannelId: "ops-chan",
+        allowedUserIds: ["user-1"]
+      },
+      token: "test-token",
+      session,
+      outbox,
+      clock,
+      clientFactory: () => fake.client
+    });
+    await adapter.start();
+
+    const first = await adapter.sendNotice({
+      severity: "INFO",
+      title: "SLEEPING_QUOTA: All accounts in cooldown",
+      body: "First alert",
+      idempotency_key: "quota_sleep:pre-1"
+    });
+    assert.equal(first.remoteRef, "discord:ops-chan:msg-1");
+
+    const staged = outbox.stageNoticeOutbox({
+      taskId: null,
+      idempotencyKey: "quota_sleep:pre-2",
+      effectKind: "discord_notice",
+      targetChannel: "discord:alerts",
+      payload: {
+        severity: "INFO",
+        title: "SLEEPING_QUOTA: All accounts in cooldown",
+        body: "Second alert"
+      },
+      nowMs: clock.nowMs()
+    });
+
+    const second = await adapter.sendNotice({
+      severity: "INFO",
+      title: "SLEEPING_QUOTA: All accounts in cooldown",
+      body: "Second alert",
+      idempotency_key: "quota_sleep:pre-2"
+    });
+    assert.equal(second.remoteRef, "coalesced:SLEEPING_QUOTA");
+    assert.equal(fake.sentMessages.length, 1);
+
+    const row = outbox.getById(staged.outboxId);
+    assert.equal(row?.status, "ACKED");
+    assert.equal(row?.remote_ref, "coalesced:SLEEPING_QUOTA");
+    assert.ok(row?.external_ack_at !== null);
+    await adapter.stop();
+  });
 });

@@ -296,7 +296,7 @@ export function stageExecutionAndOutbox(
         nowMs
       );
 
-      tx.prepare("UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?").run(
+      tx.prepare("UPDATE tasks SET status = ?, reconcile_deadline_ms = NULL, updated_at = ? WHERE task_id = ?").run(
         TaskStatus.RUNNING,
         nowMs,
         input.taskId

@@ -250,6 +250,7 @@ export type StartNarinDaemonOptions = {
 };
 
 export type DaemonReloadResult = {
+  readonly configValidated: boolean;
   readonly configReloaded: boolean;
   readonly configSync: ConfigSyncResult;
   readonly memoryReconcile: ReconcileMemoryResult;
@@ -604,7 +605,7 @@ function resolveDiscordChannelTarget(targetChannel: string): string | undefined 
     return undefined;
   }
   const rest = targetChannel.slice("discord:".length);
-  if (rest.length === 0 || rest === "default") {
+  if (rest.length === 0 || rest === "default" || rest === "alerts" || rest === "ops") {
     return undefined;
   }
   return rest;
@@ -615,6 +616,52 @@ function ensureRuntimeDirectories(config: NarinConfig): void {
   fs.mkdirSync(path.dirname(config.dbPath), { recursive: true });
   fs.mkdirSync(config.evidenceDir, { recursive: true });
   fs.mkdirSync(config.repoDir, { recursive: true });
+}
+
+export function resolveLinuxCgroupEventsPath(
+  options: {
+    readonly platform?: NodeJS.Platform;
+    readonly readProcCgroup?: () => string;
+    readonly cgroupRoot?: string;
+  } = {}
+): string {
+  const cgroupRoot = options.cgroupRoot ?? "/sys/fs/cgroup";
+  const fallbackPath = path.posix.join(cgroupRoot, "memory.events");
+  if ((options.platform ?? process.platform) !== "linux") {
+    return fallbackPath;
+  }
+  let procCgroup = "";
+  try {
+    procCgroup = options.readProcCgroup ? options.readProcCgroup() : fs.readFileSync("/proc/self/cgroup", "utf8");
+  } catch {
+    return fallbackPath;
+  }
+  for (const rawLine of procCgroup.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("0::")) {
+      continue;
+    }
+    const rawRel = line.slice(3).trim();
+    if (rawRel.split(/[\\/]/).includes("..")) {
+      return fallbackPath;
+    }
+    const normalized = path.posix.normalize(rawRel);
+    if (
+      normalized.length === 0 ||
+      normalized === "/" ||
+      normalized === "." ||
+      normalized === ".." ||
+      normalized.startsWith("../")
+    ) {
+      return fallbackPath;
+    }
+    const trimmed = normalized.replace(/^\/+/, "");
+    if (trimmed.length === 0 || trimmed === ".." || trimmed.startsWith("../")) {
+      return fallbackPath;
+    }
+    return path.posix.join(cgroupRoot, trimmed, "memory.events");
+  }
+  return fallbackPath;
 }
 
 export function assertLinuxNonDumpable(options: {
@@ -677,9 +724,18 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
 
   // Slice 01: Storage & Telemetry
   const session = openDbSession({ dbPath: config.dbPath, clock, logger });
-  const teardownSteps: Array<{ readonly label: string; readonly run: () => void | Promise<void> }> = [];
-  const runTeardownSteps = async (context: string): Promise<void> => {
+  const teardownSteps: Array<{
+    readonly label: string;
+    readonly phase: "ingress" | "cleanup";
+    readonly run: () => void | Promise<void>;
+    ran?: boolean;
+  }> = [];
+  const runTeardownSteps = async (context: string, phaseFilter?: "ingress" | "cleanup"): Promise<void> => {
     for (const step of [...teardownSteps].reverse()) {
+      if (step.ran || (phaseFilter !== undefined && step.phase !== phaseFilter)) {
+        continue;
+      }
+      step.ran = true;
       try {
         await step.run();
       } catch (cleanupErr) {
@@ -706,7 +762,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       logger
     });
     const cgroupTelemetry = createCgroupTelemetry({
-      cgroupEventsPath: options.cgroupEventsPath ?? "/sys/fs/cgroup/memory.events",
+      cgroupEventsPath: options.cgroupEventsPath ?? resolveLinuxCgroupEventsPath(),
       stateDir: config.stateDir,
       session,
       clock,
@@ -840,6 +896,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     const toolRegistry = createToolRegistry({ logger });
     teardownSteps.push({
       label: "toolRegistry",
+      phase: "cleanup",
       run: () => toolRegistry.dispose()
     });
     registerCoreBuiltinTools({
@@ -1074,6 +1131,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     });
     teardownSteps.push({
       label: "inboundMcp",
+      phase: "ingress",
       run: () => inboundMcp.close()
     });
 
@@ -1097,6 +1155,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     });
     teardownSteps.push({
       label: "outboundBridge",
+      phase: "ingress",
       run: () => outboundBridge.close()
     });
 
@@ -1138,6 +1197,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     if (dashboardUi) {
       teardownSteps.push({
         label: "dashboardUi",
+        phase: "cleanup",
         run: () => dashboardUi?.dispose()
       });
     }
@@ -1190,6 +1250,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     });
     teardownSteps.push({
       label: "telemetryUnsubscribers",
+      phase: "cleanup",
       run: () => {
         unsubBridgeComplete();
         unsubBridgeQuota();
@@ -1239,6 +1300,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     channelRegistry.register(discordAdapter);
     teardownSteps.push({
       label: "channelRegistry",
+      phase: "ingress",
       run: () => channelRegistry.stopAll()
     });
 
@@ -1304,6 +1366,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     });
     teardownSteps.push({
       label: "cronScheduler",
+      phase: "ingress",
       run: () => cronScheduler.stop()
     });
 
@@ -1788,33 +1851,48 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
             : {})
         };
 
-        if (row.effect_kind === "discord_notice") {
-          if (!discordAdapter.enabled) {
-            continue;
+        try {
+          if (row.effect_kind === "discord_notice") {
+            if (!discordAdapter.enabled) {
+              continue;
+            }
+            const targetChannel = notice.channel_id ?? config.channels.discord.alertChannelId;
+            if (!targetChannel) {
+              continue;
+            }
+            await discordAdapter.sendNotice(notice);
+            deliveredCount += 1;
+          } else {
+            const claimed = outboxDispatcher.claimPendingOutbox(
+              row.outbox_id,
+              OutboxEffectKind.HTTP_CALLBACK,
+              undefined,
+              clock.nowMs()
+            );
+            if (!claimed) {
+              continue;
+            }
+            const res = await httpApi.sendNotice(notice);
+            outboxDispatcher.recordAck({
+              idempotencyKey: row.idempotency_key,
+              remoteRef: res.remoteRef,
+              nowMs: clock.nowMs()
+            });
+            deliveredCount += 1;
           }
-          const targetChannel = notice.channel_id ?? config.channels.discord.alertChannelId;
-          if (!targetChannel) {
-            continue;
-          }
-          await discordAdapter.sendNotice(notice);
-          deliveredCount += 1;
-        } else {
-          const claimed = outboxDispatcher.claimPendingOutbox(
-            row.outbox_id,
-            OutboxEffectKind.HTTP_CALLBACK,
-            undefined,
-            clock.nowMs()
-          );
-          if (!claimed) {
-            continue;
-          }
-          const res = await httpApi.sendNotice(notice);
-          outboxDispatcher.recordAck({
-            idempotencyKey: row.idempotency_key,
-            remoteRef: res.remoteRef,
-            nowMs: clock.nowMs()
+        } catch (err) {
+          logger.warn("Failed to deliver pending outbox notice", {
+            outboxId: row.outbox_id,
+            effectKind: row.effect_kind,
+            error: err instanceof Error ? err.message : String(err)
           });
-          deliveredCount += 1;
+          session.withWriteTx((tx) => {
+            tx.prepare(
+              `UPDATE outbox_effects
+               SET status = 'FAILED', updated_at = ?
+               WHERE outbox_id = ? AND status = 'DISPATCHING' AND external_ack_at IS NULL`
+            ).run(clock.nowMs(), row.outbox_id);
+          });
         }
       }
       return deliveredCount;
@@ -1826,12 +1904,16 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     const initialMemoryReconcile = await memoryStore.reconcileStartupMicroBatches();
 
     const reload = async (): Promise<DaemonReloadResult> => {
-      let configReloaded = false;
+      let configValidated = false;
+      const configReloaded = false;
       const cfgPath = options.configPath ?? env["NARIN_CONFIG"];
       if (cfgPath) {
         try {
           readAndParseConfigFile(cfgPath);
-          configReloaded = true;
+          configValidated = true;
+          logger.warn("narin.yaml validated on SIGHUP; runtime config changes require daemon restart", {
+            configPath: cfgPath
+          });
         } catch (err) {
           logger.error("SIGHUP config reload rejected; retaining active runtime configuration", {
             configPath: cfgPath,
@@ -1842,11 +1924,13 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       const nextSync = configSync.sync();
       const nextMemory = await memoryStore.reconcileStartupMicroBatches();
       logger.info("Daemon reload completed", {
+        configValidated,
         configReloaded,
         syncedAgents: nextSync.syncedAgents.length,
         memoryIndexed: nextMemory.indexed
       });
       return {
+        configValidated,
         configReloaded,
         configSync: nextSync,
         memoryReconcile: nextMemory
@@ -1878,10 +1962,12 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     };
     teardownSteps.push({
       label: "unregisterSighup",
+      phase: "ingress",
       run: () => unregisterSighup()
     });
     teardownSteps.push({
       label: "outboxDrainTimer",
+      phase: "ingress",
       run: () => stopOutboxDrainTimer()
     });
 
@@ -1896,6 +1982,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       logger,
       onBeforeDrain: async () => {
         shuttingDown = true;
+        await runTeardownSteps("shutdown_ingress", "ingress");
         await cronScheduler.drain(5_000);
         const pendingWork: Promise<unknown>[] = [...inFlightCommands];
         if (activeQueueDrain) {
@@ -1920,7 +2007,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
             }
           }
         }
-        await runTeardownSteps("shutdown");
+        await runTeardownSteps("shutdown_cleanup", "cleanup");
       }
     });
 

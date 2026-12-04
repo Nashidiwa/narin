@@ -17,11 +17,18 @@ import {
   type DbSession
 } from "../../shared/index.ts";
 import {
+  createCgroupTelemetry,
   createStorageRepositories,
   openDbSession,
   runMigrations
 } from "../01-runtime-and-storage/index.ts";
-import { checkAndRecordLoopBreaker } from "../02-guardrails-and-recovery/index.ts";
+import {
+  checkAndRecordLoopBreaker,
+  createOutboxDispatcher,
+  enforceReconcileDeadlines,
+  runBootRecoveryGate,
+  stageExecutionAndOutbox
+} from "../02-guardrails-and-recovery/index.ts";
 import {
   OPAQUE_BACKOFF_STEPS_MS,
   QUOTA_COOLDOWN_BUFFER_MS,
@@ -659,5 +666,103 @@ describe("05/quota-pool rotation, opaque backoff, and LIMIT 1 wakeup", () => {
     const looped = repos.tasks.getById("task-loop");
     assert.equal(looped?.status, TaskStatus.QUARANTINED_MANUAL);
     assert.equal(looped?.status_reason, "QUOTA_RETRY_CAP_EXCEEDED");
+  });
+
+  it("clears reconcile_deadline_ms when leaving RECONCILING via quota/re-stage and issues a fresh window on later crash", () => {
+    const t0 = 1_700_000_000_000;
+    const clock = new TestClock(t0);
+    const { dir, session } = setupDb(clock);
+    const repos = createStorageRepositories(session);
+    const logger = createRedactingLogger({ component: "quota-reconcile-test", clock, writeLine: () => {} });
+    const outbox = createOutboxDispatcher({ session, clock, logger });
+    const cgroupEventsPath = path.join(dir, "memory.events");
+    fs.writeFileSync(cgroupEventsPath, "oom 0\noom_kill 0\n", "utf8");
+    const cgroupTelemetry = createCgroupTelemetry({ cgroupEventsPath, stateDir: dir, session, clock, logger });
+
+    repos.projects.create({ project_id: "proj-1", name: "Proj 1", now_ms: t0 });
+    repos.accounts.upsert({
+      account_id: "acct-1",
+      label: "A1",
+      provider: "antigravity",
+      profile_ref: "p1",
+      status: AccountStatus.READY,
+      updated_at: t0
+    });
+    repos.tasks.create({
+      task_id: "task-rec-cycle",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-rec-cycle",
+      status: TaskStatus.RUNNING,
+      payload_json: "{}",
+      now_ms: t0
+    });
+    repos.executions.create({
+      exec_id: "exec-1",
+      task_id: "task-rec-cycle",
+      account_id: "acct-1",
+      execution_kind: ExecutionKind.REMOTE_ANTIGRAVITY,
+      step: 1,
+      idempotency_key: "exec-1:1",
+      status: ExecutionStatus.RUNNING,
+      started_at: t0
+    });
+
+    // Crash 1 at t0 -> RECONCILING with deadline t0 + 900_000
+    runBootRecoveryGate({ session, cgroupTelemetry, outbox, stateDir: dir, clock, logger });
+    assert.equal(repos.tasks.getById("task-rec-cycle")?.status, TaskStatus.RECONCILING);
+    assert.equal(repos.tasks.getById("task-rec-cycle")?.reconcile_deadline_ms, t0 + 900_000);
+
+    // Crash loop while still RECONCILING preserves the original deadline
+    clock.advanceBy(10_000);
+    runBootRecoveryGate({ session, cgroupTelemetry, outbox, stateDir: dir, clock, logger });
+    assert.equal(repos.tasks.getById("task-rec-cycle")?.reconcile_deadline_ms, t0 + 900_000);
+
+    // Reconnect reports QUOTA_EXHAUSTED -> transitions SLEEPING_QUOTA and clears stale deadline
+    clock.setNowMs(t0 + 100_000);
+    recordQuotaExhaustion(session, {
+      accountId: "acct-1",
+      execId: "exec-1",
+      taskId: "task-rec-cycle",
+      retryAfterMs: 60_000,
+      opaqueError: false,
+      errorCode: "QUOTA_HIT",
+      vpsNowMs: clock.nowMs()
+    });
+    assert.equal(repos.tasks.getById("task-rec-cycle")?.status, TaskStatus.SLEEPING_QUOTA);
+    assert.equal(repos.tasks.getById("task-rec-cycle")?.reconcile_deadline_ms, null);
+
+    // Wake and re-dispatch after t0 + 900_000 -> RUNNING with reconcile_deadline_ms = null
+    clock.setNowMs(t0 + 1_000_000);
+    assert.equal(wakeSingleSleepingTask(session, clock.nowMs()), "task-rec-cycle");
+    const staged2 = stageExecutionAndOutbox(session, {
+      execId: "exec-2",
+      taskId: "task-rec-cycle",
+      accountId: "acct-1",
+      executionKind: ExecutionKind.REMOTE_ANTIGRAVITY,
+      step: 2,
+      effectKind: OutboxEffectKind.ANTIGRAVITY_DISPATCH,
+      targetChannel: "ws:w1",
+      payload: { job_id: "job-2" },
+      nowMs: clock.nowMs()
+    });
+    assert.equal(
+      outbox.claimPendingOutbox(staged2.outboxId, OutboxEffectKind.ANTIGRAVITY_DISPATCH, undefined, clock.nowMs()),
+      true
+    );
+    assert.equal(repos.tasks.getById("task-rec-cycle")?.status, TaskStatus.RUNNING);
+    assert.equal(repos.tasks.getById("task-rec-cycle")?.reconcile_deadline_ms, null);
+
+    // Crash 2 at t0 + 1_005_000 -> must receive fresh deadline (t0 + 1_905_000), NOT expired t0 + 900_000
+    clock.setNowMs(t0 + 1_005_000);
+    runBootRecoveryGate({ session, cgroupTelemetry, outbox, stateDir: dir, clock, logger });
+    const afterCrash2 = repos.tasks.getById("task-rec-cycle");
+    assert.equal(afterCrash2?.status, TaskStatus.RECONCILING);
+    assert.equal(afterCrash2?.reconcile_deadline_ms, t0 + 1_005_000 + 900_000);
+
+    clock.setNowMs(t0 + 1_005_001);
+    const expired = enforceReconcileDeadlines({ session, clock, outbox, logger });
+    assert.equal(expired, 0);
+    assert.equal(repos.tasks.getById("task-rec-cycle")?.status, TaskStatus.RECONCILING);
   });
 });

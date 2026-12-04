@@ -649,7 +649,18 @@ export function createLocalChildRunner(options: LocalChildRunnerOptions): LocalC
             if (truncationTriggered || settled) {
               return;
             }
-            const ok = activeWriter.write(chunk);
+            let ok: boolean;
+            try {
+              ok = activeWriter.write(chunk);
+            } catch (writeErr) {
+              settled = true;
+              child.stdout?.pause();
+              child.stderr?.pause();
+              triggerTermination("truncation");
+              cleanup();
+              reject(writeErr);
+              return;
+            }
             if (!ok) {
               child.stdout?.pause();
               child.stderr?.pause();
@@ -684,8 +695,13 @@ export function createLocalChildRunner(options: LocalChildRunnerOptions): LocalC
             const exitCode = resolveExitCode(code, signal);
             finalExitCode = exitCode;
             if (!finalized) {
-              activeWriter.finalize(exitCode, clock.nowIsoUtc());
-              finalized = true;
+              try {
+                activeWriter.finalize(exitCode, clock.nowIsoUtc());
+                finalized = true;
+              } catch (finalizeErr) {
+                reject(finalizeErr);
+                return;
+              }
             }
 
             const durationMs = Math.max(0, clock.nowMs() - startedMs);

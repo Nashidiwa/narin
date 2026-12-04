@@ -13,8 +13,7 @@ import {
   type Logger,
   type TaskKind
 } from "../../shared/index.ts";
-
-const THINKING_TAG_RE = /<think>[\s\S]*?<\/think>/gi;
+import { stripOuterJsonFence, stripThinkingTags } from "./llm-client.ts";
 
 export const AUDITOR_SILENT_SUCCESS_MODULO = 10;
 
@@ -118,14 +117,10 @@ function defaultRngInt(maxExclusive: number): number {
   return randomInt(maxExclusive);
 }
 
-function stripThinkingTagsLocal(rawText: string): string {
-  return rawText.replace(THINKING_TAG_RE, "").trim();
-}
-
 function parseAuditorVerdictPayload(rawPayload: unknown): AuditorVerdict {
   let candidate: unknown = rawPayload;
   if (typeof rawPayload === "string") {
-    const cleaned = stripThinkingTagsLocal(rawPayload);
+    const cleaned = stripOuterJsonFence(stripThinkingTags(rawPayload));
     if (cleaned.length === 0) {
       throw new ValidationError("AuditorVerdict payload cannot be empty or free-form prose");
     }
@@ -250,10 +245,13 @@ export function applyAuditorVerdict(
       const execResult = tx
         .prepare(
           `UPDATE executions
-           SET verdict_severity = ?
+           SET verdict_severity = CASE
+             WHEN verdict_severity = 'WARN_DEGRADED' AND ? = 'NONE' THEN 'WARN_DEGRADED'
+             ELSE ?
+           END
            WHERE exec_id = ? AND status = 'RUNNING'`
         )
-        .run(safeSeverity.data, safeExecId.data);
+        .run(safeSeverity.data, safeSeverity.data, safeExecId.data);
 
       return {
         executionUpdated: Number(execResult.changes) > 0,

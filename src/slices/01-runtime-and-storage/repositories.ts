@@ -820,7 +820,7 @@ export function createAccountRepo(session: DbSession): AccountRepo {
         wtx
           .prepare(
             `UPDATE accounts
-             SET status = 'READY', last_used_at = ?, updated_at = ?
+             SET status = 'READY', cooldown_until = 0, last_used_at = ?, updated_at = ?
              WHERE account_id = ?`
           )
           .run(nowMs, nowMs, candidate.account_id);

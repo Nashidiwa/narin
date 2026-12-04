@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -1316,6 +1316,9 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
     const worktreePath = ensureContainedPath(this.#options.worktreesDir, path.join(this.#options.worktreesDir, req.job_id));
     const branchName = `narin/${req.job_id}`;
     const detach = this.#options.detachWorktree ?? true;
+    let worktreeCreated = false;
+    let worktreeCleaned = false;
+    let keepWorktree = false;
 
     this.#activeIdempotencyKeys.add(req.idempotency_key);
     try {
@@ -1327,6 +1330,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
         repoRef: req.repo_ref,
         detach
       });
+      worktreeCreated = true;
 
       this.#injectPermissionsSettings(worktreePath, req.permissions_allow);
       const profile = await this.#credentialProvider.prepareProfile(req.account_id);
@@ -1361,6 +1365,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
           worktreePath,
           branchName
         });
+        worktreeCleaned = true;
         return abortedResult;
       }
 
@@ -1383,6 +1388,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       callbacks.onStarted(worktreePath, startedAtMs);
 
       const outcome = await this.#spawnAndStreamAgy(req, receivedAtMs, startedAtMs, worktreePath, branchName, profile.envOverrides, callbacks);
+      keepWorktree = !detach && outcome.status === "SUCCEEDED";
       return outcome;
     } catch (err) {
       const finishedAtMs = this.#clock.nowMs();
@@ -1417,6 +1423,22 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       );
       return failedResult;
     } finally {
+      if (worktreeCreated && !worktreeCleaned && !keepWorktree) {
+        try {
+          await this.#worktreeRunner.removeWorktree({
+            repoDir: this.#options.repoDir,
+            worktreePath,
+            branchName
+          });
+          worktreeCleaned = true;
+        } catch (cleanupErr) {
+          this.#logger.warn("Worktree cleanup failed", {
+            jobId: req.job_id,
+            worktreePath,
+            error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+          });
+        }
+      }
       this.#pendingAborts.delete(req.job_id);
       this.#activeExecutionsByJobId.delete(req.job_id);
       this.#activeIdempotencyKeys.delete(req.idempotency_key);
@@ -1544,7 +1566,8 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
     let lastActivityMonoMs = startMonoMs;
     let lastTickWallMs = this.#clock.nowMs();
     let lastTickMonoMs = startMonoMs;
-    let lineRemainder = "";
+    let stdoutRemainder = "";
+    let stderrRemainder = "";
 
     let terminationKind: "NONE" | "ABORT" | "SLEEP" | "IDLE_TIMEOUT" | "TIMEOUT" = "NONE";
     let terminationReason = "";
@@ -1628,26 +1651,45 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       }
     };
 
-    const handleChunk = (chunk: Buffer | string): void => {
-      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-      const nowMono = this.#monotonicNowMs();
-      lastActivityMonoMs = nowMono;
+    const createStreamChunkHandler =
+      (getRemainder: () => string, setRemainder: (next: string) => void) =>
+      (chunk: Buffer | string): void => {
+        const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+        const nowMono = this.#monotonicNowMs();
+        lastActivityMonoMs = nowMono;
 
-      const text = buf.toString("utf8");
-      const combined = lineRemainder + text;
-      const lines = combined.split(/\r?\n/);
-      lineRemainder = lines.pop() ?? "";
-      if (lineRemainder.length > MAX_LINE_BUFFER_BYTES) {
-        processLine(lineRemainder.slice(0, MAX_LINE_BUFFER_BYTES));
-        lineRemainder = "";
-      }
-      for (const line of lines) {
-        processLine(line);
-      }
-    };
+        const text = buf.toString("utf8");
+        const combined = getRemainder() + text;
+        const lines = combined.split(/\r?\n/);
+        let remainder = lines.pop() ?? "";
+        if (remainder.length > MAX_LINE_BUFFER_BYTES) {
+          processLine(remainder.slice(0, MAX_LINE_BUFFER_BYTES));
+          remainder = "";
+        }
+        setRemainder(remainder);
+        for (const line of lines) {
+          processLine(line);
+        }
+      };
 
-    child.stdout?.on("data", handleChunk);
-    child.stderr?.on("data", handleChunk);
+    child.stdout?.on(
+      "data",
+      createStreamChunkHandler(
+        () => stdoutRemainder,
+        (next) => {
+          stdoutRemainder = next;
+        }
+      )
+    );
+    child.stderr?.on(
+      "data",
+      createStreamChunkHandler(
+        () => stderrRemainder,
+        (next) => {
+          stderrRemainder = next;
+        }
+      )
+    );
 
     return new Promise<BridgeCompletionEvent>((resolve) => {
       const heartbeatTimer = setInterval(() => {
@@ -1720,9 +1762,13 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
         settled = true;
         cleanupTimers();
 
-        if (lineRemainder.length > 0) {
-          processLine(lineRemainder);
-          lineRemainder = "";
+        if (stdoutRemainder.length > 0) {
+          processLine(stdoutRemainder);
+          stdoutRemainder = "";
+        }
+        if (stderrRemainder.length > 0) {
+          processLine(stderrRemainder);
+          stderrRemainder = "";
         }
 
         const finishedAtMs = this.#clock.nowMs();
@@ -2008,9 +2054,17 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
     if (this.#stopped || this.#reconnectTimer !== null) {
       return;
     }
-    const delayMs = immediateEpochResync
-      ? Math.min(100, this.#reconnectBaseMs)
-      : Math.min(this.#reconnectMaxMs, this.#reconnectBaseMs * Math.pow(2, Math.min(this.#reconnectAttempt, 6)));
+    let delayMs: number;
+    if (immediateEpochResync) {
+      delayMs = Math.min(100, this.#reconnectBaseMs);
+    } else {
+      const expDelayMs = Math.min(
+        this.#reconnectMaxMs,
+        this.#reconnectBaseMs * Math.pow(2, Math.min(this.#reconnectAttempt, 6))
+      );
+      const minJitterMs = Math.max(1, Math.floor(expDelayMs * 0.5));
+      delayMs = expDelayMs > minJitterMs ? randomInt(minJitterMs, expDelayMs + 1) : expDelayMs;
+    }
     this.#reconnectAttempt++;
 
     this.#reconnectTimer = setTimeout(() => {
@@ -2019,7 +2073,6 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
         void this.#connectOnce();
       }
     }, delayMs);
-    this.#reconnectTimer.unref?.();
   }
 
   #sendFrame(socket: WebSocketLike | null, frame: BridgeFrame): void {

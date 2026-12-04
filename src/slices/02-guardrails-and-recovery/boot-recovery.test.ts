@@ -797,4 +797,51 @@ describe("02/boot-recovery synchronous boot gate & reconcile expiry", () => {
     assert.equal(env.repos.tasks.getById("t-vetoed-notice")?.status_reason, "AUDITOR_VETO");
     assert.equal(env.repos.tasks.getById("t-done-mut")?.status, TaskStatus.COMPLETED);
   });
+
+  it("quarantines RUNNING tasks with execution-bound mid-dispatch http_callback outbox rows", () => {
+    const env = setupEnv();
+    const now = env.clock.nowMs();
+
+    env.repos.tasks.create({
+      task_id: "t-http-mid",
+      project_id: "proj-1",
+      source_channel: SourceChannel.HTTP,
+      dedup_fingerprint: "fp-http-mid",
+      status: TaskStatus.RUNNING,
+      payload_json: "{}",
+      now_ms: now
+    });
+    env.repos.executions.create({
+      exec_id: "exec-http-mid",
+      task_id: "t-http-mid",
+      execution_kind: ExecutionKind.LOCAL_TURN,
+      step: 1,
+      idempotency_key: "exec-http-mid:1",
+      status: ExecutionStatus.RUNNING,
+      started_at: now
+    });
+    env.session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT INTO outbox_effects (
+           outbox_id, exec_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, created_at, updated_at
+         ) VALUES ('ob-http-mid', 'exec-http-mid', 't-http-mid', 1, 'ob-http-mid:1', 'http_callback', 'http', '{}', 'DISPATCHING', ?, ?)`
+      ).run(now, now);
+    });
+
+    const result = runBootRecoveryGate({
+      session: env.session,
+      cgroupTelemetry: env.cgroupTelemetry,
+      outbox: env.outbox,
+      stateDir: env.stateDir,
+      clock: env.clock,
+      logger: env.logger
+    });
+
+    assert.equal(result.midDispatchCount, 1);
+    assert.equal(result.quarantinedCount, 1);
+    assert.equal(env.outbox.getById("ob-http-mid")?.status, OutboxStatus.FAILED);
+    assert.equal(env.repos.executions.getById("exec-http-mid")?.status, ExecutionStatus.CRASHED_UNKNOWN);
+    assert.equal(env.repos.tasks.getById("t-http-mid")?.status, TaskStatus.QUARANTINED_MANUAL);
+    assert.equal(env.repos.tasks.getById("t-http-mid")?.status_reason, "BOOT_MID_DISPATCH_AMBIGUOUS");
+  });
 });

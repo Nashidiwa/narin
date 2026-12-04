@@ -429,5 +429,30 @@ describe("04/auditor exception-only triggers, 10% deterministic sampler & scoped
         }),
       ValidationError
     );
+
+    // M8 + L2: Auditor NONE never overwrites prior WARN_DEGRADED, and <think attr> + JSON fences parse cleanly.
+    const fencedAuditor = createAuditorService({
+      session: env.session,
+      clock: env.clock,
+      rngInt: () => 0,
+      evaluate: () =>
+        `<think lang="en">reasoning</think>\n\`\`\`json\n${JSON.stringify({
+          severity: "NONE",
+          reason: "No additional issues found.",
+          conflict_detected: false,
+          evidence_paths: []
+        })}\n\`\`\``
+    });
+    const postWarn = await fencedAuditor.auditExecution({
+      taskId: env.taskRunningA,
+      execId: env.execRunningA,
+      taskKind: TaskKind.STANDARD,
+      conflictDetected: 1
+    });
+    assert.equal(postWarn.verdict?.severity, "NONE");
+    const execRow = env.session.withReadTx((tx) =>
+      tx.prepare("SELECT verdict_severity FROM executions WHERE exec_id = ?").get(env.execRunningA)
+    ) as { readonly verdict_severity: string };
+    assert.equal(execRow.verdict_severity, AuditorVerdictSeverity.WARN_DEGRADED);
   });
 });

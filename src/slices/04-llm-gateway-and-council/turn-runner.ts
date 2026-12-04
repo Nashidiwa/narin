@@ -667,11 +667,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           });
         }
 
-        if (
-          task.status !== TaskStatus.QUEUED &&
-          task.status !== TaskStatus.RUNNING &&
-          task.status !== TaskStatus.RECONCILING
-        ) {
+        if (task.status !== TaskStatus.QUEUED && task.status !== TaskStatus.RUNNING) {
           throw new ConflictError(`Task "${task.task_id}" cannot run turn from status "${task.status}"`, {
             code: "TASK_NOT_RUNNABLE",
             details: { taskId: task.task_id, status: task.status }
@@ -896,11 +892,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           parsedInput.userIntentProvenance ??
           extractProvenanceFromTask(preTurn.task, preTurn.sourceChannel)
       };
-
-      // Ensure monotonic taint latch runs via latchTaintedContext when external feeds are tainted.
-      if (externalFeedTainted) {
-        latchTaintedContext(session, turnState, firstExternalSource || "external_input", nowMs);
-      }
 
       const privacyFields = buildTurnLlmPrivacyFields(
         turnState,

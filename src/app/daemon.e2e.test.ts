@@ -30,7 +30,7 @@ import {
   type DiscordCommandInteractionLike,
   type OceanicClientFactory
 } from "../slices/06-channels-scheduler-hardening/index.ts";
-import { assertLinuxNonDumpable, startNarinDaemon, type NarinDaemon } from "./daemon.ts";
+import { assertLinuxNonDumpable, resolveLinuxCgroupEventsPath, startNarinDaemon, type NarinDaemon } from "./daemon.ts";
 
 type FakeDiscordHarness = {
   readonly factory: OceanicClientFactory;
@@ -779,7 +779,8 @@ describe("app/daemon full E2E smoke suite", () => {
     );
 
     const reloadRes = await daemon.reload();
-    assert.equal(reloadRes.configReloaded, true);
+    assert.equal(reloadRes.configValidated, true);
+    assert.equal(reloadRes.configReloaded, false);
     assert.ok(reloadRes.configSync.syncedAgents.includes("liaison-e2e"));
     assert.equal(daemon.configSync.getAgent("liaison-e2e")?.status, "active");
 
@@ -1541,5 +1542,309 @@ describe("app/daemon full E2E smoke suite", () => {
         readProcStatus: () => "Name:\tnode\nDumpable:\t0\n"
       })
     );
+  });
+
+  it("resolveLinuxCgroupEventsPath resolves unit cgroup v2 path and falls back safely", () => {
+    assert.equal(
+      resolveLinuxCgroupEventsPath({
+        platform: "linux",
+        readProcCgroup: () => "0::/system.slice/narin.service\n"
+      }),
+      "/sys/fs/cgroup/system.slice/narin.service/memory.events"
+    );
+    assert.equal(
+      resolveLinuxCgroupEventsPath({
+        platform: "linux",
+        readProcCgroup: () => "0::/\n"
+      }),
+      "/sys/fs/cgroup/memory.events"
+    );
+    assert.equal(
+      resolveLinuxCgroupEventsPath({
+        platform: "linux",
+        readProcCgroup: () => "0::/../../etc\n"
+      }),
+      "/sys/fs/cgroup/memory.events"
+    );
+    assert.equal(
+      resolveLinuxCgroupEventsPath({
+        platform: "win32",
+        readProcCgroup: () => "0::/system.slice/narin.service\n"
+      }),
+      "/sys/fs/cgroup/memory.events"
+    );
+    assert.equal(
+      resolveLinuxCgroupEventsPath({
+        platform: "linux",
+        readProcCgroup: () => {
+          throw new Error("ENOENT");
+        }
+      }),
+      "/sys/fs/cgroup/memory.events"
+    );
+  });
+
+  it("routes discord:alerts and discord:ops to alertChannelId and isolates failing notices in drainOutboxNotices", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-notice-drain-"));
+    tempDirs.push(tempDir);
+    const stateDir = path.join(tempDir, "state");
+    const repoDir = path.join(tempDir, "repo");
+    const evidenceDir = path.join(stateDir, "evidence");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(evidenceDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "agents"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "playbooks"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "memory"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "principles.md"), "# Principles\n", "utf8");
+
+    const clock = new TestClock(1_700_000_200_000);
+    const sentMessages: Array<{ readonly channelID: string; readonly content: string }> = [];
+    const discordFactory: OceanicClientFactory = () => ({
+      ready: true,
+      user: { id: "bot-e2e-notice" },
+      async connect(): Promise<void> {},
+      disconnect(): void {},
+      on: (() => undefined) as DiscordClientLike["on"],
+      rest: {
+        channels: {
+          async createMessage(channelID, opts): Promise<{ readonly id: string }> {
+            if (channelID === "bad-channel-id") {
+              throw new Error("400 Invalid Snowflake");
+            }
+            sentMessages.push({ channelID, content: opts.content });
+            return { id: `msg-${sentMessages.length}` };
+          }
+        }
+      }
+    });
+
+    const daemon = await startNarinDaemon({
+      config: {
+        stateDir,
+        repoDir,
+        dbPath: path.join(stateDir, "state.db"),
+        evidenceDir,
+        http: { host: "127.0.0.1", port: 8443, tls: { enabled: false } },
+        mcp: {
+          inbound: { enabled: false },
+          sourceUrl: SOURCE_URL,
+          tokens: [
+            {
+              id: "admin-1",
+              tokenSha256: hashBearerTokenSha256(ADMIN_TOKEN),
+              scopes: ["operator_admin", "read_only"]
+            }
+          ]
+        },
+        bridge: { enabled: false },
+        channels: {
+          discord: {
+            enabled: true,
+            allowedUserIds: ["admin-1"],
+            alertChannelId: "chan-alert-resolved"
+          },
+          http: { enabled: true },
+          cli: { enabled: false }
+        },
+        llm: {
+          tierHourlyTokenLimits: { fast: 50_000, medium: 100_000, heavy: 200_000 },
+          globalHourlyTokenLimit: 300_000,
+          tiers: {
+            fast: { provider: "openai", model: "gpt-4o-mini", secretRef: "OPENAI_API_KEY" },
+            medium: { provider: "openai", model: "gpt-4o", secretRef: "OPENAI_API_KEY" },
+            heavy: { provider: "anthropic", model: "claude-opus", secretRef: "ANTHROPIC_API_KEY" }
+          }
+        }
+      },
+      clock,
+      logger: createRedactingLogger({ minLevel: "error", clock, writeLine: () => {} }),
+      listenSocketPath: makeSocketPath(tempDir, "notice-drain"),
+      hostOps: createHealthyHostOpsMock(),
+      discordToken: "Bot fake-discord-token-e2e",
+      discordClientFactory: discordFactory,
+      statfsFn: () => ({ bavail: 80, blocks: 100 }),
+      unrefTimers: true,
+      drainGraceMs: 250,
+      registerSignalHandlers: false,
+      onBeforeStartListeners: ({ session }) => {
+        const now = clock.nowMs();
+        session.withWriteTx((tx) => {
+          tx.prepare(
+            `INSERT INTO outbox_effects (
+               outbox_id, exec_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, created_at, updated_at
+             ) VALUES
+               ('ob-n1', NULL, NULL, 1, 'ob-n1:1', 'discord_notice', 'discord:alerts', ?, 'PENDING', ?, ?),
+               ('ob-n2', NULL, NULL, 2, 'ob-n2:1', 'discord_notice', 'discord:bad-channel-id', ?, 'PENDING', ?, ?),
+               ('ob-n3', NULL, NULL, 3, 'ob-n3:1', 'discord_notice', 'discord:ops', ?, 'PENDING', ?, ?)`
+          ).run(
+            JSON.stringify({ severity: "INFO", title: "Quota Notice", body: "Sleeping quota" }),
+            now - 3000,
+            now - 3000,
+            JSON.stringify({ severity: "WARN", title: "Broken Notice", body: "Should fail cleanly" }),
+            now - 2000,
+            now - 2000,
+            JSON.stringify({ severity: "CRITICAL", title: "Ops Notice", body: "Boot reconcile" }),
+            now - 1000,
+            now - 1000
+          );
+        });
+      }
+    });
+    activeDaemons.push(daemon);
+
+    const deliveredNotices = sentMessages.filter((msg) => /Quota Notice|Ops Notice/.test(msg.content));
+    assert.equal(deliveredNotices.length, 2);
+    assert.equal(deliveredNotices[0]?.channelID, "chan-alert-resolved");
+    assert.match(deliveredNotices[0]?.content ?? "", /Quota Notice/);
+    assert.equal(deliveredNotices[1]?.channelID, "chan-alert-resolved");
+    assert.match(deliveredNotices[1]?.content ?? "", /Ops Notice/);
+    assert.equal(daemon.outboxDispatcher.getById("ob-n1")?.status, "ACKED");
+    assert.equal(daemon.outboxDispatcher.getById("ob-n2")?.status, "FAILED");
+    assert.equal(daemon.outboxDispatcher.getById("ob-n3")?.status, "ACKED");
+  });
+
+  it("closes HTTP ingress listeners before draining in-flight commands during shutdown", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-shutdown-order-"));
+    tempDirs.push(tempDir);
+    const stateDir = path.join(tempDir, "state");
+    const repoDir = path.join(tempDir, "repo");
+    const evidenceDir = path.join(stateDir, "evidence");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(evidenceDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "agents"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "playbooks"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "memory"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, "principles.md"),
+      "# Principles\n\n## Core Rules\n\n- Orderly shutdown.\n\n## Rolling Precedents\n\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(repoDir, "agents", "liaison-fast.md"),
+      [
+        "---",
+        "id: liaison-fast",
+        "name: Liaison Fast",
+        "role: liaison",
+        "default_tier: fast",
+        "allowed_tools:",
+        "  - get_status",
+        "triggers:",
+        "  - cli",
+        "enabled: true",
+        "version: 1",
+        "---",
+        "",
+        "Liaison agent.",
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+
+    const clock = new TestClock(1_700_000_300_000);
+    const socketPath = makeSocketPath(tempDir, "shutdown-order");
+    let markTurnStarted!: () => void;
+    const turnStarted = new Promise<void>((resolve) => {
+      markTurnStarted = resolve;
+    });
+    let releaseTurn!: () => void;
+    const turnGate = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+
+    const daemon = await startNarinDaemon({
+      config: {
+        stateDir,
+        repoDir,
+        dbPath: path.join(stateDir, "state.db"),
+        evidenceDir,
+        http: { host: "127.0.0.1", port: 8443, tls: { enabled: false } },
+        mcp: {
+          inbound: { enabled: false },
+          sourceUrl: SOURCE_URL,
+          tokens: [
+            {
+              id: "admin-1",
+              tokenSha256: hashBearerTokenSha256(ADMIN_TOKEN),
+              scopes: ["operator_admin", "read_only"]
+            }
+          ]
+        },
+        bridge: { enabled: false },
+        channels: {
+          discord: { enabled: false },
+          http: { enabled: true },
+          cli: { enabled: false }
+        },
+        llm: {
+          tierHourlyTokenLimits: { fast: 50_000, medium: 100_000, heavy: 200_000 },
+          globalHourlyTokenLimit: 300_000,
+          tiers: {
+            fast: { provider: "openai", model: "gpt-4o-mini", secretRef: "OPENAI_API_KEY" },
+            medium: { provider: "openai", model: "gpt-4o", secretRef: "OPENAI_API_KEY" },
+            heavy: { provider: "anthropic", model: "claude-opus", secretRef: "ANTHROPIC_API_KEY" }
+          }
+        }
+      },
+      clock,
+      logger: createRedactingLogger({ minLevel: "error", clock, writeLine: () => {} }),
+      listenSocketPath: socketPath,
+      hostOps: createHealthyHostOpsMock(),
+      llmTransport: {
+        async completeTurn(): Promise<ReturnType<LlmTransportPort["completeTurn"]> extends Promise<infer R> ? R : never> {
+          markTurnStarted();
+          await turnGate;
+          return {
+            raw_text: "Finished during drain",
+            parsed_json: null,
+            tool_calls: [],
+            input_tokens: 10,
+            output_tokens: 5,
+            finish_reason: "stop"
+          };
+        }
+      },
+      statfsFn: () => ({ bavail: 80, blocks: 100 }),
+      unrefTimers: true,
+      drainGraceMs: 2_000,
+      defaultProjectId: "proj-sd",
+      defaultAgentId: "liaison-fast",
+      registerSignalHandlers: false
+    });
+    activeDaemons.push(daemon);
+
+    daemon.session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT INTO projects (
+           project_id, name, repo_path, default_branch, onboarding_confirmed, status, metadata_json, created_at, updated_at
+         ) VALUES ('proj-sd', 'Shutdown Project', ?, 'main', 1, 'ACTIVE', '{}', ?, ?)`
+      ).run(repoDir, clock.nowMs(), clock.nowMs());
+    });
+
+    const inFlightCmd = daemon.handleCommand({
+      channel: "cli",
+      sender_id: "admin-1",
+      command: "run",
+      args: ["slow-shutdown-task"],
+      project_id: "proj-sd",
+      received_at_ms: clock.nowMs()
+    });
+    await turnStarted;
+
+    let stopResolved = false;
+    const stopPromise = daemon.stop("SIGTERM").then((res) => {
+      stopResolved = true;
+      return res;
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Ingress is already closed while inFlightCmd is still draining.
+    assert.equal(stopResolved, false);
+    await assert.rejects(() => httpSocketRequest(socketPath, "GET", "/source"));
+
+    releaseTurn();
+    await inFlightCmd;
+    const stopRes = await stopPromise;
+    assert.equal(fs.existsSync(stopRes.cleanShutdownPath), true);
   });
 });

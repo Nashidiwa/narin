@@ -3,6 +3,7 @@ import {
   ConfigError,
   NarinError,
   RateLimitError,
+  SecurityError,
   SystemClock,
   ValidationError,
   isNarinError,
@@ -249,7 +250,40 @@ function toTypedTransportNarinError(
   });
 }
 
-function stripOuterJsonFence(text: string): string {
+const PRE_CONNECT_ERRNO_CODES = new Set([
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EADDRNOTAVAIL",
+  "ERR_INVALID_URL"
+]);
+
+function isPreConnectFailure(err: unknown, signal: AbortSignal): boolean {
+  if (isAbortFailure(err, signal)) {
+    return true;
+  }
+  if (err instanceof ConfigError || err instanceof SecurityError) {
+    return true;
+  }
+  if (err && typeof err === "object") {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string" && PRE_CONNECT_ERRNO_CODES.has(code)) {
+      return true;
+    }
+    const cause = (err as { cause?: unknown }).cause;
+    if (cause && typeof cause === "object") {
+      const causeCode = (cause as { code?: unknown }).code;
+      if (typeof causeCode === "string" && PRE_CONNECT_ERRNO_CODES.has(causeCode)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function stripOuterJsonFence(text: string): string {
   const match = MARKDOWN_JSON_FENCE_RE.exec(text);
   if (!match) {
     return text;
@@ -343,7 +377,7 @@ export function createLlmClient(options: LlmClientOptions): LlmClient {
         const isPreResponseAbort =
           explicitPreFirstByte !== null
             ? explicitPreFirstByte
-            : isAbortFailure(err, effectiveSignal);
+            : isPreConnectFailure(err, effectiveSignal);
 
         options.budgetBreaker.reconcileTokens({
           reservationId: reservation.reservationId,
@@ -622,7 +656,10 @@ export function createHttpLlmTransport(options: HttpLlmTransportOptions): LlmTra
       if (!apiKey) {
         throw new ConfigError(
           `Missing API key env var "${tierBinding.secretRef}" for LLM tier "${request.tier}"`,
-          { code: "LLM_API_KEY_MISSING", details: { tier: request.tier, secretRef: tierBinding.secretRef } }
+          {
+            code: "LLM_API_KEY_MISSING",
+            details: { tier: request.tier, secretRef: tierBinding.secretRef, pre_first_byte: true }
+          }
         );
       }
 
@@ -636,14 +673,17 @@ export function createHttpLlmTransport(options: HttpLlmTransportOptions): LlmTra
       if (isFreeModel && freeForbidden) {
         throw new ConfigError(
           `Free-tier model "${model}" is blocked for tier "${request.tier}" or strict ZDR routing`,
-          { code: "LLM_FREE_TIER_BLOCKED", details: { tier: request.tier, model } }
+          { code: "LLM_FREE_TIER_BLOCKED", details: { tier: request.tier, model, pre_first_byte: true } }
         );
       }
       const baseUrl = tierBinding.baseUrl ?? resolveDefaultProviderBaseUrl(tierBinding.provider);
       if (!baseUrl) {
         throw new ConfigError(
           `LLM tier "${request.tier}" provider "${tierBinding.provider}" requires baseUrl`,
-          { code: "LLM_BASE_URL_MISSING", details: { tier: request.tier, provider: tierBinding.provider } }
+          {
+            code: "LLM_BASE_URL_MISSING",
+            details: { tier: request.tier, provider: tierBinding.provider, pre_first_byte: true }
+          }
         );
       }
 

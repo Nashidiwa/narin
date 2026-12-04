@@ -427,11 +427,16 @@ export function approveOutboxEffect(
         throw new ApprovalError("External PR was staged while tainted_context=true; re-run with ackTainted=true");
       }
       const expectedSha = parsedPayload.data["diff_sha256"];
-      if (typeof expectedSha === "string" && expectedSha.length > 0) {
-        const prefix = prApprovalOptions?.shaPrefix?.trim().toLowerCase() ?? "";
-        if (prefix.length < 8 || !/^[a-f0-9]+$/.test(prefix) || !expectedSha.toLowerCase().startsWith(prefix)) {
-          throw new ApprovalError("External PR approval requires a matching >= 8-char diff_sha256 prefix");
-        }
+      if (typeof expectedSha !== "string" || !/^[a-f0-9]{64}$/i.test(expectedSha)) {
+        throw new ApprovalError("External PR outbox payload is missing a valid diff_sha256", {
+          code: "DIFF_SHA_MISSING"
+        });
+      }
+      const prefix = prApprovalOptions?.shaPrefix?.trim().toLowerCase() ?? "";
+      if (prefix.length < 6 || !/^[a-f0-9]+$/.test(prefix) || !expectedSha.toLowerCase().startsWith(prefix)) {
+        throw new ApprovalError("External PR approval requires a matching >= 6-char diff_sha256 prefix", {
+          code: "DIFF_SHA_MISMATCH"
+        });
       }
 
       if (rateLimits) {
@@ -621,9 +626,15 @@ export async function promoteProdWithAutoRollback(
         ).run(errCode, failedAtMs, linked.exec_id);
       }
       if (linked?.task_id) {
-        tx.prepare(
-          "UPDATE tasks SET status = ?, status_reason = ?, updated_at = ? WHERE task_id = ? AND status = 'RUNNING'"
-        ).run(rollbackFailed ? "QUARANTINED_MANUAL" : "FAILED", errCode, failedAtMs, linked.task_id);
+        if (rollbackFailed) {
+          tx.prepare(
+            "UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = ?, updated_at = ? WHERE task_id = ?"
+          ).run(errCode, failedAtMs, linked.task_id);
+        } else {
+          tx.prepare(
+            "UPDATE tasks SET status = 'FAILED', status_reason = ?, updated_at = ? WHERE task_id = ? AND status = 'RUNNING'"
+          ).run(errCode, failedAtMs, linked.task_id);
+        }
       }
     });
     return { outcome: finalOutcome, outboxId: outboxRow.outbox_id };

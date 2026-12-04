@@ -218,6 +218,7 @@ export function recordQuotaExhaustion(
         `UPDATE tasks
          SET status = 'SLEEPING_QUOTA',
              status_reason = 'ALL_ACCOUNTS_IN_COOLDOWN',
+             reconcile_deadline_ms = NULL,
              updated_at = ?
          WHERE task_id = ?
            AND status IN ('QUEUED', 'RUNNING', 'RECONCILING')`
@@ -245,6 +246,7 @@ export function recordQuotaExhaustion(
           `UPDATE tasks
            SET status = 'QUARANTINED_MANUAL',
                status_reason = 'QUOTA_RETRY_CAP_EXCEEDED',
+               reconcile_deadline_ms = NULL,
                updated_at = ?
            WHERE task_id = ?
              AND status IN ('QUEUED', 'RUNNING', 'RECONCILING')`
@@ -255,6 +257,7 @@ export function recordQuotaExhaustion(
            SET status = 'QUEUED',
                quota_retry_count = quota_retry_count + 1,
                status_reason = 'QUOTA_ROTATE_NEXT_ACCOUNT',
+               reconcile_deadline_ms = NULL,
                updated_at = ?
            WHERE task_id = ?
              AND status IN ('QUEUED', 'RUNNING', 'RECONCILING')`

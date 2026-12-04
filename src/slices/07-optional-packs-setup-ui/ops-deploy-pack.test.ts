@@ -822,6 +822,7 @@ describe("07/ops-deploy-pack FORK-6 staging gate, taint guard, and 30s auto-roll
       payload_json: "{}",
       now_ms: fx.clock.nowMs()
     });
+    const prDiffSha = "cafe1234".repeat(8);
     stageExecutionAndOutbox(fx.session, {
       execId: "exec-pr-1",
       outboxId: "ob-pr-1",
@@ -829,7 +830,7 @@ describe("07/ops-deploy-pack FORK-6 staging gate, taint guard, and 30s auto-roll
       executionKind: "local_script",
       effectKind: OutboxEffectKind.GITHUB_EXTERNAL_PR,
       targetChannel: "github",
-      payloadJson: JSON.stringify({ upstream_owner: "org", upstream_repo: "repo" }),
+      payloadJson: JSON.stringify({ upstream_owner: "org", upstream_repo: "repo", diff_sha256: prDiffSha }),
       status: "AWAITING_APPROVAL",
       nowMs: fx.clock.nowMs()
     });
@@ -840,10 +841,35 @@ describe("07/ops-deploy-pack FORK-6 staging gate, taint guard, and 30s auto-roll
       executionKind: "local_script",
       effectKind: OutboxEffectKind.GITHUB_EXTERNAL_PR,
       targetChannel: "github",
-      payloadJson: JSON.stringify({ upstream_owner: "org", upstream_repo: "repo" }),
+      payloadJson: JSON.stringify({ upstream_owner: "org", upstream_repo: "repo", diff_sha256: prDiffSha }),
       status: "AWAITING_APPROVAL",
       nowMs: fx.clock.nowMs()
     });
+    stageExecutionAndOutbox(fx.session, {
+      execId: "exec-pr-missing-sha",
+      outboxId: "ob-pr-missing-sha",
+      taskId: "task-pr-1",
+      executionKind: "local_script",
+      effectKind: OutboxEffectKind.GITHUB_EXTERNAL_PR,
+      targetChannel: "github",
+      payloadJson: JSON.stringify({ upstream_owner: "org", upstream_repo: "repo", diff_sha256: "" }),
+      status: "AWAITING_APPROVAL",
+      nowMs: fx.clock.nowMs()
+    });
+
+    assert.throws(
+      () =>
+        approveOutboxEffect(
+          fx.session,
+          "ob-pr-missing-sha",
+          "github_external_pr",
+          "op-1",
+          fx.clock.advanceBy(10),
+          undefined,
+          { shaPrefix: "cafe12" }
+        ),
+      (err: unknown) => err instanceof ApprovalError && err.code === "DIFF_SHA_MISSING"
+    );
 
     const app1 = approveOutboxEffect(
       fx.session,
@@ -851,7 +877,8 @@ describe("07/ops-deploy-pack FORK-6 staging gate, taint guard, and 30s auto-roll
       "github_external_pr",
       "op-1",
       fx.clock.advanceBy(100),
-      { maxPerHour: 1, maxPerDay: 5 }
+      { maxPerHour: 1, maxPerDay: 5 },
+      { shaPrefix: "cafe12" }
     );
     assert.equal(app1.approved, true);
 
@@ -863,7 +890,8 @@ describe("07/ops-deploy-pack FORK-6 staging gate, taint guard, and 30s auto-roll
           "github_external_pr",
           "op-1",
           fx.clock.advanceBy(100),
-          { maxPerHour: 1, maxPerDay: 5 }
+          { maxPerHour: 1, maxPerDay: 5 },
+          { shaPrefix: "cafe12" }
         ),
       RateLimitError
     );
@@ -1109,5 +1137,50 @@ describe("07/ops-deploy-pack FORK-6 staging gate, taint guard, and 30s auto-roll
     assert.equal(rows[0]?.status, "ACKED");
     assert.equal(rows[1]?.status, "FAILED");
     assert.match(rows[1]?.remote_ref ?? "", /rollback ipc failed/);
+  });
+
+  it("quarantines an already-COMPLETED task to QUARANTINED_MANUAL when post-swap rollbackProd fails", async () => {
+    const fx = setupFixture();
+    fx.repos.tasks.transitionStatus({
+      task_id: fx.task.task_id,
+      status: TaskStatus.COMPLETED,
+      updated_at: fx.clock.advanceBy(50)
+    });
+    const sha = "d".repeat(64);
+    stageExecutionAndOutbox(fx.session, {
+      execId: "exec-done-rb",
+      outboxId: "ob-done-rb",
+      taskId: fx.task.task_id,
+      executionKind: "local_script",
+      effectKind: OutboxEffectKind.NARIN_OPS_ACTION,
+      targetChannel: "narin-ops",
+      payloadJson: JSON.stringify({ action: "promote-prod", app_id: "demo-app", artifact_sha256: sha }),
+      status: "PENDING",
+      nowMs: fx.clock.advanceBy(50)
+    });
+
+    const out = await promoteProdWithAutoRollback(
+      fx.session,
+      {
+        async promoteProd(appId, artifactSha256) {
+          return { exitCode: 1, appId, artifactSha256, swapped: true, outcome: "FAILED", activeSha256: artifactSha256 };
+        },
+        async rollbackProd() {
+          throw new Error("rollback failed");
+        }
+      },
+      {
+        outbox_id: "ob-done-rb",
+        idempotency_key: "ob-done-rb:1",
+        payload_json: JSON.stringify({ action: "promote-prod", app_id: "demo-app", artifact_sha256: sha }),
+        status: "PENDING",
+        external_ack_at: null
+      },
+      () => fx.clock.advanceBy(100)
+    );
+    assert.equal(out.outcome, "FAILED");
+    const taskAfter = fx.repos.tasks.getById(fx.task.task_id);
+    assert.equal(taskAfter?.status, TaskStatus.QUARANTINED_MANUAL);
+    assert.equal(taskAfter?.status_reason, "PROD_ROLLBACK_FAILED");
   });
 });

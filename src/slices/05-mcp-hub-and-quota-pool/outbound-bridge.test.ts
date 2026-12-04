@@ -1335,4 +1335,42 @@ describe("05/outbound-bridge WorkerBridgePort over /bridge/ws", () => {
     }
     assert.notEqual(h.repos.executions.getById("exec-own")?.status, ExecutionStatus.COMPLETED);
   });
+
+  it("releases pendingUpgradeCountByToken on malformed WebSocket upgrades so valid workers are never locked out with 429", async () => {
+    const h = await setupHarness({ maxPreHelloSocketsPerToken: 2 });
+
+    for (let i = 0; i < 6; i++) {
+      const responseText = await new Promise<string>((resolve) => {
+        let buf = "";
+        const rawSocket = net.connect(h.wsUrl);
+        rawSocket.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+        });
+        rawSocket.once("end", () => {
+          rawSocket.end();
+        });
+        rawSocket.once("connect", () => {
+          rawSocket.write(
+            [
+              "GET /bridge/ws HTTP/1.1",
+              "Host: 127.0.0.1",
+              "Connection: Upgrade",
+              "Upgrade: websocket",
+              "Authorization: Bearer valid-worker-token",
+              // Intentionally omit Sec-WebSocket-Key so ws.handleUpgrade aborts silently
+              "\r\n"
+            ].join("\r\n")
+          );
+        });
+        rawSocket.once("close", () => resolve(buf));
+        rawSocket.once("error", () => resolve(buf));
+      });
+      assert.match(responseText, /^HTTP\/1\.1 400 /);
+    }
+
+    // Subsequent valid WS handshake for the same token must succeed rather than hitting 429.
+    const validClient = await authenticateWorker(h.wsUrl, "Bearer valid-worker-token", "worker-1", 1, h.clock);
+    assert.equal(h.bridge.isWorkerConnected("worker-1"), true);
+    await validClient.close();
+  });
 });

@@ -335,9 +335,13 @@ describe("05/runner-client workstation adapter and bridge client", () => {
       );
 
       let startedWorktree = "";
+      let injectedDuringRun: { permissions: { allow: string[] } } | undefined;
       const result = await client.executeJob(makeDispatchReq(), {
         onStarted: (wt) => {
           startedWorktree = wt;
+          injectedDuringRun = JSON.parse(fs.readFileSync(path.join(wt, ".agy", "settings.json"), "utf8")) as {
+            permissions: { allow: string[] };
+          };
         },
         onHeartbeat: () => {},
         onQuotaExhausted: () => {},
@@ -356,13 +360,10 @@ describe("05/runner-client workstation adapter and bridge client", () => {
       assert.deepEqual(spawnCalls[0]!.args, ["-p", "--output-format", "stream-json", "--", "Fix failing unit test"]);
       assert.equal(spawnCalls[0]!.env?.["NARIN_SECRET_TOKEN"], undefined);
 
-      const injected = JSON.parse(fs.readFileSync(path.join(startedWorktree, ".agy", "settings.json"), "utf8")) as {
-        permissions: { allow: string[] };
-      };
-      assert.deepEqual(injected.permissions.allow, ["Bash(node --test)", "Read"]);
-
-      await client.cleanupWorktree("job-101");
+      assert.deepEqual(injectedDuringRun?.permissions.allow, ["Bash(node --test)", "Read"]);
+      // M9: detached worktree is automatically cleaned up after job completion.
       assert.equal(fs.existsSync(startedWorktree), false);
+      assert.equal(worktreeCalls.filter((c) => c.op === "remove").length, 1);
     } finally {
       if (prevToken === undefined) {
         delete process.env["NARIN_SECRET_TOKEN"];
@@ -1054,5 +1055,143 @@ describe("05/runner-client workstation adapter and bridge client", () => {
       assert.equal(startedCalled, false);
       assert.equal(JSON.parse(fs.readFileSync(outsideSettings, "utf8")).sentinel, "untouched");
     }
+  });
+
+  it("keeps reconnect timer ref'd and applies bounded jitter on non-immediate disconnects", async () => {
+    const dir = createTempDir();
+    const clock = new TestClock(1_700_000_000_000);
+    const origSetTimeout = globalThis.setTimeout;
+    const capturedTimers: Array<{ readonly delay: number | undefined; readonly timer: ReturnType<typeof setTimeout> }> = [];
+    let connCount = 0;
+
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      const timer = origSetTimeout(fn, delay, ...args);
+      capturedTimers.push({ delay, timer });
+      return timer;
+    }) as typeof setTimeout;
+
+    const client = new WorkstationRunnerClient({
+      workerId: "w-jitter-1",
+      bridgeUrl: "wss://bridge.example.test/bridge/ws",
+      authToken: "tok",
+      ledgerPath: path.join(dir, "ledger.json"),
+      repoDir: dir,
+      worktreesDir: path.join(dir, "wt"),
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(),
+      childSpawner: () => new FakeChildProcess(true),
+      createWebSocket: (url, wsOpts) => {
+        connCount++;
+        const thisConn = connCount;
+        const fakeWs = new FakeWebSocket(url, wsOpts);
+        if (thisConn <= 3) {
+          queueMicrotask(() => fakeWs.close(1006, "ABNORMAL_DROP"));
+        } else {
+          queueMicrotask(() => fakeWs.openNow());
+        }
+        return fakeWs;
+      },
+      clock,
+      allowFastTimersForTest: true,
+      reconnectBaseMs: 40,
+      reconnectMaxMs: 400
+    });
+
+    try {
+      await client.start();
+      await new Promise((r) => origSetTimeout(r, 260));
+      assert.ok(connCount >= 3, `Expected multiple reconnect attempts, got ${connCount}`);
+
+      const reconnectTimers = capturedTimers.filter(
+        (entry) => entry.delay !== undefined && entry.delay >= 20 && entry.delay <= 160
+      );
+      assert.ok(reconnectTimers.length >= 2);
+      assert.equal(reconnectTimers[0]?.timer.hasRef(), true);
+      // Attempt 0: base 40ms -> jitter in [20, 40]; Attempt 1: exp 80ms -> jitter in [40, 80]
+      assert.ok((reconnectTimers[0]?.delay ?? 0) >= 20 && (reconnectTimers[0]?.delay ?? 0) <= 40);
+      assert.ok((reconnectTimers[1]?.delay ?? 0) >= 40 && (reconnectTimers[1]?.delay ?? 0) <= 80);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      await client.stop();
+    }
+  });
+
+  it("cleans up worktree on failure and keeps stdout/stderr stream-json line buffers isolated", async () => {
+    const dir = createTempDir();
+    const worktreesDir = path.join(dir, "wt");
+    const worktreeCalls: Array<{ op: string; args: unknown }> = [];
+    const clock = new TestClock(1_700_000_000_000);
+
+    // 1. Interleaved stderr chunk must not corrupt split stdout stream-json line.
+    const client = new WorkstationRunnerClient({
+      workerId: "w-stream-1",
+      bridgeUrl: "wss://bridge.example.test/bridge/ws",
+      authToken: "tok",
+      ledgerPath: path.join(dir, "ledger.json"),
+      repoDir: dir,
+      worktreesDir,
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(worktreeCalls),
+      childSpawner: () => {
+        const child = new FakeChildProcess(false);
+        queueMicrotask(() => {
+          child.stdout.write('{"phase":"coding",');
+          child.stderr.write("diagnostic warning without newline");
+          child.stdout.write('"summary":"Split JSON intact"}\n');
+          child.stderr.write("\n");
+          child.stdout.end();
+          child.stderr.end();
+          child.emit("close", 0, null);
+        });
+        return child;
+      },
+      clock,
+      allowFastTimersForTest: true
+    });
+
+    const okRes = await client.executeJob(makeDispatchReq({ job_id: "job-split-1", exec_id: "exec-split-1", idempotency_key: "exec-split-1:1" }), {
+      onStarted: () => {},
+      onHeartbeat: () => {},
+      onQuotaExhausted: () => {},
+      onPausedSleep: () => {}
+    });
+    assert.equal(okRes.status, "SUCCEEDED");
+    assert.equal(okRes.summary, "Split JSON intact");
+    assert.equal(fs.existsSync(path.join(worktreesDir, "job-split-1")), false);
+
+    // 2. Failing credential preparation still cleans up created worktree in finally.
+    const failingClient = new WorkstationRunnerClient({
+      workerId: "w-fail-clean",
+      bridgeUrl: "wss://bridge.example.test/bridge/ws",
+      authToken: "tok",
+      ledgerPath: path.join(dir, "ledger2.json"),
+      repoDir: dir,
+      worktreesDir,
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      credentialProvider: {
+        supportsMultiProfile: () => true,
+        getActiveProfile: () => "prof-1",
+        listProfiles: () => ["prof-1"],
+        async prepareProfile() {
+          throw new Error("profile prep exploded");
+        }
+      },
+      gitWorktreeRunner: createFakeWorktreeRunner(worktreeCalls),
+      childSpawner: () => new FakeChildProcess(true),
+      clock,
+      allowFastTimersForTest: true
+    });
+
+    const failRes = await failingClient.executeJob(
+      makeDispatchReq({ job_id: "job-fail-clean", exec_id: "exec-fail-clean", idempotency_key: "exec-fail-clean:1" }),
+      {
+        onStarted: () => {},
+        onHeartbeat: () => {},
+        onQuotaExhausted: () => {},
+        onPausedSleep: () => {}
+      }
+    );
+    assert.equal(failRes.status, "FAILED");
+    assert.equal(fs.existsSync(path.join(worktreesDir, "job-fail-clean")), false);
   });
 });

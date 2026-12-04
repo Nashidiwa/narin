@@ -10,6 +10,7 @@ import {
   ConfigError,
   NarinError,
   RateLimitError,
+  SecurityError,
   TestClock,
   ValidationError,
   type DbSession,
@@ -796,5 +797,48 @@ describe("04/llm-client pre-call reservation, abort reconciliation & structured 
       { role: "assistant", content: "earlier reply" },
       { role: "user", content: "final question" }
     ]);
+  });
+
+  it("releases full budget reservation (0 actual/reserved tokens) on ConfigError, SecurityError, and pre-connect ECONNREFUSED", async () => {
+    const clock = new TestClock(1_700_000_950_000);
+    const { dir, session } = setupDb(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const budgetBreaker = createBudgetBreaker({
+      session,
+      clock,
+      tierHourlyLimits: { fast: 1_000, medium: 2_000, heavy: 4_000 },
+      globalHourlyLimit: 5_000
+    });
+
+    const failureErrors: readonly Error[] = [
+      new ConfigError("Missing API key", { code: "LLM_API_KEY_MISSING", details: { pre_first_byte: true } }),
+      new SecurityError("SSRF blocked", { code: "SSRF_BLOCKED" }),
+      Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:443"), { code: "ECONNREFUSED" })
+    ];
+    let idx = 0;
+
+    const client = createLlmClient({
+      budgetBreaker,
+      clock,
+      transport: {
+        async completeTurn() {
+          throw failureErrors[idx++]!;
+        }
+      }
+    });
+
+    for (let i = 0; i < failureErrors.length; i += 1) {
+      await assert.rejects(() => client.completeTurn({ request: createBaseRequest() }));
+    }
+
+    const hourEpoch = Math.floor(clock.nowMs() / 3_600_000);
+    const fastBucket = getBucket(session, `fast:${hourEpoch}`);
+    const globalBucket = getBucket(session, `global:${hourEpoch}`);
+    assert.equal(fastBucket?.actual_tokens ?? 0, 0);
+    assert.equal(fastBucket?.reserved_tokens ?? 0, 0);
+    assert.equal(globalBucket?.actual_tokens ?? 0, 0);
+    assert.equal(globalBucket?.reserved_tokens ?? 0, 0);
   });
 });

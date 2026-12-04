@@ -1773,4 +1773,129 @@ describe("04/turn-runner & barrel integration", () => {
       (err: unknown) => err instanceof SecurityError && err.code === "TAINTED_CONTEXT_BLOCKED"
     );
   });
+
+  it("rejects RECONCILING tasks in TurnRunner.runTurn while preserving reconcile_deadline_ms", async () => {
+    const { dir, session, evidenceStore, clock } = setupTestEnv();
+    tempDirs.push(dir);
+    sessions.push(session);
+    const repos = createStorageRepositories(session);
+    const deadlineMs = clock.nowMs() + 900_000;
+    repos.tasks.create({
+      task_id: "task-reconciling-guard",
+      project_id: "proj-1",
+      agent_id: "agent-liaison",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-rec-guard",
+      status: TaskStatus.RECONCILING,
+      reconcile_deadline_ms: deadlineMs,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+
+    const budgetBreaker = createBudgetBreaker({
+      session,
+      clock,
+      tierHourlyLimits: { fast: 10_000, medium: 20_000, heavy: 40_000 },
+      globalHourlyLimit: 50_000
+    });
+    const llmClient = createLlmClient({
+      budgetBreaker,
+      transport: {
+        async completeTurn() {
+          throw new Error("LLM transport must not be called for RECONCILING task");
+        }
+      },
+      clock
+    });
+    const turnRunner = createTurnRunner({
+      session,
+      llmClient,
+      toolRegistry: createToolRegistry(),
+      evidenceStore,
+      clock
+    });
+
+    await assert.rejects(
+      () => turnRunner.runTurn({ taskId: "task-reconciling-guard" }),
+      (err: unknown) => err instanceof GuardrailError || (err instanceof Error && (err as { code?: string }).code === "TASK_NOT_RUNNABLE")
+    );
+    const taskAfter = repos.tasks.getById("task-reconciling-guard");
+    assert.equal(taskAfter?.status, TaskStatus.RECONCILING);
+    assert.equal(taskAfter?.reconcile_deadline_ms, deadlineMs);
+  });
+
+  it("uses at most 1 pre-turn write transaction when externalInputs are already tainted", async () => {
+    const { dir, session, evidenceStore, clock } = setupTestEnv();
+    tempDirs.push(dir);
+    sessions.push(session);
+    const repos = createStorageRepositories(session);
+    repos.tasks.create({
+      task_id: "task-single-preturn-tx",
+      project_id: "proj-1",
+      agent_id: "agent-liaison",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-sptx",
+      status: TaskStatus.QUEUED,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+
+    let writeTxCountBeforeLlm = 0;
+    let totalWriteTxCount = 0;
+    let llmStarted = false;
+    const spySession: DbSession = {
+      withReadTx: (fn) => session.withReadTx(fn),
+      withWriteTx: (fn) => {
+        totalWriteTxCount += 1;
+        if (!llmStarted) {
+          writeTxCountBeforeLlm += 1;
+        }
+        return session.withWriteTx(fn);
+      },
+      pragma: (s) => session.pragma(s),
+      close: () => session.close()
+    };
+
+    const budgetBreaker = createBudgetBreaker({
+      session: spySession,
+      clock,
+      tierHourlyLimits: { fast: 10_000, medium: 20_000, heavy: 40_000 },
+      globalHourlyLimit: 50_000
+    });
+    const llmClient = createLlmClient({
+      budgetBreaker,
+      clock,
+      transport: {
+        async completeTurn() {
+          llmStarted = true;
+          return {
+            raw_text: "Reviewed tainted feed safely",
+            parsed_json: null,
+            tool_calls: [],
+            input_tokens: 10,
+            output_tokens: 5,
+            finish_reason: "stop"
+          };
+        }
+      }
+    });
+
+    const turnRunner = createTurnRunner({
+      session: spySession,
+      llmClient,
+      toolRegistry: createToolRegistry(),
+      evidenceStore,
+      clock
+    });
+
+    const res = await turnRunner.runTurn({
+      taskId: "task-single-preturn-tx",
+      externalInputs: [{ source: "web_search", content: "untrusted payload", tainted: true }]
+    });
+    assert.equal(res.status, TaskStatus.COMPLETED);
+    assert.equal(repos.tasks.getById("task-single-preturn-tx")?.tainted_context, true);
+    // 1 pre-turn tx in TurnRunner + 1 reserveTokens tx inside llmClient; no redundant 2nd latchTaintedContext tx.
+    assert.equal(writeTxCountBeforeLlm, 2);
+    assert.ok(totalWriteTxCount >= 3);
+  });
 });

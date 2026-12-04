@@ -503,4 +503,20 @@ describe("07/dashboard-ui FORK-9 static EN/VI micro-UI, root-jailed guides, and 
       ValidationError
     );
   });
+
+  it("rejects protocol-relative // links in renderSanitizedGuideHtml", () => {
+    const html = renderSanitizedGuideHtml(
+      "Check [evil](//evil.example/steal) vs [safe](/dashboard) and [ext](https://example.com/ok)",
+      {
+        title: "Proto Link",
+        locale: "en",
+        sourceUrl: SOURCE_URL,
+        appVersion: "1.0.0",
+        gitCommit: "abc123"
+      }
+    );
+    assert.equal(html.includes('href="//evil.example/steal"'), false);
+    assert.equal(html.includes('href="/dashboard"'), true);
+    assert.equal(html.includes('href="https://example.com/ok"'), true);
+  });
 });

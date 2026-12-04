@@ -147,7 +147,7 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
         tx.prepare(
           `UPDATE tasks
            SET status = 'RECONCILING',
-               reconcile_deadline_ms = COALESCE(reconcile_deadline_ms, ?),
+               reconcile_deadline_ms = CASE WHEN status = 'RECONCILING' AND reconcile_deadline_ms IS NOT NULL THEN reconcile_deadline_ms ELSE ? END,
                status_reason = 'BOOT_REMOTE_RECONCILE',
                updated_at = ?
            WHERE task_id = ? AND status IN ('RUNNING', 'RECONCILING')`
@@ -167,7 +167,8 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
         }
         if (
           row.task_id !== null &&
-          (row.effect_kind === OutboxEffectKind.NARIN_OPS_ACTION ||
+          (row.exec_id !== null ||
+            row.effect_kind === OutboxEffectKind.NARIN_OPS_ACTION ||
             row.effect_kind === OutboxEffectKind.GITHUB_EXTERNAL_PR)
         ) {
           const taskUpdate = tx
@@ -216,7 +217,7 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
         tx.prepare(
           `UPDATE tasks
            SET status = 'RECONCILING',
-               reconcile_deadline_ms = COALESCE(reconcile_deadline_ms, ?),
+               reconcile_deadline_ms = CASE WHEN status = 'RECONCILING' AND reconcile_deadline_ms IS NOT NULL THEN reconcile_deadline_ms ELSE ? END,
                status_reason = 'BOOT_REMOTE_RECONCILE',
                updated_at = ?
            WHERE task_id = ? AND status IN ('RUNNING', 'RECONCILING')`

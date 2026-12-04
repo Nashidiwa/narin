@@ -183,4 +183,29 @@ describe("01/repositories Zod-validated storage repositories", () => {
 
     assert.ok(process.memoryUsage().rss < 185 * 1024 * 1024);
   });
+
+  it("AccountRepo.selectNextReady resets cooldown_until to 0 when promoting an expired COOLDOWN account", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-repo-acct-"));
+    tempDirs.push(dir);
+    const clock = new TestClock(1_700_000_000_000);
+    const session = openDbSession({ dbPath: path.join(dir, "state.db"), clock });
+    sessions.push(session);
+    runMigrations(session, clock);
+
+    const repos = createStorageRepositories(session);
+    repos.accounts.upsert({
+      account_id: "acc-cd",
+      label: "Cooldown Expired",
+      provider: "antigravity",
+      profile_ref: "prof-cd",
+      status: AccountStatus.COOLDOWN,
+      cooldown_until: clock.nowMs() - 1_000,
+      updated_at: clock.nowMs()
+    });
+
+    const selected = repos.accounts.selectNextReady("antigravity", clock.nowMs());
+    assert.equal(selected?.account_id, "acc-cd");
+    assert.equal(selected?.status, AccountStatus.READY);
+    assert.equal(selected?.cooldown_until, 0);
+  });
 });

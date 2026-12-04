@@ -25,8 +25,8 @@ export const FTS_BATCH_MAX_BYTES = 524_288;
 export const APPEND_LOGS_MAX_BYTES = 16_384;
 
 const LOG_ID_PATTERN = new RegExp("^[a-z0-9][a-z0-9_-]{2,63}$");
-const TOPIC_PATTERN = new RegExp("^[a-z0-9_-]{1,64}$");
-const PROJECT_ID_PATTERN = new RegExp("^[a-z0-9_-]{1,64}$");
+const TOPIC_PATTERN = new RegExp("^[a-z0-9_-]{1,54}$");
+const PROJECT_ID_PATTERN = new RegExp("^[a-z0-9_-]{1,54}$");
 const SINGLE_LINE_TITLE_PATTERN = new RegExp("^[^\\r\\n]{1,120}$");
 const MEMORY_TAG_PATTERN = new RegExp("^(project|topic|severity):[a-z0-9_-]{1,54}$");
 const EVIDENCE_PATH_PATTERN = new RegExp("^/var/lib/narin/evidence/[a-zA-Z0-9._-]+\\.log$");
