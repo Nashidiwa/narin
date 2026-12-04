@@ -947,6 +947,8 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
     "WorkingDirectory=/opt/narin",
     "Environment=NODE_ENV=production",
     "Environment=NODE_OPTIONS=--max-old-space-size=128",
+    "Environment=LD_PRELOAD=/opt/narin/deploy/libnarin_nondumpable.so",
+    "Environment=NARIN_REQUIRE_NONDUMPABLE=1",
     `Environment=NARIN_CONFIG=${paths.configOut}`,
     `EnvironmentFile=${paths.envOut}`,
     `LoadCredential=ops_ipc_token:${paths.ipcTokenOut}`,

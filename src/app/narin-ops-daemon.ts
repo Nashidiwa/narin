@@ -105,6 +105,8 @@ export type HealthProbeContext = {
   readonly artifactSha256: string;
   readonly probeSeconds: number;
   readonly config?: AppHealthCheckConfig;
+  readonly execFile?: OpsExecFileFn;
+  readonly systemctlBin?: string;
 };
 
 export type HealthProbeResult = {
@@ -187,7 +189,12 @@ async function defaultExecFile(
     timeout: options.timeout,
     shell: false,
     encoding: "utf8",
-    maxBuffer: 1_048_576
+    maxBuffer: 1_048_576,
+    env: {
+      PATH: process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      LANG: process.env.LANG ?? "C.UTF-8",
+      LC_ALL: process.env.LC_ALL ?? "C.UTF-8"
+    }
   });
   return {
     stdout: String(res.stdout ?? ""),
@@ -324,6 +331,28 @@ export async function runDeterministicHealthProbe(
 ): Promise<HealthProbeResult> {
   const config = ctx.config;
   if (!config || (!config.url && config.tcpPort === undefined)) {
+    if (ctx.execFile && ctx.systemctlBin) {
+      try {
+        const res = await ctx.execFile(ctx.systemctlBin, ["is-active", "--", `${ctx.appId}.service`], {
+          timeout: 5_000,
+          shell: false
+        });
+        const state = res.stdout.trim().toLowerCase();
+        if (
+          state === "inactive" ||
+          state === "failed" ||
+          state === "activating" ||
+          state === "deactivating" ||
+          state === "degraded"
+        ) {
+          return { healthy: false, detail: `systemd is-active returned ${state}` };
+        }
+        return { healthy: true, detail: state.length > 0 ? `systemd_is_active:${state}` : "systemd_is_active:ok" };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { healthy: false, detail: `systemd is-active failed: ${msg}` };
+      }
+    }
     return { healthy: true, detail: "no_health_probe_configured" };
   }
 
@@ -415,6 +444,7 @@ export async function promoteReleaseAtomic(
   const rollbackToPrior = async (reason: string): Promise<HostOpsPromoteResult> => {
     let rolledBackSha: string | null = null;
     let rollbackNotes = reason;
+    let rollbackSucceeded = false;
     if (priorCurrentReal !== null && priorCurrentReal !== target) {
       atomicSymlinkSwap(priorCurrentReal, currentLink, fsOps);
       rolledBackSha = extractShaFromPath(priorCurrentReal);
@@ -423,6 +453,7 @@ export async function promoteReleaseAtomic(
           timeout: 15_000,
           shell: false
         });
+        rollbackSucceeded = true;
       } catch (reloadErr) {
         rollbackNotes += `; rollback reload error: ${reloadErr instanceof Error ? reloadErr.message : String(reloadErr)}`;
       }
@@ -436,6 +467,7 @@ export async function promoteReleaseAtomic(
             timeout: 15_000,
             shell: false
           });
+          rollbackSucceeded = true;
         } catch (reloadErr) {
           rollbackNotes += `; rollback reload error: ${reloadErr instanceof Error ? reloadErr.message : String(reloadErr)}`;
         }
@@ -446,7 +478,7 @@ export async function promoteReleaseAtomic(
       appId: safeApp,
       artifactSha256: sha256,
       swapped: true,
-      outcome: "ROLLED_BACK",
+      outcome: rollbackSucceeded ? "ROLLED_BACK" : "FAILED",
       activeSha256: rolledBackSha,
       probeSeconds,
       output: rollbackNotes
@@ -467,7 +499,9 @@ export async function promoteReleaseAtomic(
     appId: safeApp,
     artifactSha256: sha256,
     probeSeconds,
-    ...(options.healthConfig ? { config: options.healthConfig } : {})
+    ...(options.healthConfig ? { config: options.healthConfig } : {}),
+    execFile: execFileFn,
+    systemctlBin
   });
 
   if (!probeResult.healthy) {
@@ -751,77 +785,78 @@ export function createNarinOpsDaemon(options: NarinOpsDaemonOptions = {}): Narin
           if (!SHA_RE.test(req.artifactSha256)) {
             throw new ValidationError("Invalid artifactSha256");
           }
-          const releasesDir = fsOps.realpathSync(path.join(releasesRoot, safeApp, "releases"));
-          const target = fsOps.realpathSync(path.join(releasesDir, req.artifactSha256));
-          if (!isPathInsideDir(target, releasesDir) || !fsOps.statSync(target).isDirectory()) {
-            throw new PathTraversalError("Staged release target escapes releasesRoot or is not a directory");
-          }
-          const appRoot = path.dirname(releasesDir);
-          const stagingLink = path.join(appRoot, "staging_current");
-          atomicSymlinkSwap(target, stagingLink, fsOps);
-
-          const healthConfig = allowlist.appHealthChecks?.[safeApp];
-          let smokePassed = true;
-          let smokeOutput = "staging_smoke passed";
-
-          if (options.stagingSmoke) {
-            const smoke = await options.stagingSmoke({
-              appId: safeApp,
-              artifactSha256: req.artifactSha256,
-              stagedPath: target,
-              ...(healthConfig ? { config: healthConfig } : {})
-            });
-            smokePassed = smoke.passed;
-            smokeOutput = smoke.output;
-          } else if (healthConfig?.stagingSmokeCommand) {
-            const cmd = healthConfig.stagingSmokeCommand.command;
-            if (cmd.includes("\n") || cmd.includes("\r") || cmd.includes("\0")) {
-              throw new ValidationError("Invalid stagingSmokeCommand");
+          const result = await withAppMutex(safeApp, async (): Promise<HostOpsStageResult> => {
+            const releasesDir = fsOps.realpathSync(path.join(releasesRoot, safeApp, "releases"));
+            const target = fsOps.realpathSync(path.join(releasesDir, req.artifactSha256));
+            if (!isPathInsideDir(target, releasesDir) || !fsOps.statSync(target).isDirectory()) {
+              throw new PathTraversalError("Staged release target escapes releasesRoot or is not a directory");
             }
-            try {
-              const smokeRes = await execFileFn(cmd, healthConfig.stagingSmokeCommand.args, {
-                timeout: 15_000,
-                shell: false
+            const appRoot = path.dirname(releasesDir);
+            const stagingLink = path.join(appRoot, "staging_current");
+            atomicSymlinkSwap(target, stagingLink, fsOps);
+
+            const healthConfig = allowlist.appHealthChecks?.[safeApp];
+            let smokePassed = true;
+            let smokeOutput = "staging_smoke passed";
+
+            if (options.stagingSmoke) {
+              const smoke = await options.stagingSmoke({
+                appId: safeApp,
+                artifactSha256: req.artifactSha256,
+                stagedPath: target,
+                ...(healthConfig ? { config: healthConfig } : {})
               });
-              smokeOutput = redactSecrets(`${smokeRes.stdout}${smokeRes.stderr}`.trim() || "staging_smoke passed");
-            } catch (err) {
-              smokePassed = false;
-              smokeOutput = redactSecrets(err instanceof Error ? err.message : String(err));
-            }
-          } else if (healthConfig?.stagingPort !== undefined) {
-            const tcpRes = await probeTcpEndpoint("127.0.0.1", healthConfig.stagingPort, 5_000);
-            smokePassed = tcpRes.healthy;
-            smokeOutput = tcpRes.detail;
-          }
-
-          if (!smokePassed) {
-            try {
-              if (fsOps.existsSync(stagingLink)) {
-                fsOps.unlinkSync(stagingLink);
+              smokePassed = smoke.passed;
+              smokeOutput = smoke.output;
+            } else if (healthConfig?.stagingSmokeCommand) {
+              const cmd = healthConfig.stagingSmokeCommand.command;
+              if (cmd.includes("\n") || cmd.includes("\r") || cmd.includes("\0")) {
+                throw new ValidationError("Invalid stagingSmokeCommand");
               }
-            } catch {
-              // Best-effort cleanup of failed staging_current symlink.
+              try {
+                const smokeRes = await execFileFn(cmd, healthConfig.stagingSmokeCommand.args, {
+                  timeout: 15_000,
+                  shell: false
+                });
+                smokeOutput = redactSecrets(`${smokeRes.stdout}${smokeRes.stderr}`.trim() || "staging_smoke passed");
+              } catch (err) {
+                smokePassed = false;
+                smokeOutput = redactSecrets(err instanceof Error ? err.message : String(err));
+              }
+            } else if (healthConfig?.stagingPort !== undefined) {
+              const tcpRes = await probeTcpEndpoint("127.0.0.1", healthConfig.stagingPort, 5_000);
+              smokePassed = tcpRes.healthy;
+              smokeOutput = tcpRes.detail;
             }
-            const stageFail: HostOpsStageResult = {
-              exitCode: 1,
+
+            if (!smokePassed) {
+              try {
+                if (fsOps.existsSync(stagingLink)) {
+                  fsOps.unlinkSync(stagingLink);
+                }
+              } catch {
+                // Best-effort cleanup of failed staging_current symlink.
+              }
+              return {
+                exitCode: 1,
+                appId: safeApp,
+                artifactSha256: req.artifactSha256,
+                stagedPath: target,
+                smokePassed: false,
+                output: smokeOutput
+              };
+            }
+
+            return {
+              exitCode: 0,
               appId: safeApp,
               artifactSha256: req.artifactSha256,
               stagedPath: target,
-              smokePassed: false,
+              smokePassed: true,
               output: smokeOutput
             };
-            return { ok: true, result: stageFail };
-          }
-
-          const stageOk: HostOpsStageResult = {
-            exitCode: 0,
-            appId: safeApp,
-            artifactSha256: req.artifactSha256,
-            stagedPath: target,
-            smokePassed: true,
-            output: smokeOutput
-          };
-          return { ok: true, result: stageOk };
+          });
+          return { ok: true, result };
         }
 
         case "promote-prod": {
@@ -897,9 +932,16 @@ export function createNarinOpsDaemon(options: NarinOpsDaemonOptions = {}): Narin
     }
     stopping = false;
     expectedToken = resolveDaemonToken(options, fsOps);
+    if (options.env === undefined) {
+      delete process.env["CREDENTIALS_DIRECTORY"];
+    }
 
     const netServer = net.createServer((socket) => {
       activeSockets.add(socket);
+      socket.on("error", (err) => {
+        logger?.warn("narin-ops client socket error", { error: err.message });
+        activeSockets.delete(socket);
+      });
       socket.on("close", () => {
         activeSockets.delete(socket);
       });
@@ -928,8 +970,33 @@ export function createNarinOpsDaemon(options: NarinOpsDaemonOptions = {}): Narin
           } satisfies OpsIpcResponse;
         })
         .then((response) => {
+          if (socket.destroyed) {
+            return;
+          }
+          let frame: Buffer;
+          try {
+            frame = encodeOpsIpcFrame(response, MAX_OPS_IPC_FRAME_BYTES);
+          } catch (encodeErr) {
+            logger?.error("narin-ops response exceeded IPC frame cap", {
+              error: encodeErr instanceof Error ? encodeErr.message : String(encodeErr)
+            });
+            frame = encodeOpsIpcFrame(
+              {
+                ok: false,
+                errorCode: "RESPONSE_TOO_LARGE",
+                message: "IPC response exceeded 1 MiB frame limit"
+              },
+              MAX_OPS_IPC_FRAME_BYTES
+            );
+          }
+          socket.end(frame);
+        })
+        .catch((writeErr) => {
+          logger?.warn("narin-ops failed writing IPC response", {
+            error: writeErr instanceof Error ? writeErr.message : String(writeErr)
+          });
           if (!socket.destroyed) {
-            socket.end(encodeOpsIpcFrame(response, MAX_OPS_IPC_FRAME_BYTES));
+            socket.destroy();
           }
         })
         .finally(() => {
@@ -1046,6 +1113,15 @@ function isDirectEntrypoint(argv1: string | undefined, moduleUrl: string): boole
 }
 
 if (isDirectEntrypoint(process.argv[1], import.meta.url)) {
+  process.on("unhandledRejection", (reason) => {
+    const message = reason instanceof Error ? reason.message : String(reason);
+    process.stderr.write(`Fatal unhandledRejection in narin-ops: ${redactSecrets(message)}\n`);
+    process.exitCode = 1;
+  });
+  process.on("uncaughtException", (err) => {
+    process.stderr.write(`Fatal uncaughtException in narin-ops: ${redactSecrets(err.message)}\n`);
+    process.exit(1);
+  });
   main().catch((err) => {
     const message = err instanceof Error ? err.message : String(err);
     process.stderr.write(`${redactSecrets(message)}\n`);

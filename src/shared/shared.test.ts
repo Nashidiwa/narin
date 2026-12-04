@@ -351,6 +351,35 @@ describe("shared/config", () => {
       ConfigError
     );
   });
+
+  it("rejects narin* and narin-ops* prefix unit variants in hostOps.managedApps and autoPromotePatchApps", () => {
+    const mutate = (fn: (cfg: Record<string, unknown>) => void): Record<string, unknown> => {
+      const clone = structuredClone(buildValidRawConfig());
+      fn(clone);
+      return clone;
+    };
+    for (const selfVariant of ["narin-worker", "narin-ops-helper.service", "narin@1.service", "narin.slice"]) {
+      assert.throws(
+        () =>
+          parseNarinConfig(
+            mutate((c) => {
+              c.hostOps = { managedApps: [selfVariant] };
+            })
+          ),
+        ConfigError
+      );
+      assert.throws(
+        () =>
+          parseNarinConfig(
+            mutate((c) => {
+              c.hostOps = { managedApps: ["demo-app"] };
+              c.packs = { ops_deploy: { autoPromotePatchApps: [selfVariant] } };
+            })
+          ),
+        ConfigError
+      );
+    }
+  });
 });
 
 describe("shared/ssrf", () => {

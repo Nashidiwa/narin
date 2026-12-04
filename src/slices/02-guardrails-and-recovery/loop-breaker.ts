@@ -21,6 +21,8 @@ export const LoopBreakerLimitsSchema = z.object({
 
 export type LoopBreakerLimits = z.infer<typeof LoopBreakerLimitsSchema>;
 
+const P0_GLOBAL_EXEMPT_CHANNELS: ReadonlySet<SourceChannel> = new Set(["cron", "recovery", "cli"]);
+
 export const DEFAULT_LOOP_BREAKER_LIMITS: LoopBreakerLimits = {
   taskMax: 5,
   taskMs: 600_000,
@@ -201,7 +203,8 @@ export function checkAndRecordLoopBreaker(
       const expired = existing === undefined || nowMs - existing.window_start_ms >= w.durationMs;
       const nextCount = expired ? 1 : existing.wake_count + 1;
       const windowStart = expired ? nowMs : existing.window_start_ms;
-      const exemptP0 = w.scope === "global" && input.priority === 0;
+      const exemptP0 =
+        w.scope === "global" && input.priority === 0 && P0_GLOBAL_EXEMPT_CHANNELS.has(input.sourceChannel);
       return {
         w,
         windowStart,
@@ -212,9 +215,11 @@ export function checkAndRecordLoopBreaker(
 
     const trippedItem = updates.find((u) => u.tripped);
 
-    // Anti-self-DoS invariant: when task or fingerprint trips, do not increment global:daemon.
+    // Anti-self-DoS invariant: when task/fp trips, don't increment global; when global trips, don't poison task/fp.
     const toPersist = trippedItem
-      ? updates.filter((u) => u.w.scope !== "global" || trippedItem.w.scope === "global")
+      ? trippedItem.w.scope === "global"
+        ? updates.filter((u) => u.w.scope === "global")
+        : updates.filter((u) => u.w.scope !== "global")
       : updates;
 
     const upsertStmt = wtx.prepare(

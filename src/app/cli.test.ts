@@ -117,6 +117,7 @@ describe("app/cli zero-DB operator CLI entrypoint", () => {
 
   it("parses flags, rejects --token in argv, supports injected loadSetupWizard, and dynamically loads 07/setup.ts by default", async () => {
     assert.throws(() => parseNarinCliArgs(["--token", "secret", "status"]), SecurityError);
+    assert.throws(() => parseNarinCliArgs(["--token=secret", "status"]), SecurityError);
 
     const helpLines: string[] = [];
     const helpRes = await runNarinCli(["--help"], {

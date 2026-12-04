@@ -63,6 +63,8 @@ export type AuditorEvaluatorContext = {
   readonly conflictDetected: boolean;
   readonly evidencePath: string | null;
   readonly summary?: string;
+  readonly taintedContext?: boolean;
+  readonly signal?: AbortSignal;
 };
 
 export type AuditorEvaluatorFn = (context: AuditorEvaluatorContext) => Promise<unknown> | unknown;
@@ -75,6 +77,8 @@ export type AuditorAuditInput = {
   readonly isPreCompleted?: boolean;
   readonly evidencePath?: string | null;
   readonly summary?: string;
+  readonly taintedContext?: boolean;
+  readonly signal?: AbortSignal;
   readonly nowMs?: number;
   readonly evaluate?: AuditorEvaluatorFn;
 };
@@ -332,7 +336,9 @@ export function createAuditorService(options: AuditorServiceOptions): AuditorSer
         taskKind: input.taskKind,
         conflictDetected: conflictBool,
         evidencePath: input.evidencePath ?? null,
-        summary: input.summary
+        summary: input.summary,
+        taintedContext: input.taintedContext ?? false,
+        ...(input.signal !== undefined ? { signal: input.signal } : {})
       });
 
       const verdict = parseAuditorVerdictPayload(rawVerdict);

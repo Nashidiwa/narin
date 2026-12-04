@@ -124,7 +124,7 @@ const TOP_LEVEL_USAGE = [
   "  resume <taskId>            Resume a paused or quarantined task",
   "  cancel <taskId>            Cancel an active task",
   "  quota                      Inspect quota pool and token budgets",
-  "  about                      Print version and AGPL-3.0 §13 source URL",
+  "  about                      Print version and AGPL-3.0 Section 13 source URL",
   "",
   "Global Options:",
   "  --config <path>            Path to narin.yaml or JSON config",
@@ -156,7 +156,7 @@ export function parseNarinCliArgs(argv: readonly string[]): ParsedNarinCliInvoca
   }
 
   for (const raw of argv) {
-    if (raw === "--token") {
+    if (raw === "--token" || raw.startsWith("--token=")) {
       throw new SecurityError("Passing raw --token on CLI argv is forbidden; use --token-env or --token-file", {
         code: "RAW_TOKEN_ARGV_FORBIDDEN"
       });

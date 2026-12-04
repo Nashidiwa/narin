@@ -100,6 +100,7 @@ describe("app/runner workstation CLI entrypoint & isolation", () => {
 
   it("rejects raw --token CLI flag and non-TLS ws:// URL outside loopback test mode", () => {
     assert.throws(() => parseRunnerCliArgs(["--token", "raw-secret"]), SecurityError);
+    assert.throws(() => parseRunnerCliArgs(["--token=raw-secret"]), SecurityError);
     assert.throws(() => parseRunnerCliArgs(["--unknown-flag"]), ValidationError);
 
     const parsed = parseRunnerCliArgs(["--url", "ws://vps.example.com/bridge/ws", "--worker-id", "ws-1"]);

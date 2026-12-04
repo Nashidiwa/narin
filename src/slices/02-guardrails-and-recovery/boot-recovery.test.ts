@@ -733,4 +733,68 @@ describe("02/boot-recovery synchronous boot gate & reconcile expiry", () => {
     assert.equal(env.repos.tasks.getById("t-cancelled-keep")?.status, TaskStatus.FAILED);
     assert.equal(env.repos.tasks.getById("t-cancelled-keep")?.status_reason, "CANCELLED_BY_OPERATOR");
   });
+
+  it("never clobbers COMPLETED or VETO_BLOCKING tasks on mid-dispatch notice crashes", () => {
+    const env = setupEnv();
+    const now = env.clock.nowMs();
+
+    env.repos.tasks.create({
+      task_id: "t-done-notice",
+      project_id: "proj-1",
+      source_channel: SourceChannel.DISCORD,
+      dedup_fingerprint: "fp-done-notice",
+      status: TaskStatus.COMPLETED,
+      payload_json: "{}",
+      now_ms: now
+    });
+    env.repos.tasks.create({
+      task_id: "t-vetoed-notice",
+      project_id: "proj-1",
+      source_channel: SourceChannel.HTTP,
+      dedup_fingerprint: "fp-vetoed-notice",
+      status: TaskStatus.VETO_BLOCKING,
+      status_reason: "AUDITOR_VETO",
+      payload_json: "{}",
+      now_ms: now
+    });
+    env.repos.tasks.create({
+      task_id: "t-done-mut",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-done-mut",
+      status: TaskStatus.COMPLETED,
+      payload_json: "{}",
+      now_ms: now
+    });
+
+    env.session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT INTO outbox_effects (
+           outbox_id, exec_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, created_at, updated_at
+         ) VALUES
+           ('ob-dn', NULL, 't-done-notice', 1, 'ob-dn:1', 'discord_notice', 'discord', '{}', 'DISPATCHING', ?, ?),
+           ('ob-vn', NULL, 't-vetoed-notice', 1, 'ob-vn:1', 'http_callback', 'http', '{}', 'DISPATCHING', ?, ?),
+           ('ob-dm', NULL, 't-done-mut', 1, 'ob-dm:1', 'narin_ops_action', 'narin-ops', '{}', 'DISPATCHING', ?, ?)`
+      ).run(now, now, now, now, now, now);
+    });
+
+    const result = runBootRecoveryGate({
+      session: env.session,
+      cgroupTelemetry: env.cgroupTelemetry,
+      outbox: env.outbox,
+      stateDir: env.stateDir,
+      clock: env.clock,
+      logger: env.logger
+    });
+
+    assert.equal(result.midDispatchCount, 3);
+    assert.equal(result.quarantinedCount, 0);
+    assert.equal(env.outbox.getById("ob-dn")?.status, OutboxStatus.FAILED);
+    assert.equal(env.outbox.getById("ob-vn")?.status, OutboxStatus.FAILED);
+    assert.equal(env.outbox.getById("ob-dm")?.status, OutboxStatus.FAILED);
+    assert.equal(env.repos.tasks.getById("t-done-notice")?.status, TaskStatus.COMPLETED);
+    assert.equal(env.repos.tasks.getById("t-vetoed-notice")?.status, TaskStatus.VETO_BLOCKING);
+    assert.equal(env.repos.tasks.getById("t-vetoed-notice")?.status_reason, "AUDITOR_VETO");
+    assert.equal(env.repos.tasks.getById("t-done-mut")?.status, TaskStatus.COMPLETED);
+  });
 });

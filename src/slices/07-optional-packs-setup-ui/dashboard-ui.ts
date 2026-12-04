@@ -15,7 +15,7 @@ import {
 } from "../../shared/index.ts";
 import { type HealthTelemetry, type WalWatchdog } from "../01-runtime-and-storage/index.ts";
 
-export const DASHBOARD_CSP = "default-src 'self'; script-src 'self'; object-src 'none'";
+export const DASHBOARD_CSP = "default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'";
 export const MAX_ALLOWED_STATIC_BUNDLE_BYTES = 153_600;
 export const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
 export const DEFAULT_MAX_SSE_CLIENTS = 8;
@@ -130,6 +130,7 @@ function hasLexicalTraversal(raw: string): boolean {
 
 function setSecurityHeaders(res: ServerResponse, sourceUrl: string, extra: Record<string, string> = {}): void {
   res.setHeader("Content-Security-Policy", DASHBOARD_CSP);
+  res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("Link", `<${sourceUrl}>; rel="source"`);
@@ -641,6 +642,10 @@ export function createDashboardUi(options: CreateDashboardUiOptions = {}): Dashb
     Math.min(32, options.maxSseClients ?? configDash?.maxSseClients ?? DEFAULT_MAX_SSE_CLIENTS)
   );
   const sourceUrl = options.sourceUrl ?? options.config?.mcp.sourceUrl ?? "https://github.com/narin-ai/narin";
+  const sourceUrlCheck = z.url({ protocol: /^https?$/ }).safeParse(sourceUrl);
+  if (!sourceUrlCheck.success) {
+    throw new ValidationError(`Invalid dashboard sourceUrl: expected http(s) URL`);
+  }
   const appVersion = options.appVersion ?? "1.0.0";
   const gitCommit = options.gitCommit ?? "unknown";
   const i18nDir = options.i18nDir ?? resolveDefaultI18nDir();

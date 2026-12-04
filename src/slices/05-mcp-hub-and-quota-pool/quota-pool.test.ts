@@ -549,4 +549,115 @@ describe("05/quota-pool rotation, opaque backoff, and LIMIT 1 wakeup", () => {
     );
     assert.throws(() => wakeSingleSleepingTask(session, clock.nowMs(), "antigravity", 0), ValidationError);
   });
+
+  it("caps retryAfterMs to 24h, preserves DISABLED accounts & terminal tasks, and quarantines tasks exceeding rotation retry cap", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session } = setupDb(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+    const repos = createStorageRepositories(session);
+
+    repos.projects.create({ project_id: "proj-1", name: "Proj 1", now_ms: clock.nowMs() });
+    repos.accounts.upsert({
+      account_id: "acct-disabled",
+      label: "Disabled",
+      provider: "antigravity",
+      profile_ref: "dis-1",
+      status: AccountStatus.DISABLED,
+      updated_at: clock.nowMs()
+    });
+    repos.accounts.upsert({
+      account_id: "acct-ready",
+      label: "Ready",
+      provider: "antigravity",
+      profile_ref: "rdy-1",
+      status: AccountStatus.READY,
+      updated_at: clock.nowMs()
+    });
+    repos.tasks.create({
+      task_id: "task-done",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-done",
+      payload_json: "{}",
+      status: TaskStatus.COMPLETED,
+      now_ms: clock.nowMs()
+    });
+    repos.executions.create({
+      exec_id: "exec-done",
+      task_id: "task-done",
+      account_id: "acct-disabled",
+      execution_kind: ExecutionKind.REMOTE_ANTIGRAVITY,
+      status: ExecutionStatus.COMPLETED,
+      started_at: clock.nowMs()
+    });
+
+    // 1. DISABLED account, COMPLETED task, COMPLETED execution are preserved; huge retryAfterMs is clamped to 24h.
+    const resDone = recordQuotaExhaustion(session, {
+      accountId: "acct-disabled",
+      execId: "exec-done",
+      taskId: "task-done",
+      retryAfterMs: 999_999_999_999,
+      opaqueError: false,
+      errorCode: "QUOTA_HIT",
+      vpsNowMs: clock.nowMs()
+    });
+    assert.equal(resDone.cooldownUntil, clock.nowMs() + 86_400_000 + QUOTA_COOLDOWN_BUFFER_MS);
+    assert.equal(repos.accounts.getById("acct-disabled")?.status, AccountStatus.DISABLED);
+    assert.equal(repos.tasks.getById("task-done")?.status, TaskStatus.COMPLETED);
+    assert.equal(repos.executions.getById("exec-done")?.status, ExecutionStatus.COMPLETED);
+
+    // 2. Account rotation increments quota_retry_count and quarantines at maxQuotaRetries.
+    repos.tasks.create({
+      task_id: "task-loop",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-loop",
+      payload_json: "{}",
+      status: TaskStatus.RUNNING,
+      now_ms: clock.nowMs()
+    });
+    for (let i = 0; i < 6; i += 1) {
+      const execId = `exec-loop-${i}`;
+      repos.executions.create({
+        exec_id: execId,
+        task_id: "task-loop",
+        account_id: "acct-ready",
+        execution_kind: ExecutionKind.REMOTE_ANTIGRAVITY,
+        step: i + 1,
+        idempotency_key: execId,
+        started_at: clock.nowMs()
+      });
+      // Simulate operator or another account remaining READY while task bounces.
+      repos.accounts.upsert({
+        account_id: "acct-ready-2",
+        label: "Ready 2",
+        provider: "antigravity",
+        profile_ref: "rdy-2",
+        status: AccountStatus.READY,
+        updated_at: clock.nowMs()
+      });
+      recordQuotaExhaustion(session, {
+        accountId: "acct-ready",
+        execId,
+        taskId: "task-loop",
+        retryAfterMs: 1_000,
+        opaqueError: false,
+        errorCode: "QUOTA_HIT",
+        vpsNowMs: clock.nowMs(),
+        maxQuotaRetries: 5
+      });
+      repos.accounts.upsert({
+        account_id: "acct-ready",
+        label: "Ready",
+        provider: "antigravity",
+        profile_ref: "rdy-1",
+        status: AccountStatus.READY,
+        updated_at: clock.nowMs()
+      });
+    }
+    const looped = repos.tasks.getById("task-loop");
+    assert.equal(looped?.status, TaskStatus.QUARANTINED_MANUAL);
+    assert.equal(looped?.status_reason, "QUOTA_RETRY_CAP_EXCEEDED");
+  });
 });

@@ -1394,7 +1394,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
         account_id: req.account_id,
         status: "FAILED",
         exit_code: -1,
-        command: `${this.#options.agyBinary ?? "agy"} -p -- <prompt> --output-format stream-json`,
+        command: `${this.#options.agyBinary ?? "agy"} -p --output-format stream-json -- <prompt>`,
         summary: message,
         diff_stat: "",
         evidence_chunk_utf8: truncateUtf8WithoutSplitting(Buffer.from(message, "utf8"), MAX_EVIDENCE_CHUNK_BYTES).text,
@@ -1424,10 +1424,59 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
   }
 
   #injectPermissionsSettings(worktreePath: string, permissionsAllow: readonly string[]): void {
+    const realWorktree = fs.realpathSync(worktreePath);
     const relPath = this.#options.settingsRelPath ?? path.join(".agy", "settings.json");
-    const targetPath = ensureContainedPath(worktreePath, path.join(worktreePath, relPath));
+    const targetPath = ensureContainedPath(realWorktree, path.join(realWorktree, relPath));
+
+    const relSegments = path.relative(realWorktree, targetPath).split(path.sep);
+    let cursor = realWorktree;
+    for (let i = 0; i < relSegments.length; i += 1) {
+      const seg = relSegments[i]!;
+      if (seg.length === 0 || seg === "." || seg === "..") {
+        throw new PathTraversalError(`Invalid worktree settings path segment "${seg}"`);
+      }
+      cursor = path.join(cursor, seg);
+      try {
+        const lstat = fs.lstatSync(cursor);
+        if (lstat.isSymbolicLink()) {
+          throw new PathTraversalError(`Symlink forbidden in worktree settings path: "${cursor}"`);
+        }
+        if (i < relSegments.length - 1 && !lstat.isDirectory()) {
+          throw new PathTraversalError(`Expected directory in worktree settings path: "${cursor}"`);
+        }
+        if (i === relSegments.length - 1 && !lstat.isFile()) {
+          throw new PathTraversalError(`Worktree settings target is not a regular file: "${cursor}"`);
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
+      }
+    }
+
+    const parentDir = path.dirname(targetPath);
+    fs.mkdirSync(parentDir, { recursive: true });
+    const realParent = fs.realpathSync(parentDir);
+    const parentRel = path.relative(realWorktree, realParent);
+    if (parentRel.startsWith("..") || path.isAbsolute(parentRel)) {
+      throw new PathTraversalError(`Worktree settings parent escapes worktree root: "${realParent}"`);
+    }
+
     let existing: Record<string, unknown> = {};
-    if (fs.existsSync(targetPath)) {
+    let targetExists = false;
+    try {
+      const targetStat = fs.lstatSync(targetPath);
+      if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+        throw new PathTraversalError(`Worktree settings target must be a regular non-symlink file: "${targetPath}"`);
+      }
+      targetExists = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
+
+    if (targetExists) {
       try {
         const raw: unknown = JSON.parse(fs.readFileSync(targetPath, "utf8"));
         if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
@@ -1468,11 +1517,11 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       }
       args.push("--model", req.model_hint);
     }
-    args.push("--", req.prompt, "--output-format", "stream-json");
+    args.push("--output-format", "stream-json", "--", req.prompt);
 
     const commandLabel = req.model_hint
-      ? `${agyBinary} -p --model ${req.model_hint} -- <prompt> --output-format stream-json`
-      : `${agyBinary} -p -- <prompt> --output-format stream-json`;
+      ? `${agyBinary} -p --model ${req.model_hint} --output-format stream-json -- <prompt>`
+      : `${agyBinary} -p --output-format stream-json -- <prompt>`;
 
     const child = this.#spawner(agyBinary, args, {
       cwd: worktreePath,
@@ -1846,7 +1895,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
     evidenceChunkUtf8: string = "",
     evidenceTruncated: boolean = false,
     finishedAtMs: number = this.#clock.nowMs(),
-    command: string = `${this.#options.agyBinary ?? "agy"} -p -- <prompt> --output-format stream-json`
+    command: string = `${this.#options.agyBinary ?? "agy"} -p --output-format stream-json -- <prompt>`
   ): BridgeCompletionEvent {
     return {
       job_id: req.job_id,
@@ -2005,13 +2054,30 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
         this.#handlePing(socket, frame);
         break;
       case "JOB_DISPATCH":
-        void this.#handleJobDispatch(socket, frame);
+        void this.#handleJobDispatch(socket, frame).catch((err) => {
+          this.#logger.error("Unhandled error in JOB_DISPATCH handler", {
+            jobId: frame.job_id,
+            execId: frame.exec_id,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        });
         break;
       case "ABORT_JOB":
-        void this.#handleAbortJob(frame);
+        void this.#handleAbortJob(frame).catch((err) => {
+          this.#logger.error("Unhandled error in ABORT_JOB handler", {
+            jobId: frame.job_id,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        });
         break;
       case "QUERY_JOB":
-        void this.#handleQueryJob(socket, frame);
+        void this.#handleQueryJob(socket, frame).catch((err) => {
+          this.#logger.error("Unhandled error in QUERY_JOB handler", {
+            jobId: frame.job_id,
+            requestId: frame.request_id,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        });
         break;
       default:
         break;

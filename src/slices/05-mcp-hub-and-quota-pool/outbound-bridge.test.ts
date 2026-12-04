@@ -1239,4 +1239,100 @@ describe("05/outbound-bridge WorkerBridgePort over /bridge/ws", () => {
     assert.equal(fs.existsSync(path.join(h.evidenceDir, "exec-does-not-exist.log")), false);
     assert.equal(h.repos.accounts.getById("acct-1")?.consecutive_opaque_errors, 1);
   });
+
+  it("drops frames from superseded sockets, rejects cross-worker execution spoofing, and rejects out-of-range timestamps safely", async () => {
+    const h = await setupHarness();
+
+    // 1. Worker-1 connects with epoch 1 and receives job-own.
+    const w1Epoch1 = await authenticateWorker(h.wsUrl, "Bearer valid-worker-token", "worker-1", 1, h.clock);
+    const w2 = await authenticateWorker(h.wsUrl, "Bearer other-worker-token", "worker-2", 1, h.clock);
+
+    const staged = stageRemoteDispatch(h, { taskId: "task-own", execId: "exec-own", jobId: "job-own" });
+    const dispatchPromise = h.bridge.dispatchJob({
+      job_id: "job-own",
+      exec_id: "exec-own",
+      task_id: "task-own",
+      project_id: "proj-1",
+      idempotency_key: staged.idempotencyKey,
+      account_id: "acct-1",
+      prompt: "run own job",
+      repo_ref: "main",
+      permissions_allow: [],
+      timeout_ms: 60_000,
+      stream_idle_timeout_ms: 30_000
+    });
+    const dispatched = await w1Epoch1.nextFrame();
+    assert.equal(dispatched.type, "JOB_DISPATCH");
+
+    w1Epoch1.sendJson({
+      type: "DELIVERED",
+      job_id: "job-own",
+      exec_id: "exec-own",
+      idempotency_key: staged.idempotencyKey,
+      received_at_ms: h.clock.nowMs()
+    });
+    await dispatchPromise;
+
+    // Cross-worker spoof: worker-2 tries to finalize worker-1's execution -> ignored.
+    w2.sendJson({
+      type: "JOB_RESULT",
+      job_id: "job-own",
+      exec_id: "exec-own",
+      idempotency_key: staged.idempotencyKey,
+      account_id: "acct-1",
+      status: "SUCCEEDED",
+      exit_code: 0,
+      command: "agy -p",
+      summary: "spoofed by worker-2",
+      diff_stat: "",
+      evidence_chunk_utf8: "spoof",
+      evidence_truncated: false,
+      finished_at_ms: h.clock.nowMs()
+    });
+    await flushMicrotasks();
+    assert.equal(h.repos.executions.getById("exec-own")?.status, ExecutionStatus.RUNNING);
+
+    // Worker-1 reconnects with epoch 2 (supersedes w1Epoch1).
+    const w1Epoch2 = await authenticateWorker(h.wsUrl, "Bearer valid-worker-token", "worker-1", 2, h.clock);
+
+    // Send out-of-range timestamp on w1Epoch2 -> cleanly rejected by schema without crashing bridge.
+    w1Epoch2.sendJson({
+      type: "JOB_RESULT",
+      job_id: "job-own",
+      exec_id: "exec-own",
+      idempotency_key: staged.idempotencyKey,
+      account_id: "acct-1",
+      status: "SUCCEEDED",
+      exit_code: 0,
+      command: "agy -p",
+      summary: "bad ts",
+      diff_stat: "",
+      evidence_chunk_utf8: "",
+      evidence_truncated: false,
+      finished_at_ms: 9_000_000_000_000_000
+    });
+    const closedBadTs = await w1Epoch2.waitClose();
+    assert.equal(closedBadTs.code, BRIDGE_CLOSE_INVALID_FRAME);
+
+    // Superseded w1Epoch1 frame (even if socket hasn't finished closing) cannot finalize execution.
+    if (w1Epoch1.ws.readyState === WebSocket.OPEN) {
+      w1Epoch1.sendJson({
+        type: "JOB_RESULT",
+        job_id: "job-own",
+        exec_id: "exec-own",
+        idempotency_key: staged.idempotencyKey,
+        account_id: "acct-1",
+        status: "SUCCEEDED",
+        exit_code: 0,
+        command: "agy -p",
+        summary: "stale epoch 1",
+        diff_stat: "",
+        evidence_chunk_utf8: "",
+        evidence_truncated: false,
+        finished_at_ms: h.clock.nowMs()
+      });
+      await flushMicrotasks();
+    }
+    assert.notEqual(h.repos.executions.getById("exec-own")?.status, ExecutionStatus.COMPLETED);
+  });
 });

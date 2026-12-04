@@ -419,4 +419,72 @@ describe("02/loop-breaker hierarchical rate-limiting & anti-self-DoS", () => {
       ValidationError
     );
   });
+
+  it("restricts P0 global exemption to cron/recovery/cli and isolates task/fp windows on global trip", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session } = setupDb(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    repos.projects.create({ project_id: "proj-1", name: "proj-1", now_ms: clock.nowMs() });
+
+    const breaker = createLoopBreaker({
+      session,
+      clock,
+      limits: { taskMax: 5, fpMax: 5, globalMax: 1 }
+    });
+
+    // First DISCORD call consumes global limit=1.
+    assert.deepEqual(
+      breaker.checkAndRecord({
+        taskId: null,
+        projectId: "proj-1",
+        sourceChannel: SourceChannel.DISCORD,
+        dedupFingerprint: "fp-seed",
+        priority: 1
+      }),
+      { allowed: true, trippedScope: null }
+    );
+
+    // P0 from untrusted DISCORD/MCP MUST still trip global cap, and MUST NOT increment innocent task/fp windows.
+    repos.tasks.create({
+      task_id: "task-global-innocent",
+      project_id: "proj-1",
+      source_channel: SourceChannel.DISCORD,
+      dedup_fingerprint: "fp-global-innocent",
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+    for (const ch of [SourceChannel.DISCORD, SourceChannel.MCP]) {
+      const blocked = breaker.checkAndRecord({
+        taskId: "task-global-innocent",
+        projectId: "proj-1",
+        sourceChannel: ch,
+        dedupFingerprint: "fp-global-innocent",
+        priority: 0
+      });
+      assert.deepEqual(blocked, { allowed: false, trippedScope: "global" });
+    }
+    const taskFpRows = session.withReadTx((tx) =>
+      tx
+        .prepare(
+          "SELECT window_key, wake_count FROM loop_breaker_windows WHERE window_key IN ('task:task-global-innocent', 'fp:fp-global-innocent')"
+        )
+        .all()
+    );
+    assert.equal(taskFpRows.length, 0);
+
+    // P0 from CRON / RECOVERY / CLI remains exempt from global cap.
+    for (const trusted of [SourceChannel.CRON, SourceChannel.RECOVERY, SourceChannel.CLI]) {
+      const allowed = breaker.checkAndRecord({
+        taskId: null,
+        projectId: "proj-1",
+        sourceChannel: trusted,
+        dedupFingerprint: `fp-trusted-${trusted}`,
+        priority: 0
+      });
+      assert.deepEqual(allowed, { allowed: true, trippedScope: null });
+    }
+  });
 });

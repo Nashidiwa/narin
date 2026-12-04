@@ -23,7 +23,8 @@ export const ReadDocsOutputSchema = z.object({
   end_line: z.int().min(0),
   total_lines: z.int().min(0),
   truncated: z.boolean(),
-  sha256: z.string().regex(SHA256_HEX_PATTERN)
+  sha256: z.string().regex(SHA256_HEX_PATTERN),
+  tainted: z.boolean().default(false)
 }).meta({ id: "ReadDocsOutput", title: "read_docs Output" });
 
 export type ReadDocsInput = z.input<typeof ReadDocsInputSchema>;
@@ -32,6 +33,7 @@ export type ReadDocsOutput = z.infer<typeof ReadDocsOutputSchema>;
 export type CreateDocReaderOptions = {
   readonly repoRoot: string;
   readonly maxReadBytes?: number;
+  readonly isMemoryPathTainted?: (canonicalPath: string) => boolean;
 };
 
 export interface DocReader {
@@ -242,6 +244,9 @@ export function createDocReader(options: CreateDocReaderOptions): DocReader {
 
       const relPosix = path.relative(repoRootReal, realTarget).split(path.sep).join("/");
       const canonicalPath = relPosix === "principles.md" ? "principles.md" : `/${relPosix}`;
+      const tainted = canonicalPath.startsWith("/memory/")
+        ? canonicalPath.startsWith("/memory/external/") || (options.isMemoryPathTainted?.(canonicalPath) ?? false)
+        : false;
 
       const output = {
         canonical_path: canonicalPath,
@@ -250,7 +255,8 @@ export function createDocReader(options: CreateDocReaderOptions): DocReader {
         end_line: endLine,
         total_lines: totalLines,
         truncated,
-        sha256
+        sha256,
+        tainted
       };
 
       const checked = ReadDocsOutputSchema.safeParse(output);

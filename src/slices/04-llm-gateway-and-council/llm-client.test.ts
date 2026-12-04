@@ -715,4 +715,86 @@ describe("04/llm-client pre-call reservation, abort reconciliation & structured 
         (err as LlmTransportError).pre_first_byte === true
     );
   });
+
+  it("blocks :free model downgrades / strict ZDR free models, preserves user_prompt with non-empty messages, and sets OpenRouter ZDR routing", async () => {
+    const clock = new TestClock(1_700_000_900_000);
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const mockEgress: SafeEgressClient = {
+      async fetchSafe(opts) {
+        seenBodies.push(JSON.parse(opts.body as string) as Record<string, unknown>);
+        const buf = Buffer.from(
+          JSON.stringify({
+            choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 5, completion_tokens: 2 }
+          }),
+          "utf8"
+        );
+        return {
+          status: 200,
+          headers: {},
+          bodyBuffer: buf,
+          bodyBytes: buf.byteLength,
+          finalUrl: opts.url,
+          pinnedIp: "93.184.216.34",
+          redirectsFollowed: 0,
+          truncated: false
+        };
+      }
+    };
+
+    const transport = createHttpLlmTransport({
+      config: {
+        tierHourlyTokenLimits: { fast: 1000, medium: 2000, heavy: 5000 },
+        globalHourlyTokenLimit: 10_000,
+        tiers: {
+          fast: { provider: "openrouter", model: "qwen/qwen3-8b:free", secretRef: "OR_KEY" },
+          medium: { provider: "openrouter", model: "anthropic/claude-sonnet-4", secretRef: "OR_KEY" },
+          heavy: { provider: "openai", model: "gpt-4o", secretRef: "OA_KEY" }
+        }
+      },
+      egressClient: mockEgress,
+      env: { OR_KEY: "or-key", OA_KEY: "oa-key" },
+      clock
+    });
+
+    const ac = new AbortController();
+    // 1. :free blocked under tainted_context / zdr_strict or non-fast tier or downgrade hint.
+    await assert.rejects(
+      () => transport.completeTurn(createBaseRequest({ tier: "fast", tainted_context: true }), ac.signal),
+      ConfigError
+    );
+    await assert.rejects(
+      () => transport.completeTurn(createBaseRequest({ tier: "fast", privacy_tier: "zdr_strict" }), ac.signal),
+      ConfigError
+    );
+    await assert.rejects(
+      () =>
+        transport.completeTurn(
+          createBaseRequest({ tier: "heavy", model_hint: "meta-llama/llama-3:free" }),
+          ac.signal
+        ),
+      ConfigError
+    );
+
+    // 2. OpenRouter ZDR routing + user_prompt preserved alongside non-empty messages.
+    await transport.completeTurn(
+      createBaseRequest({
+        tier: "medium",
+        privacy_tier: "zdr_strict",
+        tainted_context: true,
+        user_prompt: "final question",
+        messages: [{ role: "user", content: "earlier question" }, { role: "assistant", content: "earlier reply" }]
+      }),
+      ac.signal
+    );
+
+    const lastBody = seenBodies.at(-1)!;
+    assert.deepEqual(lastBody.provider, { data_collection: "deny", zdr: true });
+    assert.deepEqual(lastBody.messages, [
+      { role: "system", content: "You are Narin." },
+      { role: "user", content: "earlier question" },
+      { role: "assistant", content: "earlier reply" },
+      { role: "user", content: "final question" }
+    ]);
+  });
 });

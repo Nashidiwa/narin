@@ -51,12 +51,33 @@ export const DEFAULT_GITHUB_MAX_BODY_BYTES = 1_048_576;
 const GIT_SHA_PATTERN = new RegExp("^[a-f0-9]{40}(?:[a-f0-9]{24})?$");
 const GITHUB_OWNER_PATTERN = new RegExp("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$");
 const GITHUB_REPO_PATTERN = new RegExp("^(?!\\.{1,2}$)[A-Za-z0-9_.-]{1,100}$");
-const FORBIDDEN_PR_FILE_PATH_RE = new RegExp("(?:^|/)(?:\\.env[^/]*|\\.github/(?:workflows|actions)/|\\.\\.)", "i");
 const FORBIDDEN_DIFF_PATH_RE = new RegExp(
   "(?:^|/)(?:\\.env[^/]*|\\.github/(?:workflows|actions)/|\\.gitmodules$|\\.gitattributes$|\\.husky/|.*\\.(?:pem|key)$)",
   "i"
 );
 const PULL_REQUEST_TARGET_RE = /\bpull_request_target\b/;
+
+function normalizeOwnedPrFilePath(rawPath: string): string | null {
+  if (rawPath.length === 0 || rawPath.includes("\0") || rawPath.includes("\\") || rawPath.startsWith("/")) {
+    return null;
+  }
+  const segments = rawPath.split("/");
+  if (segments.some((seg) => seg.length === 0 || seg === "." || seg === "..")) {
+    return null;
+  }
+  const normalized = path.posix.normalize(rawPath);
+  if (
+    normalized.length === 0 ||
+    normalized === "." ||
+    normalized === ".." ||
+    normalized.startsWith("/") ||
+    normalized.startsWith("../") ||
+    FORBIDDEN_DIFF_PATH_RE.test(normalized)
+  ) {
+    return null;
+  }
+  return normalized;
+}
 
 const SECRET_DIFF_PATTERNS: ReadonlyArray<{ readonly label: string; readonly regex: RegExp }> = [
   { label: "classic_github_pat", regex: new RegExp("gh[pousr]_[A-Za-z0-9]{20,}") },
@@ -135,7 +156,7 @@ export const GitHubCreatePrInputSchema = z
             .min(1)
             .max(256)
             .refine(
-              (p) => !p.startsWith("/") && !p.includes("\\") && !FORBIDDEN_PR_FILE_PATH_RE.test(p),
+              (p) => normalizeOwnedPrFilePath(p) !== null,
               "Forbidden or traversing file path"
             ),
           content_utf8: z.string().max(65_536)
@@ -1235,6 +1256,10 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
 
       const treeEntries: Array<{ path: string; mode: string; type: string; sha: string }> = [];
       for (const file of req.files) {
+        const normalizedPath = normalizeOwnedPrFilePath(file.path);
+        if (normalizedPath === null) {
+          throw new ValidationError(`Forbidden or invalid PR file path "${file.path}"`);
+        }
         const blob = await apiRequest("POST", `${repoPrefix}/git/blobs`, {
           authToken,
           body: { content: file.contentUtf8, encoding: "utf-8" },
@@ -1242,7 +1267,7 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
           label: "GitHubCreateBlob"
         });
         treeEntries.push({
-          path: file.path,
+          path: normalizedPath,
           mode: "100644",
           type: "blob",
           sha: blob.sha

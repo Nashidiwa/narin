@@ -100,6 +100,7 @@ describe("06/cli-adapter pure HTTP/HTTPS CLI adapter", () => {
     });
 
     await assert.rejects(() => adapter.runCli(["--token", "raw-secret", "status"]), SecurityError);
+    await assert.rejects(() => adapter.runCli(["--token=raw-secret", "status"]), SecurityError);
     await assert.rejects(() => adapter.runCli(["status"]), SecurityError);
     await assert.rejects(() => adapter.runCli(["unknowncmd"]), ValidationError);
   });

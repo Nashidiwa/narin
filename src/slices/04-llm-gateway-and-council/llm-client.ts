@@ -627,6 +627,18 @@ export function createHttpLlmTransport(options: HttpLlmTransportOptions): LlmTra
       }
 
       const model = request.model_hint ?? tierBinding.model;
+      const isFreeModel = model.trim().toLowerCase().endsWith(":free");
+      const freeForbidden =
+        request.tainted_context === true ||
+        request.privacy_tier === "zdr_strict" ||
+        request.tier !== "fast" ||
+        (request.model_hint !== undefined && !tierBinding.model.trim().toLowerCase().endsWith(":free"));
+      if (isFreeModel && freeForbidden) {
+        throw new ConfigError(
+          `Free-tier model "${model}" is blocked for tier "${request.tier}" or strict ZDR routing`,
+          { code: "LLM_FREE_TIER_BLOCKED", details: { tier: request.tier, model } }
+        );
+      }
       const baseUrl = tierBinding.baseUrl ?? resolveDefaultProviderBaseUrl(tierBinding.provider);
       if (!baseUrl) {
         throw new ConfigError(
@@ -641,12 +653,18 @@ export function createHttpLlmTransport(options: HttpLlmTransportOptions): LlmTra
       const policy: SsrfEgressPolicy = isLoopback ? "loopback_allowlisted" : "public_https";
       const allowlistedHosts = isLoopback ? [normalizedHost] : undefined;
 
-      const conversationMsgs = request.messages && request.messages.length > 0
-        ? request.messages.map((m) => ({
-            role: m.role === "tool" ? "user" : m.role,
-            content: m.content
-          }))
-        : [{ role: "user" as const, content: request.user_prompt }];
+      const conversationMsgs =
+        request.messages && request.messages.length > 0
+          ? [
+              ...request.messages.map((m) => ({
+                role: (m.role === "tool" ? "user" : m.role) as "user" | "assistant",
+                content: m.content
+              })),
+              ...(request.user_prompt.trim().length > 0
+                ? [{ role: "user" as const, content: request.user_prompt }]
+                : [])
+            ]
+          : [{ role: "user" as const, content: request.user_prompt }];
 
       let targetUrl: string;
       let headers: Record<string, string>;
@@ -717,6 +735,14 @@ export function createHttpLlmTransport(options: HttpLlmTransportOptions): LlmTra
             { role: "system", content: request.system_prompt },
             ...conversationMsgs
           ],
+          ...(tierBinding.provider === "openrouter"
+            ? {
+                provider: {
+                  data_collection: "deny",
+                  ...(request.privacy_tier === "zdr_strict" || request.tainted_context === true ? { zdr: true } : {})
+                }
+              }
+            : {}),
           ...(request.tools.length > 0
             ? {
                 tools: request.tools.map((t) => ({

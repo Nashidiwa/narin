@@ -352,7 +352,7 @@ describe("06/discord-adapter", () => {
     assert.equal(adapter.isConnected(), false);
   });
 
-  it("handles /about returning configured AGPL-3.0 §13 sourceUrl when no command handler overrides it", async () => {
+  it("handles /about returning configured AGPL-3.0 Section 13 sourceUrl when no command handler overrides it", async () => {
     const fake = createFakeDiscordClient("bot-1");
     const adapter = createDiscordAdapter({
       config: {
@@ -572,5 +572,63 @@ describe("06/discord-adapter", () => {
       "stop:cli",
       "stop:http"
     ]);
+  });
+
+  it("defers slash command interactions before slow command execution when defer() is available", async () => {
+    const order: string[] = [];
+    let interactionListener: ((interaction: Record<string, unknown>) => void) | undefined;
+    const adapter = createDiscordAdapter({
+      config: {
+        enabled: true,
+        allowedUserIds: ["admin-1"]
+      },
+      env: { DISCORD_BOT_TOKEN: "test-bot-token" },
+      sourceUrl: "https://example.com/narin",
+      clientFactory: () =>
+        ({
+          connect: async () => {},
+          disconnect: () => {},
+          on(event: string, listener: (arg: unknown) => void) {
+            if (event === "interactionCreate") {
+              interactionListener = listener as (interaction: Record<string, unknown>) => void;
+            }
+          },
+          rest: {
+            channels: {
+              createMessage: async () => ({ id: "msg-1" })
+            }
+          }
+        }) as unknown as ReturnType<NonNullable<Parameters<typeof createDiscordAdapter>[0]["clientFactory"]>>
+    });
+
+    adapter.onCommand(async () => {
+      order.push("command");
+      return "done";
+    });
+    await adapter.start();
+
+    let resolveReply!: () => void;
+    const replied = new Promise<void>((resolve) => {
+      resolveReply = resolve;
+    });
+    interactionListener!({
+      id: "int-1",
+      type: 2,
+      guildID: "g-1",
+      channelID: "c-1",
+      user: { id: "admin-1", bot: false },
+      data: { name: "status", options: { raw: [] } },
+      defer: async () => {
+        order.push("defer");
+      },
+      reply: async (opts: { content: string }) => {
+        order.push(`reply:${opts.content}`);
+        resolveReply();
+      }
+    });
+
+    await replied;
+    assert.deepEqual(order, ["defer", "command", "reply:done"]);
+    await adapter.stop();
   });
 });

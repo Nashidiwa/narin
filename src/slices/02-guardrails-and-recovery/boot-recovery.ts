@@ -165,15 +165,21 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
              WHERE exec_id = ? AND status = 'RUNNING'`
           ).run(nowMs, row.exec_id);
         }
-        if (row.task_id !== null) {
-          tx.prepare(
-            `UPDATE tasks
-             SET status = 'QUARANTINED_MANUAL',
-                 status_reason = 'BOOT_MID_DISPATCH_AMBIGUOUS',
-                 updated_at = ?
-             WHERE task_id = ?`
-          ).run(nowMs, row.task_id);
-          quarantinedCount++;
+        if (
+          row.task_id !== null &&
+          (row.effect_kind === OutboxEffectKind.NARIN_OPS_ACTION ||
+            row.effect_kind === OutboxEffectKind.GITHUB_EXTERNAL_PR)
+        ) {
+          const taskUpdate = tx
+            .prepare(
+              `UPDATE tasks
+               SET status = 'QUARANTINED_MANUAL',
+                   status_reason = 'BOOT_MID_DISPATCH_AMBIGUOUS',
+                   updated_at = ?
+               WHERE task_id = ? AND status IN ('RUNNING', 'RECONCILING')`
+            )
+            .run(nowMs, row.task_id);
+          quarantinedCount += Number(taskUpdate.changes);
         }
       }
     }

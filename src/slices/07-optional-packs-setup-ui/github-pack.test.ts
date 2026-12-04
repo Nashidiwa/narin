@@ -236,30 +236,31 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
       }).success,
       true
     );
-    assert.equal(
-      GitHubCreatePrInputSchema.safeParse({
-        owner: "org",
-        repo: "repo",
-        base_branch: "main",
-        head_branch: "feat/x",
-        title: "Poison",
-        body: "Summary",
-        files: [{ path: ".github/workflows/ci.yml", content_utf8: "on: push" }]
-      }).success,
-      false
-    );
-    assert.equal(
-      GitHubCreatePrInputSchema.safeParse({
-        owner: "org",
-        repo: "repo",
-        base_branch: "main",
-        head_branch: "feat/x",
-        title: "Env",
-        body: "Summary",
-        files: [{ path: ".env.production", content_utf8: "KEY=1" }]
-      }).success,
-      false
-    );
+    for (const badPath of [
+      ".github/workflows/ci.yml",
+      ".github/./workflows/pwn.yml",
+      ".github//workflows/pwn.yml",
+      ".husky/pre-commit",
+      ".gitmodules",
+      ".gitattributes",
+      "keys/server.pem",
+      "keys/deploy.key",
+      ".env.production"
+    ]) {
+      assert.equal(
+        GitHubCreatePrInputSchema.safeParse({
+          owner: "org",
+          repo: "repo",
+          base_branch: "main",
+          head_branch: "feat/x",
+          title: "Poison",
+          body: "Summary",
+          files: [{ path: badPath, content_utf8: "evil" }]
+        }).success,
+        false,
+        `Expected forbidden PR file path to be rejected: ${badPath}`
+      );
+    }
     assert.equal(GitHubCreatePrOutputSchema.safeParse({ pr_number: 5, html_url: "https://github.com/org/repo/pull/5" }).success, true);
     assert.equal(
       GitHubProposeExternalForkPrInputSchema.safeParse({

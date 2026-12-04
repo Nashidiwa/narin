@@ -253,7 +253,7 @@ describe("05/runner-client workstation adapter and bridge client", () => {
 
   it("truncates UTF-8 evidence at 768 KiB without splitting multi-byte UTF-8 code points", () => {
     const prefix = Buffer.alloc(MAX_EVIDENCE_CHUNK_BYTES - 2, 0x61);
-    const threeByteChar = Buffer.from("中", "utf8"); // 3 bytes -> straddles boundary
+    const threeByteChar = Buffer.from("\u4E2D", "utf8"); // 3 bytes -> straddles boundary
     const combined3 = Buffer.concat([prefix, threeByteChar, Buffer.from("tail", "utf8")]);
     const res3 = truncateUtf8WithoutSplitting(combined3, MAX_EVIDENCE_CHUNK_BYTES);
     assert.equal(res3.truncated, true);
@@ -261,7 +261,7 @@ describe("05/runner-client workstation adapter and bridge client", () => {
     assert.equal(res3.text.includes("\uFFFD"), false);
 
     const prefix2 = Buffer.alloc(MAX_EVIDENCE_CHUNK_BYTES - 1, 0x61);
-    const twoByteChar = Buffer.from("ư", "utf8"); // 2 bytes -> straddles boundary
+    const twoByteChar = Buffer.from("\u01B0", "utf8"); // 2 bytes -> straddles boundary
     const combined2 = Buffer.concat([prefix2, twoByteChar]);
     const res2 = truncateUtf8WithoutSplitting(combined2, MAX_EVIDENCE_CHUNK_BYTES);
     assert.equal(res2.truncated, true);
@@ -269,7 +269,7 @@ describe("05/runner-client workstation adapter and bridge client", () => {
     assert.equal(res2.text.includes("\uFFFD"), false);
 
     const prefix4 = Buffer.alloc(MAX_EVIDENCE_CHUNK_BYTES - 1, 0x62);
-    const fourByteEmoji = Buffer.from("🚀", "utf8");
+    const fourByteEmoji = Buffer.from("\u{1F680}", "utf8");
     const combined4 = Buffer.concat([prefix4, fourByteEmoji]);
     const res4 = truncateUtf8WithoutSplitting(combined4, MAX_EVIDENCE_CHUNK_BYTES);
     assert.equal(res4.truncated, true);
@@ -353,7 +353,7 @@ describe("05/runner-client workstation adapter and bridge client", () => {
       assert.equal(spawnCalls.length, 1);
       assert.equal(spawnCalls[0]!.cmd, "agy");
       assert.equal(spawnCalls[0]!.shell, false);
-      assert.deepEqual(spawnCalls[0]!.args, ["-p", "--", "Fix failing unit test", "--output-format", "stream-json"]);
+      assert.deepEqual(spawnCalls[0]!.args, ["-p", "--output-format", "stream-json", "--", "Fix failing unit test"]);
       assert.equal(spawnCalls[0]!.env?.["NARIN_SECRET_TOKEN"], undefined);
 
       const injected = JSON.parse(fs.readFileSync(path.join(startedWorktree, ".agy", "settings.json"), "utf8")) as {
@@ -962,5 +962,97 @@ describe("05/runner-client workstation adapter and bridge client", () => {
     assert.equal(inFlightFinished, true);
     const stoppedRes = await runningPromise;
     assert.equal(stoppedRes.status, "ABORTED");
+  });
+
+  it("rejects unsafe job_id and out-of-range finished_at_ms in BridgeFrameSchema and blocks symlink escape in .agy/settings.json", async () => {
+    assert.equal(
+      BridgeFrameSchema.safeParse({
+        type: "JOB_DISPATCH",
+        job_id: "../bad",
+        exec_id: "exec-1",
+        task_id: "task-1",
+        project_id: "proj-1",
+        idempotency_key: "exec-1:1",
+        account_id: "acct-1",
+        prompt: "hi",
+        repo_ref: "main",
+        permissions_allow: [],
+        timeout_ms: 5000,
+        stream_idle_timeout_ms: 5000,
+        dispatched_at_ms: 1000
+      }).success,
+      false
+    );
+    assert.equal(
+      JobResultPayloadSchema.safeParse({
+        job_id: "job-1",
+        exec_id: "exec-1",
+        idempotency_key: "exec-1:1",
+        account_id: "acct-1",
+        status: "SUCCEEDED",
+        exit_code: 0,
+        command: "agy -p",
+        summary: "ok",
+        diff_stat: "",
+        evidence_chunk_utf8: "",
+        evidence_truncated: false,
+        finished_at_ms: 9_000_000_000_000_000
+      }).success,
+      false
+    );
+
+    const dir = createTempDir();
+    const outsideDir = path.join(dir, "outside");
+    const wtRoot = path.join(dir, "worktree");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.mkdirSync(wtRoot, { recursive: true });
+    const outsideSettings = path.join(outsideDir, "settings.json");
+    fs.writeFileSync(outsideSettings, JSON.stringify({ sentinel: "untouched" }), "utf8");
+
+    const symlinkAgy = path.join(wtRoot, ".agy");
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(outsideDir, symlinkAgy, process.platform === "win32" ? "junction" : "dir");
+      symlinkCreated = true;
+    } catch {
+      symlinkCreated = false;
+    }
+
+    if (symlinkCreated) {
+      let startedCalled = false;
+      const client = new WorkstationRunnerClient({
+        workerId: "w-sym",
+        bridgeUrl: "wss://bridge.example.test/bridge/ws",
+        authToken: "tok",
+        ledgerPath: path.join(dir, "ledger.json"),
+        repoDir: dir,
+        worktreesDir: path.join(dir, "wt"),
+        accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+        gitWorktreeRunner: {
+          createWorktree: async (opts) => {
+            fs.mkdirSync(opts.worktreePath, { recursive: true });
+            fs.symlinkSync(outsideDir, path.join(opts.worktreePath, ".agy"), process.platform === "win32" ? "junction" : "dir");
+          },
+          diffStat: async () => "",
+          removeWorktree: async () => {}
+        },
+        childSpawner: () => new FakeChildProcess(true),
+        clock: new TestClock(1_700_000_000_000),
+        allowFastTimersForTest: true
+      });
+
+      const symRes = await client.executeJob(makeDispatchReq({ job_id: "job-sym-1" }), {
+        onStarted: () => {
+          startedCalled = true;
+        },
+        onHeartbeat: () => {},
+        onQuotaExhausted: () => {},
+        onPausedSleep: () => {}
+      });
+      assert.equal(symRes.status, "FAILED");
+      assert.match(symRes.summary, /Symlink forbidden|escapes/);
+      assert.equal(startedCalled, false);
+      assert.equal(JSON.parse(fs.readFileSync(outsideSettings, "utf8")).sentinel, "untouched");
+    }
   });
 });

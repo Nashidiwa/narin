@@ -595,6 +595,8 @@ describe("app/narin-ops-daemon", () => {
     const narinService = fs.readFileSync(path.join(repoRoot, "deploy", "narin.service"), "utf8");
     assert.match(narinService, /Environment=NODE_OPTIONS=--max-old-space-size=128\b/);
     assert.equal(/NODE_OPTIONS=.*--optimize-for-size/.test(narinService), false);
+    assert.match(narinService, /Environment=LD_PRELOAD=\/opt\/narin\/deploy\/libnarin_nondumpable\.so/);
+    assert.match(narinService, /Environment=NARIN_REQUIRE_NONDUMPABLE=1/);
     assert.match(narinService, /ExecStart=\/usr\/bin\/node --max-old-space-size=128 --optimize-for-size/);
     assert.match(narinService, /SupplementaryGroups=narin-ops/);
     assert.match(narinService, /LoadCredential=ops_ipc_token/);
@@ -603,6 +605,9 @@ describe("app/narin-ops-daemon", () => {
     assert.match(narinService, /ProcSubset=pid/);
     assert.match(narinService, /SystemCallFilter=~@debug/);
     assert.match(narinService, /MemoryMax=256M/);
+
+    const nondumpableSrc = fs.readFileSync(path.join(repoRoot, "deploy", "narin_nondumpable.c"), "utf8");
+    assert.match(nondumpableSrc, /prctl\(PR_SET_DUMPABLE,\s*0/);
 
     const opsService = fs.readFileSync(path.join(repoRoot, "deploy", "narin-ops.service"), "utf8");
     assert.match(opsService, /MemoryMax=64M/);
@@ -620,6 +625,122 @@ describe("app/narin-ops-daemon", () => {
     assert.match(nft, /169\.254\.0\.0\/16 drop/);
     assert.match(nft, /ip6 daddr fd00:ec2::254 drop/);
     assert.match(nft, /ip6 daddr ::ffff:0:0\/96 drop/);
-    assert.match(nft, /socket cgroupv2 level 2 "system\.slice\/narin-workloads\.slice"/);
+    assert.match(nft, /socket cgroupv2 level 2 "narin\.slice\/narin-workloads\.slice"/);
+  });
+
+  it("handles oversized responses (> 1 MiB) and abrupt client disconnects without crashing", async () => {
+    const socketPath = makeTestSocketPath();
+    const { fsOps } = createMockOpsFs({});
+
+    const daemon = createNarinOpsDaemon({
+      socketPath,
+      token: "resilience-token",
+      requireRootOwnedAllowlist: false,
+      allowlist: { readOnlyServices: ["demo-app.service"], managedApps: ["demo-app"] },
+      idleTimeoutMs: 60_000,
+      fsOps,
+      execFile: async (file) => {
+        if (file.endsWith("journalctl")) {
+          // Oversized logs line (> 1 MiB) triggers RESPONSE_TOO_LARGE fallback instead of crashing daemon.
+          return { stdout: "X".repeat(1_200_000), stderr: "" };
+        }
+        return { stdout: "active\nrunning\nsuccess\n101\n", stderr: "" };
+      }
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    // 1. Abrupt client disconnect mid-write does not crash daemon.
+    await new Promise<void>((resolve) => {
+      const rawSock = net.createConnection({ path: socketPath }, () => {
+        rawSock.write(Buffer.from([0, 0, 0, 10, 123]));
+        rawSock.destroy();
+        setTimeout(resolve, 25);
+      });
+    });
+
+    // 2. Oversized logs response returns clean RESPONSE_TOO_LARGE IPC error and keeps daemon healthy.
+    const client = createOpsShimClient({
+      socketPath,
+      token: "resilience-token",
+      allowlistedServices: ["demo-app.service"],
+      managedApps: ["demo-app"]
+    });
+    await assert.rejects(() => client.readLogs("demo-app.service", 10), /1 MiB frame limit|RESPONSE_TOO_LARGE/);
+    const status = await client.status("demo-app.service");
+    assert.equal(status.activeState, "active");
+  });
+
+  it("serializes stage-deploy via appId mutex, falls back to systemctl is-active when no HTTP/TCP probe exists, and marks outcome FAILED when rollback has no prior", async () => {
+    const shaA = "a".repeat(64);
+    const shaB = "b".repeat(64);
+    const releasesRoot = "/srv/narin-apps";
+    const { fsOps } = createMockOpsFs({
+      dirs: new Set([
+        `${releasesRoot}/demo-app/releases`,
+        `${releasesRoot}/demo-app/releases/${shaA}`,
+        `${releasesRoot}/demo-app/releases/${shaB}`
+      ])
+    });
+
+    // 1. stage-deploy uses per-appId mutex (second request waits until first finishes).
+    const events: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let stageCalls = 0;
+    const daemon = createNarinOpsDaemon({
+      socketPath: makeTestSocketPath(),
+      token: "stage-mutex-token",
+      requireRootOwnedAllowlist: false,
+      allowlist: { readOnlyServices: ["demo-app.service"], managedApps: ["demo-app"] },
+      releasesRoot,
+      fsOps,
+      stagingSmoke: async ({ artifactSha256 }) => {
+        stageCalls += 1;
+        events.push(`start:${artifactSha256.slice(0, 4)}`);
+        if (stageCalls === 1) {
+          await firstGate;
+        }
+        events.push(`end:${artifactSha256.slice(0, 4)}`);
+        return { passed: true, output: "ok" };
+      }
+    });
+
+    const p1 = daemon.handleRequest({
+      token: "stage-mutex-token",
+      subcommand: "stage-deploy",
+      appId: "demo-app",
+      artifactSha256: shaA
+    });
+    const p2 = daemon.handleRequest({
+      token: "stage-mutex-token",
+      subcommand: "stage-deploy",
+      appId: "demo-app",
+      artifactSha256: shaB
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(events, ["start:aaaa"]);
+    releaseFirst();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.ok && r2.ok, true);
+    assert.deepEqual(events, ["start:aaaa", "end:aaaa", "start:bbbb", "end:bbbb"]);
+
+    // 2. promoteReleaseAtomic checks systemctl is-active when no HTTP/TCP probe is configured,
+    // and reports outcome='FAILED' when rollback fails or no prior release exists.
+    const noPriorRes = await promoteReleaseAtomic(releasesRoot, "demo-app", shaA, new Set(["demo-app"]), {
+      fsOps,
+      probeSeconds: 1,
+      execFile: async (_file, args) => {
+        if (args[0] === "is-active") {
+          return { stdout: "inactive\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      }
+    });
+    assert.equal(noPriorRes.exitCode, 1);
+    assert.equal(noPriorRes.outcome, "FAILED");
+    assert.match(noPriorRes.output, /is-active returned inactive/);
   });
 });

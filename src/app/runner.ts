@@ -181,6 +181,9 @@ export function parseRunnerCliArgs(argv: readonly string[]): ParsedRunnerCliArgs
       case "--token":
         throw new SecurityError("Passing raw --token on CLI argv is forbidden; use --token-env <ENV_VAR>");
       default:
+        if (arg === "--token" || arg.startsWith("--token=")) {
+          throw new SecurityError("Passing raw --token on CLI argv is forbidden; use --token-env <ENV_VAR>");
+        }
         throw new ValidationError(`Unknown CLI flag: ${arg}`);
     }
   }
@@ -361,6 +364,15 @@ function isDirectEntrypoint(argv1: string | undefined, moduleUrl: string): boole
 }
 
 if (isDirectEntrypoint(process.argv[1], import.meta.url)) {
+  process.on("unhandledRejection", (reason) => {
+    const message = reason instanceof Error ? reason.message : String(reason);
+    process.stderr.write(`Fatal unhandledRejection in runner: ${message}\n`);
+    process.exitCode = 1;
+  });
+  process.on("uncaughtException", (err) => {
+    process.stderr.write(`Fatal uncaughtException in runner: ${err.message}\n`);
+    process.exit(1);
+  });
   main().catch((err) => {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
     process.exitCode = 1;

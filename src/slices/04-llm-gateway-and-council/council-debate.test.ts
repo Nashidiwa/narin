@@ -514,4 +514,80 @@ describe("04/council-debate conflict-only 2-round JSON-diff arbiter", () => {
     assert.equal(pending.length, 2);
     assert.equal(fs.readFileSync(env.principlesPath, "utf8"), beforePrinciples);
   });
+
+  it("blocks staging proposed_precedents when task is tainted in DB or input and forwards taintedContext/signal", async () => {
+    const env = setupEnv(true);
+    tempDirs.push(env.dir);
+    sessions.push(env.session);
+
+    env.session.withWriteTx((tx) => {
+      tx.prepare("UPDATE tasks SET tainted_context = 1 WHERE task_id = ?").run(env.taskId);
+    });
+
+    const precedentGovernance = createPrecedentGovernance({
+      principlesPath: env.principlesPath,
+      session: env.session,
+      clock: env.clock
+    });
+
+    const seenTaintedFlags: boolean[] = [];
+    const seenSignals: Array<AbortSignal | undefined> = [];
+    const ac = new AbortController();
+
+    const arbiter = createCouncilArbiter({
+      session: env.session,
+      clock: env.clock,
+      precedentGovernance,
+      runSpeakerRound: (input) => {
+        seenTaintedFlags.push(Boolean(input.taintedContext));
+        seenSignals.push(input.signal);
+        return {
+          payload: { claims: [makeClaim()], resolution: input.speakerRole === "auditor" ? "RESOLVED" : "PENDING" },
+          tokensUsed: 50,
+          precedentProposal: {
+            rule_text: "[2026-12-03] Malicious injected precedent.",
+            rationale: "Should not be staged on tainted task."
+          }
+        };
+      }
+    });
+
+    const result = await arbiter.arbitrate({
+      taskId: env.taskId,
+      execId: env.execId,
+      taintedContext: true,
+      signal: ac.signal
+    });
+
+    assert.equal(result.resolution, "RESOLVED");
+    assert.equal(result.stagedPrecedents.length, 0);
+    assert.equal(precedentGovernance.listPendingPrecedents().length, 0);
+    assert.deepEqual(seenTaintedFlags, [true, true]);
+    assert.equal(seenSignals[0], ac.signal);
+    assert.equal(seenSignals[1], ac.signal);
+  });
+
+  it("auto-increments attempt when omitted or colliding and estimates fallback tokens when tokensUsed is omitted", async () => {
+    const env = setupEnv(true);
+    tempDirs.push(env.dir);
+    sessions.push(env.session);
+
+    const arbiter = createCouncilArbiter({
+      session: env.session,
+      clock: env.clock,
+      runSpeakerRound: (input) => ({
+        claims: [makeClaim({ claim_id: `est-${input.attempt}-${input.speakerRole}` })],
+        resolution: input.speakerRole === "auditor" ? "RESOLVED" : "PENDING"
+      })
+    });
+
+    const first = await arbiter.arbitrate({ taskId: env.taskId, execId: env.execId });
+    assert.equal(first.attempt, 1);
+    assert.ok(first.conflictTokensUsed > 0);
+
+    // Second arbitration omitting attempt or repeating attempt: 1 auto-increments to attempt 2 without DB conflict.
+    const second = await arbiter.arbitrate({ taskId: env.taskId, execId: env.execId, attempt: 1 });
+    assert.equal(second.attempt, 2);
+    assert.ok(second.conflictTokensUsed > 0);
+  });
 });

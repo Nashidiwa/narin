@@ -93,6 +93,7 @@ export type DiscordCommandInteractionLike = {
     };
   };
   isChatInputCommand?: () => boolean;
+  defer?: (flags?: number) => Promise<unknown>;
   reply(options: { readonly content: string; readonly flags?: number }): Promise<unknown>;
 };
 
@@ -472,6 +473,9 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
     };
 
     try {
+      if (typeof interaction.defer === "function") {
+        await interaction.defer();
+      }
       const replyText = await dispatchCommand(cmd);
       await interaction.reply({ content: truncateDiscordText(replyText) });
     } catch (err) {

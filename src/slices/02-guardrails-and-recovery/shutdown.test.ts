@@ -260,4 +260,37 @@ describe("02/shutdown createShutdownController", () => {
     assert.equal(process.listenerCount("SIGTERM"), baseSigterm);
     assert.equal(process.listenerCount("SIGINT"), baseSigint);
   });
+
+  it("bounds onBeforeDrain by shutdownTimeoutMs without hanging shutdown", async () => {
+    const stateDir = makeTempDir();
+    const dbPath = path.join(stateDir, "state.db");
+    const clock = new TestClock(1_700_000_000_000);
+    const session = openDbSession({ dbPath, clock });
+    sessions.push(session);
+    runMigrations(session);
+
+    const walWatchdog = createWalWatchdog({ session, dbPath });
+    const childRunner = createLocalChildRunner({
+      allowlist: [{ command: process.execPath, allowZeroArgs: true }],
+      evidenceStore: createEvidenceStore({ evidenceDir: path.join(stateDir, "evidence"), clock }),
+      slotLock: createExecutionSlotLock(),
+      clock
+    });
+
+    const controller = createShutdownController({
+      session,
+      childRunner,
+      walWatchdog,
+      stateDir,
+      clock,
+      shutdownTimeoutMs: 30,
+      onBeforeDrain: () => new Promise<void>(() => {})
+    });
+
+    const started = Date.now();
+    const res = await controller.shutdown("SIGTERM");
+    assert.equal(res.signalName, "SIGTERM");
+    assert.ok(Date.now() - started < 2_000);
+    assert.equal(fs.existsSync(res.cleanShutdownPath), true);
+  });
 });

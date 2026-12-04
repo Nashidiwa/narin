@@ -717,11 +717,56 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     }, heartbeatStallMs);
   };
 
+  const isExecutionOwnedByWorker = (
+    execId: string,
+    senderWorkerId: string | undefined,
+    dbWorkerId: string | null | undefined
+  ): boolean => {
+    if (!senderWorkerId) {
+      return true;
+    }
+    const trackedOwner = trackedExecutionsByExecId.get(execId)?.workerId;
+    let owner = trackedOwner ?? dbWorkerId ?? null;
+    if (owner === null) {
+      const outboxOwner = session.withReadTx(
+        (tx) =>
+          tx
+            .prepare(
+              `SELECT remote_ref
+               FROM outbox_effects
+               WHERE exec_id = ? AND effect_kind = 'antigravity_dispatch' AND remote_ref IS NOT NULL
+               ORDER BY created_at DESC LIMIT 1`
+            )
+            .get(execId) as { readonly remote_ref?: unknown } | undefined
+      );
+      if (typeof outboxOwner?.remote_ref === "string" && outboxOwner.remote_ref.length > 0) {
+        owner = outboxOwner.remote_ref;
+      }
+    }
+    if (owner !== null && owner !== senderWorkerId) {
+      logger?.warn("Rejected bridge frame from non-owning worker", {
+        execId,
+        ownerWorkerId: owner,
+        senderWorkerId
+      });
+      return false;
+    }
+    return true;
+  };
+
   const handleDelivered = (workerSession: ActiveWorkerSession, frame: DeliveredFrame): void => {
     const pending = pendingDeliveries.get(frame.idempotency_key);
     if (!pending) {
       logger?.debug("Received DELIVERED frame with no active delivery waiter", {
         workerId: workerSession.workerId,
+        idempotencyKey: frame.idempotency_key
+      });
+      return;
+    }
+    if (pending.socket !== workerSession.socket || pending.workerId !== workerSession.workerId) {
+      logger?.warn("Rejected DELIVERED frame from mismatched worker/socket", {
+        expectedWorkerId: pending.workerId,
+        actualWorkerId: workerSession.workerId,
         idempotencyKey: frame.idempotency_key
       });
       return;
@@ -782,6 +827,10 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
   };
 
   const handleExecStarted = (workerSession: ActiveWorkerSession, frame: ExecStartedFrame): void => {
+    const preExec = repos.executions.getById(frame.exec_id);
+    if (!isExecutionOwnedByWorker(frame.exec_id, workerSession.workerId, preExec?.worker_id)) {
+      return;
+    }
     let tracked = trackedExecutionsByExecId.get(frame.exec_id);
     if (tracked) {
       if (tracked.execStartedTimer !== null) {
@@ -854,6 +903,10 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
   };
 
   const handleHeartbeat = (workerSession: ActiveWorkerSession, frame: HeartbeatFrame): void => {
+    const preExec = repos.executions.getById(frame.exec_id);
+    if (!isExecutionOwnedByWorker(frame.exec_id, workerSession.workerId, preExec?.worker_id)) {
+      return;
+    }
     const tracked = trackedExecutionsByExecId.get(frame.exec_id);
     if (tracked) {
       tracked.workerId = workerSession.workerId;
@@ -878,10 +931,9 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     });
   };
 
-  const applyJobCompletion = (result: JobResultPayload): void => {
-    removeTrackedExecution(result.exec_id);
-
+  const applyJobCompletion = (result: JobResultPayload, senderWorkerId?: string): void => {
     if (finalizedExecIds.has(result.exec_id)) {
+      removeTrackedExecution(result.exec_id);
       logger?.debug("Ignoring duplicate terminal job result", {
         execId: result.exec_id,
         jobId: result.job_id
@@ -897,6 +949,10 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       });
       return;
     }
+    if (!isExecutionOwnedByWorker(result.exec_id, senderWorkerId, existingExec.worker_id)) {
+      return;
+    }
+    removeTrackedExecution(result.exec_id);
     if (
       existingExec.status !== ExecutionStatus.RUNNING &&
       existingExec.status !== ExecutionStatus.RECONCILING
@@ -991,10 +1047,9 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     });
   };
 
-  const applyQuotaExhausted = (frame: Omit<QuotaExhaustedFrame, "type">): void => {
-    removeTrackedExecution(frame.exec_id);
-
+  const applyQuotaExhausted = (frame: Omit<QuotaExhaustedFrame, "type">, senderWorkerId?: string): void => {
     if (finalizedExecIds.has(frame.exec_id)) {
+      removeTrackedExecution(frame.exec_id);
       return;
     }
 
@@ -1006,6 +1061,10 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       });
       return;
     }
+    if (!isExecutionOwnedByWorker(frame.exec_id, senderWorkerId, dbExec.worker_id)) {
+      return;
+    }
+    removeTrackedExecution(frame.exec_id);
     if (
       dbExec.status !== ExecutionStatus.RUNNING &&
       dbExec.status !== ExecutionStatus.RECONCILING
@@ -1067,10 +1126,9 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     });
   };
 
-  const applyPausedSleep = (frame: Omit<PausedSleepFrame, "type">): void => {
-    removeTrackedExecution(frame.exec_id);
-
+  const applyPausedSleep = (frame: Omit<PausedSleepFrame, "type">, senderWorkerId?: string): void => {
     if (finalizedExecIds.has(frame.exec_id)) {
+      removeTrackedExecution(frame.exec_id);
       return;
     }
 
@@ -1082,6 +1140,10 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       });
       return;
     }
+    if (!isExecutionOwnedByWorker(frame.exec_id, senderWorkerId, dbExec.worker_id)) {
+      return;
+    }
+    removeTrackedExecution(frame.exec_id);
     if (
       dbExec.status !== ExecutionStatus.RUNNING &&
       dbExec.status !== ExecutionStatus.RECONCILING
@@ -1135,18 +1197,21 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     });
   };
 
-  const applyReconcileQueryOutcome = (frame: QueryJobResponseFrame): void => {
+  const applyReconcileQueryOutcome = (frame: QueryJobResponseFrame, senderWorkerId?: string): void => {
     if ((frame.state === "COMPLETED" || frame.state === "FAILED" || frame.state === "ABORTED") && frame.result) {
-      applyJobCompletion(frame.result);
+      applyJobCompletion(frame.result, senderWorkerId);
       return;
     }
     if (frame.state === "QUOTA_EXHAUSTED" && frame.quota) {
-      applyQuotaExhausted(frame.quota);
+      applyQuotaExhausted(frame.quota, senderWorkerId);
       return;
     }
 
     const dbExec = repos.executions.getByIdempotencyKey(frame.idempotency_key);
     if (!dbExec) {
+      return;
+    }
+    if (!isExecutionOwnedByWorker(dbExec.exec_id, senderWorkerId, dbExec.worker_id)) {
       return;
     }
 
@@ -1158,7 +1223,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
         detected_jump_ms: 15_001,
         action_taken: "ABORTED_LOCAL_CHILD",
         occurred_at_ms: frame.responded_at_ms
-      });
+      }, senderWorkerId);
       return;
     }
 
@@ -1207,14 +1272,21 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     }
   };
 
-  const handleQueryJobResponse = (frame: QueryJobResponseFrame): void => {
+  const handleQueryJobResponse = (workerSession: ActiveWorkerSession, frame: QueryJobResponseFrame): void => {
     const pending = pendingQueries.get(frame.request_id);
     if (pending) {
+      if (pending.socket !== workerSession.socket) {
+        logger?.warn("Rejected QUERY_JOB_RESPONSE from mismatched worker socket", {
+          workerId: workerSession.workerId,
+          requestId: frame.request_id
+        });
+        return;
+      }
       timers.clearTimeout(pending.timer);
       pendingQueries.delete(frame.request_id);
     }
 
-    applyReconcileQueryOutcome(frame);
+    applyReconcileQueryOutcome(frame, workerSession.workerId);
 
     if (pending) {
       pending.resolve({
@@ -1493,16 +1565,16 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
         handleHeartbeat(workerSession, frame);
         return;
       case "JOB_RESULT":
-        applyJobCompletion(frame);
+        applyJobCompletion(frame, workerSession.workerId);
         return;
       case "QUOTA_EXHAUSTED":
-        applyQuotaExhausted(frame);
+        applyQuotaExhausted(frame, workerSession.workerId);
         return;
       case "PAUSED_SLEEP":
-        applyPausedSleep(frame);
+        applyPausedSleep(frame, workerSession.workerId);
         return;
       case "QUERY_JOB_RESPONSE":
-        handleQueryJobResponse(frame);
+        handleQueryJobResponse(workerSession, frame);
         return;
       case "WORKER_HELLO":
         logger?.warn("Unexpected duplicate WORKER_HELLO on active socket", {
@@ -1573,17 +1645,36 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
         return;
       }
 
-      if (workerSession === null) {
-        clearHelloTimer();
-        if (parsed.data.type !== "WORKER_HELLO") {
-          safeCloseSocket(ws, BRIDGE_CLOSE_INVALID_FRAME, "EXPECTED_WORKER_HELLO");
+      try {
+        if (workerSession === null) {
+          clearHelloTimer();
+          if (parsed.data.type !== "WORKER_HELLO") {
+            safeCloseSocket(ws, BRIDGE_CLOSE_INVALID_FRAME, "EXPECTED_WORKER_HELLO");
+            return;
+          }
+          workerSession = handleWorkerHello(ws, token, parsed.data);
           return;
         }
-        workerSession = handleWorkerHello(ws, token, parsed.data);
-        return;
-      }
 
-      handleAuthenticatedFrame(workerSession, parsed.data);
+        const current = activeWorkers.get(workerSession.workerId);
+        if (!current || current.socket !== ws) {
+          logger?.debug("Ignoring bridge frame from superseded or offline socket", {
+            workerId: workerSession.workerId,
+            frameType: parsed.data.type
+          });
+          return;
+        }
+
+        handleAuthenticatedFrame(workerSession, parsed.data);
+      } catch (err) {
+        logger?.error("Unhandled error processing bridge WebSocket frame", {
+          tokenId: token.id,
+          frameType: parsed.data.type,
+          error: err instanceof Error ? err.message : String(err)
+        });
+        clearHelloTimer();
+        safeCloseSocket(ws, BRIDGE_CLOSE_INVALID_FRAME, "INTERNAL_FRAME_ERROR");
+      }
     });
 
     ws.on("close", (code: number, reasonBuf: Buffer) => {

@@ -849,5 +849,31 @@ describe("04/hybrid-router Stage 0 commands, gatekeepers & loop-breaker gating",
     assert.equal(repos.tasks.getById("task-rec-cancel")?.status, TaskStatus.FAILED);
     assert.equal(repos.executions.getById("exec-rec-cancel")?.status, ExecutionStatus.FAILED);
     assert.equal(outbox.getById("ob-rec-cancel")?.status, OutboxStatus.FAILED);
+
+    // 5. /approve github_external_pr rejects narin_ops_action deploy outbox rows.
+    session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT INTO outbox_effects (
+           outbox_id, exec_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        "ob-deploy-cross",
+        "exec-rec-cancel",
+        "task-rec-cancel",
+        2,
+        "ob-deploy-cross:2",
+        OutboxEffectKind.NARIN_OPS_ACTION,
+        "narin-ops",
+        JSON.stringify({ action: "promote-prod", app_id: "demo-app", artifact_sha256: "a".repeat(64) }),
+        OutboxStatus.AWAITING_APPROVAL,
+        clock.nowMs(),
+        clock.nowMs()
+      );
+    });
+    assert.throws(
+      () => router.routeIngress({ rawText: "/approve github_external_pr ob-deploy-cross deadbeef", projectId: "proj-1" }),
+      ApprovalError
+    );
+    assert.equal(outbox.getById("ob-deploy-cross")?.status, OutboxStatus.AWAITING_APPROVAL);
   });
 });

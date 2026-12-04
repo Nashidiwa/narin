@@ -12,6 +12,7 @@ import { fsyncDirSafe, type WalWatchdog } from "../01-runtime-and-storage/index.
 import type { LocalChildRunner } from "./child-runner.ts";
 
 export const DEFAULT_SHUTDOWN_DRAIN_GRACE_MS = 5_000;
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 18_000;
 export const CLEAN_SHUTDOWN_FILENAME = "CLEAN_SHUTDOWN";
 
 export type ShutdownControllerOptions = {
@@ -21,6 +22,7 @@ export type ShutdownControllerOptions = {
   readonly stateDir: string;
   readonly clock?: Clock;
   readonly drainGraceMs?: number;
+  readonly shutdownTimeoutMs?: number;
   readonly logger?: Logger;
   readonly onBeforeDrain?: () => Promise<void> | void;
 };
@@ -99,10 +101,16 @@ export function createShutdownController(options: ShutdownControllerOptions): Sh
   const { session, childRunner, walWatchdog, stateDir, logger, onBeforeDrain } = options;
   const clock = options.clock ?? new SystemClock();
   const drainGraceMs = options.drainGraceMs ?? DEFAULT_SHUTDOWN_DRAIN_GRACE_MS;
+  const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
 
   if (!Number.isFinite(drainGraceMs) || drainGraceMs < 0) {
     throw new ValidationError(
       `drainGraceMs must be a non-negative finite number, got ${String(drainGraceMs)}`
+    );
+  }
+  if (!Number.isFinite(shutdownTimeoutMs) || shutdownTimeoutMs < 0) {
+    throw new ValidationError(
+      `shutdownTimeoutMs must be a non-negative finite number, got ${String(shutdownTimeoutMs)}`
     );
   }
 
@@ -119,7 +127,29 @@ export function createShutdownController(options: ShutdownControllerOptions): Sh
     });
 
     if (onBeforeDrain) {
-      await onBeforeDrain();
+      if (shutdownTimeoutMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            Promise.resolve().then(() => onBeforeDrain()),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(() => {
+                logger?.warn("onBeforeDrain exceeded shutdownTimeoutMs; continuing shutdown", {
+                  shutdownTimeoutMs
+                });
+                resolve();
+              }, shutdownTimeoutMs);
+              timer.unref?.();
+            })
+          ]);
+        } finally {
+          if (timer !== null) {
+            clearTimeout(timer);
+          }
+        }
+      } else {
+        await onBeforeDrain();
+      }
     }
 
     await childRunner.drain(drainGraceMs);
@@ -166,12 +196,14 @@ export function createShutdownController(options: ShutdownControllerOptions): Sh
 
   const onSigterm = (): void => {
     void shutdown("SIGTERM").catch((err) => {
+      process.exitCode = 1;
       logger?.error("SIGTERM shutdown handler failed", { error: err });
     });
   };
 
   const onSigint = (): void => {
     void shutdown("SIGINT").catch((err) => {
+      process.exitCode = 1;
       logger?.error("SIGINT shutdown handler failed", { error: err });
     });
   };

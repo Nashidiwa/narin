@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
+  ConflictError,
   DiskSpaceError,
   EvidenceError,
   PathTraversalError,
@@ -66,7 +67,8 @@ describe("01/evidence-store createEvidenceStore", () => {
     const store = createEvidenceStore({ evidenceDir: dir, clock });
 
     // 4-byte emoji repeated 120 times = 480 bytes (> 438 bytes), plus newlines that must be sanitized.
-    const emojiCmd = `${"🚀".repeat(120)}\n--flag`;
+    const emoji = "\u{1F680}";
+    const emojiCmd = `${emoji.repeat(120)}\n--flag`;
     const truncatedBuf = truncateUtf8Safe(emojiCmd, 438);
     assert.ok(truncatedBuf.length <= 438);
     assert.equal(truncatedBuf.length, 436); // 109 * 4 bytes
@@ -78,7 +80,7 @@ describe("01/evidence-store createEvidenceStore", () => {
 
     const verified = store.verifyEvidenceHeader(writer.filePath);
     assert.equal(verified.command.includes("\uFFFD"), false);
-    assert.equal(verified.command, "🚀".repeat(109));
+    assert.equal(verified.command, emoji.repeat(109));
   });
 
   it("enforces exact 2 MiB MAX_EVIDENCE_BYTES cap (2_096_594 body + 46B marker = 2_097_152B)", () => {
@@ -206,5 +208,24 @@ describe("01/evidence-store createEvidenceStore", () => {
     assert.throws(() => store.openWriter("exec-oom-disk", "echo fail"), DiskSpaceError);
     assert.equal(criticalLogs.length, 1);
     assert.equal(fs.existsSync(activeWriter.filePath), false);
+  });
+
+  it("rejects concurrent openWriter calls targeting the same active evidence file with ConflictError", () => {
+    const dir = makeEvidenceDir();
+    const clock = new TestClock(1_700_000_000_000);
+    const store = createEvidenceStore({ evidenceDir: dir, clock });
+
+    const first = store.openWriter("exec-concurrent-1", "echo first");
+    first.write("first-output\n");
+
+    assert.throws(
+      () => store.openWriter("exec-concurrent-1", "echo second"),
+      ConflictError
+    );
+
+    first.finalize(0);
+    const body = fs.readFileSync(first.filePath, "utf8");
+    assert.match(body, /first-output/);
+    assert.equal(store.verifyEvidenceHeader(first.filePath).exitCode, 0);
   });
 });

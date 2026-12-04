@@ -990,5 +990,124 @@ describe("07/ops-deploy-pack FORK-6 staging gate, taint guard, and 30s auto-roll
     assert.equal(resThrow.outcome, "FAILED");
     assert.equal(fx.repos.tasks.getById("task-rb-throw")?.status, TaskStatus.QUARANTINED_MANUAL);
     assert.equal(fx.repos.executions.getById("exec-rb-throw")?.error_code, "PROD_ROLLBACK_FAILED");
+
+    // 4. approveOutboxEffect enforces staged_while_tainted and diff_sha256 prefix on github_external_pr.
+    stageExecutionAndOutbox(fx.session, {
+      execId: "exec-extpr-sec",
+      outboxId: "ob-extpr-sec",
+      taskId: fx.task.task_id,
+      executionKind: "local_script",
+      effectKind: OutboxEffectKind.GITHUB_EXTERNAL_PR,
+      targetChannel: "github",
+      payloadJson: JSON.stringify({
+        staged_while_tainted: true,
+        diff_sha256: "deadbeef1234567890abcdef1234567890abcdef1234567890abcdef12345678"
+      }),
+      status: "AWAITING_APPROVAL",
+      nowMs: fx.clock.nowMs()
+    });
+    assert.throws(
+      () => approveOutboxEffect(fx.session, "ob-extpr-sec", "github_external_pr", "op-1", fx.clock.advanceBy(10)),
+      ApprovalError
+    );
+    assert.throws(
+      () =>
+        approveOutboxEffect(fx.session, "ob-extpr-sec", "github_external_pr", "op-1", fx.clock.advanceBy(10), undefined, {
+          ackTainted: true,
+          shaPrefix: "00000000"
+        }),
+      ApprovalError
+    );
+    const okPr = approveOutboxEffect(
+      fx.session,
+      "ob-extpr-sec",
+      "github_external_pr",
+      "op-1",
+      fx.clock.advanceBy(10),
+      undefined,
+      { ackTainted: true, shaPrefix: "deadbeef" }
+    );
+    assert.equal(okPr.approved, true);
+  });
+
+  it("stages write-ahead narin_ops_action outbox rows for ops_rollback_prod and transitions SENT or FAILED", async () => {
+    const fx = setupFixture();
+
+    let failRollback = false;
+    const pack = createOpsDeployPack({
+      session: fx.session,
+      evidenceStore: fx.evidenceStore,
+      clock: fx.clock,
+      hostOps: {
+        async status() {
+          throw new Error("unused");
+        },
+        async readLogs() {
+          throw new Error("unused");
+        },
+        async restartService() {
+          throw new Error("unused");
+        },
+        async stageDeploy() {
+          throw new Error("unused");
+        },
+        async promoteProd() {
+          throw new Error("unused");
+        },
+        async rollbackProd(appId) {
+          if (failRollback) {
+            throw new Error("rollback ipc failed");
+          }
+          return {
+            exitCode: 0,
+            appId,
+            activeSha256: "a".repeat(64),
+            output: "rolled back"
+          };
+        }
+      }
+    });
+
+    const rollbackTool = pack.tools().find((t) => t.name === "ops_rollback_prod")!;
+    const okRes = (await rollbackTool.execute(
+      {
+        ...fx.makeCtx(false),
+        execId: "exec-rb-tool-1"
+      },
+      { app_id: "demo-app" },
+      new AbortController().signal
+    )) as { rolled_back: boolean };
+    assert.equal(okRes.rolled_back, true);
+
+    failRollback = true;
+    await assert.rejects(
+      () =>
+        rollbackTool.execute(
+          {
+            ...fx.makeCtx(false),
+            execId: "exec-rb-tool-2"
+          },
+          { app_id: "demo-app" },
+          new AbortController().signal
+        ),
+      /rollback ipc failed/
+    );
+
+    const rows = fx.session.withReadTx((tx) =>
+      tx
+        .prepare(
+          `SELECT status, effect_kind, target_channel, remote_ref
+           FROM outbox_effects
+           WHERE idempotency_key LIKE 'rollback:%'
+           ORDER BY created_at ASC`
+        )
+        .all()
+    ) as Array<{ status: string; effect_kind: string; target_channel: string; remote_ref: string | null }>;
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0]?.effect_kind, OutboxEffectKind.NARIN_OPS_ACTION);
+    assert.equal(rows[0]?.target_channel, "host_ops");
+    assert.equal(rows[0]?.status, "ACKED");
+    assert.equal(rows[1]?.status, "FAILED");
+    assert.match(rows[1]?.remote_ref ?? "", /rollback ipc failed/);
   });
 });

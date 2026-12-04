@@ -18,6 +18,7 @@ import {
   OpsShimClient,
   createOpsShimClient,
   encodeOpsIpcFrame,
+  isSelfProtectedUnit,
   normalizeServiceUnitName,
   readOpsIpcFrame,
   type OpsIpcRequest
@@ -236,6 +237,19 @@ describe("06/ops-shim", () => {
     await assert.rejects(() => clientEmpty.status("narin.service"), SecurityError);
   });
 
+  it("rejects narin* and narin-ops* prefix unit variants in isSelfProtectedUnit and createOpsShimClient", async () => {
+    for (const unit of ["narin-worker.service", "narin-ops-helper.socket", "narin@2", "NARIN-AGENT.timer", "narin.slice"]) {
+      assert.equal(isSelfProtectedUnit(unit), true);
+    }
+    for (const unit of ["narin-worker.service", "narin-ops-helper.socket", "narin.slice"]) {
+      const client = createOpsShimClient({
+        token: "valid-token",
+        allowlistedServices: [unit]
+      });
+      await assert.rejects(() => client.restartService(unit), VetoError);
+    }
+  });
+
   it("communicates over Win32 named pipe / Unix socket with length-prefixed JSON and maps remote errors", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-test-ops-ipc-"));
     tempDirs.push(dir);
@@ -334,6 +348,35 @@ describe("06/ops-shim", () => {
       const status = await client.status("narin.service");
       assert.equal(status.activeState, "active");
       assert.equal(seenToken, "cached-secret-token");
+
+      // Also verify one-shot NARIN_OPS_TOKEN_FD reads and closes the FD immediately.
+      const fdTokenPath = path.join(tmpDir, "fd-token");
+      fs.writeFileSync(fdTokenPath, "fd-secret-token\n", "utf8");
+      const fd = fs.openSync(fdTokenPath, "r");
+      let fdSeenToken = "";
+      const fdClient = createOpsShimClient({
+        env: { NARIN_OPS_TOKEN_FD: String(fd) },
+        allowlistedServices: ["narin.service"],
+        async transport(req) {
+          fdSeenToken = req.token;
+          return {
+            ok: true,
+            result: {
+              exitCode: 0,
+              serviceName: "narin.service",
+              activeState: "active",
+              subState: "running",
+              result: "success",
+              mainPid: 43,
+              currentSha256: null,
+              output: "active"
+            }
+          };
+        }
+      });
+      assert.throws(() => fs.fstatSync(fd), /EBADF/);
+      await fdClient.status("narin.service");
+      assert.equal(fdSeenToken, "fd-secret-token");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

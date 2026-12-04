@@ -113,7 +113,7 @@ const CLI_USAGE_TEXT = [
   "  resume <taskId>                              Resume a paused/quarantined/failed task",
   "  cancel <taskId>                              Cancel an active task",
   "  quota                                        Show quota pool and token budgets",
-  "  about                                        Show version and AGPL-3.0 §13 source URL",
+  "  about                                        Show version and AGPL-3.0 Section 13 source URL",
   "",
   "Options:",
   "  --project, --project-id <id>                 Target project ID",
@@ -212,7 +212,7 @@ function parseCliCommandArgv(argv: readonly string[]): {
       json = true;
       continue;
     }
-    if (token === "--token") {
+    if (token === "--token" || token.startsWith("--token=")) {
       throw new SecurityError("Passing raw --token on CLI argv is forbidden; use env var or tokenFilePath", {
         code: "RAW_TOKEN_ARGV_FORBIDDEN"
       });

@@ -6,6 +6,18 @@ const SERVICE_NAME_PATTERN = new RegExp("^[a-z0-9][a-z0-9_.-]{0,63}$");
 const ENV_VAR_NAME_PATTERN = new RegExp("^[A-Z_][A-Z0-9_]{1,63}$");
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const SELF_UNIT_NAMES = new Set(["narin", "narin.service", "narin-ops", "narin-ops.service", "narin-ops.socket"]);
+
+export function isSelfProtectedUnitName(raw: string): boolean {
+  const bare = raw.trim().toLowerCase().replace(/\.(?:service|socket|timer|target|slice|path)$/, "");
+  return (
+    SELF_UNIT_NAMES.has(bare) ||
+    bare === "narin" ||
+    bare.startsWith("narin-") ||
+    bare.startsWith("narin.") ||
+    bare.startsWith("narin_") ||
+    bare.startsWith("narin@")
+  );
+}
 const DENIED_GITHUB_PERMISSIONS = [
   "workflows:write",
   "administration:write",
@@ -231,12 +243,12 @@ export const NarinConfigSchema = z.object({
   }
   const managedSet = new Set(cfg.hostOps.managedApps);
   for (const appName of cfg.hostOps.managedApps) {
-    if (SELF_UNIT_NAMES.has(appName)) {
+    if (isSelfProtectedUnitName(appName)) {
       ctx.addIssue({ code: "custom", path: ["hostOps", "managedApps"], message: "narin/narin-ops units cannot appear in hostOps.managedApps" });
     }
   }
   for (const appName of cfg.packs.ops_deploy.autoPromotePatchApps) {
-    if (SELF_UNIT_NAMES.has(appName) || !managedSet.has(appName)) {
+    if (isSelfProtectedUnitName(appName) || !managedSet.has(appName)) {
       ctx.addIssue({ code: "custom", path: ["packs", "ops_deploy", "autoPromotePatchApps"], message: "autoPromotePatchApps must be a subset of hostOps.managedApps (excluding narin/narin-ops)" });
     }
   }

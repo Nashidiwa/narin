@@ -70,9 +70,10 @@ function parseSpdxFactor(tokens, state) {
   if (tok === "(") {
     state.pos += 1;
     const inner = parseSpdxOr(tokens, state);
-    if (tokens[state.pos] === ")") {
-      state.pos += 1;
+    if (tokens[state.pos] !== ")") {
+      return false;
     }
+    state.pos += 1;
     return inner;
   }
   if (tok === ")" || tok === "AND" || tok === "OR") {
@@ -159,10 +160,38 @@ function collectInstalledPackages(nodeModulesDir) {
   return found;
 }
 
-function checkApacheNoticePreservation(pkgDir, pkgName) {
-  const entries = fs.readdirSync(pkgDir);
-  const licenseFiles = entries.filter((name) => /^license(?:\.|$)/i.test(name));
-  const noticeFiles = entries.filter((name) => /notice/i.test(name));
+function scanPackageLicenseAndNoticeFiles(pkgDir, depth = 0) {
+  const licenseFiles = [];
+  const noticeFiles = [];
+  if (depth > 4) {
+    return { licenseFiles, noticeFiles };
+  }
+  const entries = fs.readdirSync(pkgDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || entry.name === "node_modules") {
+      continue;
+    }
+    const fullPath = path.join(pkgDir, entry.name);
+    if (entry.isDirectory()) {
+      const nested = scanPackageLicenseAndNoticeFiles(fullPath, depth + 1);
+      licenseFiles.push(...nested.licenseFiles);
+      noticeFiles.push(...nested.noticeFiles);
+      continue;
+    }
+    if (!entry.isFile()) {
+      continue;
+    }
+    if (/^license(?:\.|$)/i.test(entry.name)) {
+      licenseFiles.push(fullPath);
+    } else if (/^notice(?:\.(?:txt|md))?$/i.test(entry.name) || /thirdpartynotice/i.test(entry.name)) {
+      noticeFiles.push(fullPath);
+    }
+  }
+  return { licenseFiles, noticeFiles };
+}
+
+function checkApacheNoticePreservation(pkgDir, pkgName, rootDir = process.cwd()) {
+  const { licenseFiles, noticeFiles } = scanPackageLicenseAndNoticeFiles(pkgDir, 0);
 
   if (licenseFiles.length === 0 && noticeFiles.length === 0) {
     return {
@@ -172,8 +201,8 @@ function checkApacheNoticePreservation(pkgDir, pkgName) {
   }
 
   const preservedNotices = [];
-  for (const noticeName of noticeFiles) {
-    const noticePath = path.join(pkgDir, noticeName);
+  for (const noticePath of noticeFiles) {
+    const noticeName = path.relative(pkgDir, noticePath);
     try {
       const content = fs.readFileSync(noticePath, "utf8").trim();
       if (content.length === 0) {
@@ -182,7 +211,7 @@ function checkApacheNoticePreservation(pkgDir, pkgName) {
           error: `Apache-2.0 NOTICE file "${noticeName}" in "${pkgName}" is empty`
         };
       }
-      preservedNotices.push(path.relative(process.cwd(), noticePath));
+      preservedNotices.push(path.relative(rootDir, noticePath));
     } catch (err) {
       return {
         ok: false,
@@ -219,6 +248,8 @@ export function auditLicenses(rootDir = process.cwd()) {
     }
   }
 
+  const devPackagePaths = new Set();
+  const runtimeApacheNotices = [];
   const lockPath = path.join(rootDir, "package-lock.json");
   if (fs.existsSync(lockPath)) {
     const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
@@ -226,6 +257,9 @@ export function auditLicenses(rootDir = process.cwd()) {
     for (const [pkgPath, meta] of Object.entries(packages)) {
       if (!pkgPath) {
         continue;
+      }
+      if (meta && meta.dev === true) {
+        devPackagePaths.add(pkgPath.replace(/\\/g, "/"));
       }
       auditedLockPackages += 1;
       const pkgName = pkgPath.replace(/^.*node_modules\//, "");
@@ -252,12 +286,31 @@ export function auditLicenses(rootDir = process.cwd()) {
     if (!check.allowed) {
       violations.push(`node_modules (${pkgName}): ${check.reason}`);
     } else if (/\bApache-2\.0\b/.test(check.expr)) {
-      const noticeResult = checkApacheNoticePreservation(item.dir, pkgName);
+      const noticeResult = checkApacheNoticePreservation(item.dir, pkgName, rootDir);
       if (!noticeResult.ok) {
         violations.push(noticeResult.error);
       } else if (noticeResult.preservedNotices.length > 0) {
         noticesToPreserve.push(...noticeResult.preservedNotices);
+        const relPosixPath = path.relative(rootDir, item.dir).replace(/\\/g, "/");
+        if (!devPackagePaths.has(relPosixPath)) {
+          runtimeApacheNotices.push(...noticeResult.preservedNotices);
+        }
       }
+    }
+  }
+
+  if (auditedLockPackages > 0 && auditedNodeModules === 0) {
+    violations.push("node_modules directory is missing or empty while package-lock.json declares packages");
+  }
+
+  if (runtimeApacheNotices.length > 0) {
+    const rootNoticePath = path.join(rootDir, "NOTICE");
+    const hasRootNotice =
+      fs.existsSync(rootNoticePath) && fs.readFileSync(rootNoticePath, "utf8").trim().length > 0;
+    if (!hasRootNotice) {
+      violations.push(
+        `Root NOTICE file is required to preserve runtime Apache-2.0 NOTICE(s): ${runtimeApacheNotices.join(", ")}`
+      );
     }
   }
 

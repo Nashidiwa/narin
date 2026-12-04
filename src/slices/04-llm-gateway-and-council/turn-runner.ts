@@ -510,6 +510,12 @@ export function createAntigravityDispatchTool(options: {
           details: { taskId: ctx.taskId }
         });
       }
+      if (ctx.taintedContext === true || Boolean(task.tainted_context)) {
+        throw new SecurityError("dispatch_antigravity is blocked while task context is tainted", {
+          code: "TAINTED_CONTEXT_BLOCKED",
+          details: { taskId: ctx.taskId }
+        });
+      }
 
       const outcome = await dispatchRemoteAntigravityWork({
         session: options.session,
@@ -1410,18 +1416,134 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
               evidenceVerified: null
             };
           }
+
+          if (evidenceVerified.exitCode !== 0) {
+            const failMs = clock.nowMs();
+            const nonZeroExitCode = evidenceVerified.exitCode;
+            const errorCode = "EVIDENCE_NONZERO_EXIT";
+            const msg = `Evidence header reported non-zero exit_code=${nonZeroExitCode}`;
+
+            session.withWriteTx((wtx) => {
+              executionRepo.complete(
+                {
+                  exec_id: preTurn.execId,
+                  status: ExecutionStatus.FAILED,
+                  evidence_path: resolvedEvidencePath,
+                  exit_code: nonZeroExitCode,
+                  error_code: errorCode,
+                  error_summary: msg,
+                  finished_at: failMs
+                },
+                wtx
+              );
+              taskRepo.transitionStatus(
+                {
+                  task_id: preTurn.task.task_id,
+                  status: TaskStatus.FAILED,
+                  status_reason: errorCode,
+                  updated_at: failMs
+                },
+                wtx
+              );
+            });
+
+            return {
+              taskId: preTurn.task.task_id,
+              execId: preTurn.execId,
+              idempotencyKey: preTurn.idempotencyKey,
+              status: TaskStatus.FAILED,
+              quarantined: false,
+              vetoed: false,
+              reason: errorCode,
+              tier: currentTier,
+              taintedContext: turnState.tainted_context,
+              privacyTier: effectivePrivacyTier,
+              llmCalls: 1,
+              llmResult,
+              toolResults,
+              escalated: escalatedThisTurn,
+              remoteDispatched: false,
+              remoteDispatch: null,
+              councilResult: null,
+              auditorResult: null,
+              evidenceVerified
+            };
+          }
         }
+
+        const failClosedQuarantine = (errorCode: string, errorSummary: string): RunTurnResult => {
+          const failMs = clock.nowMs();
+          const verifiedHeader = evidenceVerified;
+          session.withWriteTx((wtx) => {
+            executionRepo.complete(
+              {
+                exec_id: preTurn.execId,
+                status: ExecutionStatus.FAILED,
+                ...(resolvedEvidencePath !== null ? { evidence_path: resolvedEvidencePath } : {}),
+                ...(verifiedHeader !== null ? { exit_code: verifiedHeader.exitCode } : {}),
+                error_code: errorCode,
+                error_summary: errorSummary,
+                finished_at: failMs
+              },
+              wtx
+            );
+            taskRepo.transitionStatus(
+              {
+                task_id: preTurn.task.task_id,
+                status: TaskStatus.QUARANTINED_MANUAL,
+                status_reason: errorCode,
+                updated_at: failMs
+              },
+              wtx
+            );
+          });
+          return {
+            taskId: preTurn.task.task_id,
+            execId: preTurn.execId,
+            idempotencyKey: preTurn.idempotencyKey,
+            status: TaskStatus.QUARANTINED_MANUAL,
+            quarantined: true,
+            vetoed: false,
+            reason: errorCode,
+            tier: currentTier,
+            taintedContext: turnState.tainted_context,
+            privacyTier: effectivePrivacyTier,
+            llmCalls: 1,
+            llmResult,
+            toolResults,
+            escalated: escalatedThisTurn,
+            remoteDispatched: false,
+            remoteDispatch: null,
+            councilResult: null,
+            auditorResult: null,
+            evidenceVerified
+          };
+        };
 
         // Conflict-Only Council arbitration if conflictDetected === true.
         let councilResult: CouncilDebateResult | null = null;
         const speakerRoundFn = rawInput.councilRunSpeakerRound ?? options.councilRunSpeakerRound;
-        if (conflictDetected && (hasExplicitCouncilSpeaker || speakerRoundFn !== undefined)) {
+        if (conflictDetected) {
+          if (!(hasExplicitCouncilSpeaker || speakerRoundFn !== undefined)) {
+            return failClosedQuarantine(
+              "COUNCIL_UNAVAILABLE_CONFLICT",
+              "Conflict detected but CouncilArbiter has no runSpeakerRound callback configured"
+            );
+          }
+          const wrappedConflictSummary =
+            parsedInput.conflictSummary !== undefined
+              ? turnState.tainted_context
+                ? wrapUntrustedExternalContent("conflict_summary", parsedInput.conflictSummary)
+                : parsedInput.conflictSummary
+              : undefined;
           councilResult = await councilArbiter.arbitrate({
             taskId: preTurn.task.task_id,
             execId: preTurn.execId,
             attempt: preTurn.step,
-            ...(parsedInput.conflictSummary !== undefined
-              ? { conflictSummary: parsedInput.conflictSummary }
+            taintedContext: turnState.tainted_context,
+            signal,
+            ...(wrappedConflictSummary !== undefined
+              ? { conflictSummary: wrappedConflictSummary }
               : {}),
             ...(speakerRoundFn !== undefined ? { runSpeakerRound: speakerRoundFn } : {}),
             ...(parsedInput.conflictTokenBudget !== undefined
@@ -1482,7 +1604,22 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             ? createAuditorService({ session, clock, logger, evaluate: rawInput.auditorEvaluate })
             : null);
 
-        if (activeAuditor !== null) {
+        if (activeAuditor === null) {
+          if (
+            conflictDetected ||
+            preTurn.task.task_kind === TaskKind.AUDIT_RECOVERY ||
+            preTurn.task.task_kind === TaskKind.PROBE_ANOMALY
+          ) {
+            return failClosedQuarantine(
+              "AUDITOR_UNAVAILABLE",
+              `Mandatory auditor missing for task_kind="${preTurn.task.task_kind}" (conflictDetected=${String(conflictDetected)})`
+            );
+          }
+        } else {
+          const rawAuditSummary = llmResult.raw_text.slice(0, 500);
+          const auditSummary = turnState.tainted_context
+            ? wrapUntrustedExternalContent("llm_output", rawAuditSummary)
+            : rawAuditSummary;
           auditorResult = await activeAuditor.auditExecution({
             taskId: preTurn.task.task_id,
             execId: preTurn.execId,
@@ -1490,7 +1627,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             conflictDetected,
             isPreCompleted: true,
             evidencePath: resolvedEvidencePath,
-            summary: llmResult.raw_text.slice(0, 500),
+            summary: auditSummary,
+            taintedContext: turnState.tainted_context,
+            signal,
             nowMs: clock.nowMs(),
             ...(rawInput.auditorEvaluate !== undefined ? { evaluate: rawInput.auditorEvaluate } : {})
           });
@@ -1527,17 +1666,24 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             });
           }
 
-          // If Auditor newly latched conflict_detected = 1 and Council has not run yet, run Council now.
-          if (
-            auditorResult.verdict?.conflict_detected === true &&
-            councilResult === null &&
-            (hasExplicitCouncilSpeaker || speakerRoundFn !== undefined)
-          ) {
+          // If Auditor newly latched conflict_detected = 1 and Council has not run yet, run Council now (or fail closed).
+          if (auditorResult.verdict?.conflict_detected === true && councilResult === null) {
+            if (!(hasExplicitCouncilSpeaker || speakerRoundFn !== undefined)) {
+              return failClosedQuarantine(
+                "COUNCIL_UNAVAILABLE_CONFLICT",
+                "Auditor latched conflict_detected=true but CouncilArbiter has no runSpeakerRound callback configured"
+              );
+            }
+            const wrappedAuditorConflictSummary = turnState.tainted_context
+              ? wrapUntrustedExternalContent("auditor_verdict_reason", auditorResult.verdict.reason)
+              : auditorResult.verdict.reason;
             councilResult = await councilArbiter.arbitrate({
               taskId: preTurn.task.task_id,
               execId: preTurn.execId,
               attempt: preTurn.step,
-              conflictSummary: auditorResult.verdict.reason,
+              taintedContext: turnState.tainted_context,
+              signal,
+              conflictSummary: wrappedAuditorConflictSummary,
               ...(speakerRoundFn !== undefined ? { runSpeakerRound: speakerRoundFn } : {}),
               ...(parsedInput.conflictTokenBudget !== undefined
                 ? { conflictTokenBudget: parsedInput.conflictTokenBudget }

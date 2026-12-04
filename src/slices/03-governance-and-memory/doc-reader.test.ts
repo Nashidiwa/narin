@@ -223,4 +223,21 @@ describe("03/doc-reader createDocReader", () => {
     });
     assert.throws(() => reader.readDocs({ path: "/memory/2026-01-01-alpha.md" }), PathTraversalError);
   });
+
+  it("propagates DB tainted flag via isMemoryPathTainted for non-external /memory files", () => {
+    const repoRoot = makeRepoFixture();
+    fs.mkdirSync(path.join(repoRoot, "memory", "projects"), { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, "memory", "projects", "tainted-note.md"), "untrusted note\n", "utf8");
+    fs.writeFileSync(path.join(repoRoot, "memory", "projects", "clean-note.md"), "clean note\n", "utf8");
+
+    const reader = createDocReader({
+      repoRoot,
+      isMemoryPathTainted: (canonicalPath) => canonicalPath === "/memory/projects/tainted-note.md"
+    });
+
+    assert.equal(reader.readDocs({ path: "/memory/projects/tainted-note.md" }).tainted, true);
+    assert.equal(reader.readDocs({ path: "/memory/projects/clean-note.md" }).tainted, false);
+    assert.equal(reader.readDocs({ path: "/memory/external/ext-1.md" }).tainted, true);
+    assert.equal(reader.readDocs({ path: "principles.md" }).tainted, false);
+  });
 });

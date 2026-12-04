@@ -43,7 +43,7 @@ import {
   type HttpApiServer
 } from "./http-api.ts";
 
-describe("06/http-api server, auth, AGPL-3.0 §13, /mcp, /bridge/ws, and /dashboard guards", () => {
+describe("06/http-api server, auth, AGPL-3.0 Section 13, /mcp, /bridge/ws, and /dashboard guards", () => {
   const SOURCE_URL = "https://git.example.org/org/narin";
   const TOK_READ = "tok-read-secret";
   const TOK_APPEND = "tok-append-secret";
@@ -609,7 +609,11 @@ describe("06/http-api server, auth, AGPL-3.0 §13, /mcp, /bridge/ws, and /dashbo
       headers: { Host: "127.0.0.1", "Sec-Fetch-Site": "same-origin" }
     });
     assert.equal(dashOk.status, 200);
-    assert.equal(dashOk.headers["content-security-policy"], "default-src 'self'; script-src 'self'; object-src 'none'");
+    assert.equal(
+      dashOk.headers["content-security-policy"],
+      "default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'"
+    );
+    assert.equal(dashOk.headers["x-frame-options"], "DENY");
     assert.deepEqual(JSON.parse(dashOk.body), { locale: "vi" });
 
     // 4. Open SSE stream closes cleanly when server.stop() runs
@@ -698,6 +702,20 @@ describe("06/http-api server, auth, AGPL-3.0 §13, /mcp, /bridge/ws, and /dashbo
 
     const disabledApi = await httpRequest(socketPath, "GET", "/api/status");
     assert.equal(disabledApi.status, 404);
+    assert.equal(disabledApi.headers.link, '<https://github.com/example/narin>; rel="source"');
+
+    const unknownNotFound = await httpRequest(socketPath, "GET", "/nonexistent-route");
+    assert.equal(unknownNotFound.status, 404);
+    assert.equal(unknownNotFound.headers.link, '<https://github.com/example/narin>; rel="source"');
+
+    const dashRejectedMethod = await httpRequest(socketPath, "POST", "/dashboard/events", {
+      headers: { Host: "127.0.0.1", "Sec-Fetch-Site": "same-origin" }
+    });
+    assert.equal(dashRejectedMethod.status, 405);
+    assert.equal(dashRejectedMethod.headers["x-frame-options"], "DENY");
+    assert.equal(dashRejectedMethod.headers["x-content-type-options"], "nosniff");
+    assert.match(String(dashRejectedMethod.headers["content-security-policy"] ?? ""), /frame-ancestors 'none'/);
+    assert.equal(dashRejectedMethod.headers.link, '<https://github.com/example/narin>; rel="source"');
 
     const trailingSse = await httpRequest(socketPath, "GET", "/dashboard/events/", {
       headers: { Host: "127.0.0.1", "Sec-Fetch-Site": "same-origin" }

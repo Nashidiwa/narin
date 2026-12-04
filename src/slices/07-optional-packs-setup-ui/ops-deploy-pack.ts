@@ -392,7 +392,8 @@ export function approveOutboxEffect(
   expectedKind: "narin_ops_action" | "github_external_pr",
   decidedBy: string,
   nowMs: number,
-  rateLimits?: { readonly maxPerHour: number; readonly maxPerDay: number }
+  rateLimits?: { readonly maxPerHour: number; readonly maxPerDay: number },
+  prApprovalOptions?: { readonly shaPrefix?: string; readonly ackTainted?: boolean }
 ): { readonly approved: boolean; readonly outboxId: string } {
   return runWrite(target, (tx) => {
     const rawRow = tx
@@ -414,28 +415,41 @@ export function approveOutboxEffect(
       return { approved: false, outboxId };
     }
 
-    if (expectedKind === "github_external_pr" && rateLimits) {
-      const rawCounts = tx
-        .prepare(
-          "SELECT count(*) FILTER (WHERE updated_at >= ?) AS hourly_pr_count, count(*) AS daily_pr_count " +
-            "FROM outbox_effects WHERE effect_kind = 'github_external_pr' AND status IN ('PENDING', 'DISPATCHING', 'ACKED', 'FAILED') AND updated_at >= ?"
-        )
-        .get(nowMs - 3_600_000, nowMs - 86_400_000);
-      const countsCheck = RateLimitCountRowSchema.safeParse(rawCounts);
-      if (!countsCheck.success) {
-        throw new ValidationError(`Invalid rate-limit count query result: ${countsCheck.error.message}`);
-      }
-      const counts = countsCheck.data;
-      if (counts.hourly_pr_count >= rateLimits.maxPerHour || counts.daily_pr_count >= rateLimits.maxPerDay) {
-        throw new RateLimitError("RateLimitError: external PR approval would exceed rolling hourly or daily cap");
-      }
-    }
-
     const parsedPayload = OutboxPayloadRecordSchema.safeParse(
       parseJsonObjectSafe(row.payload_json, "Invalid outbox payload")
     );
     if (!parsedPayload.success) {
       throw new ValidationError(`Invalid outbox payload: ${parsedPayload.error.message}`);
+    }
+
+    if (expectedKind === "github_external_pr") {
+      if (parsedPayload.data["staged_while_tainted"] === true && prApprovalOptions?.ackTainted !== true) {
+        throw new ApprovalError("External PR was staged while tainted_context=true; re-run with ackTainted=true");
+      }
+      const expectedSha = parsedPayload.data["diff_sha256"];
+      if (typeof expectedSha === "string" && expectedSha.length > 0) {
+        const prefix = prApprovalOptions?.shaPrefix?.trim().toLowerCase() ?? "";
+        if (prefix.length < 8 || !/^[a-f0-9]+$/.test(prefix) || !expectedSha.toLowerCase().startsWith(prefix)) {
+          throw new ApprovalError("External PR approval requires a matching >= 8-char diff_sha256 prefix");
+        }
+      }
+
+      if (rateLimits) {
+        const rawCounts = tx
+          .prepare(
+            "SELECT count(*) FILTER (WHERE updated_at >= ?) AS hourly_pr_count, count(*) AS daily_pr_count " +
+              "FROM outbox_effects WHERE effect_kind = 'github_external_pr' AND status IN ('PENDING', 'DISPATCHING', 'ACKED', 'FAILED') AND updated_at >= ?"
+          )
+          .get(nowMs - 3_600_000, nowMs - 86_400_000);
+        const countsCheck = RateLimitCountRowSchema.safeParse(rawCounts);
+        if (!countsCheck.success) {
+          throw new ValidationError(`Invalid rate-limit count query result: ${countsCheck.error.message}`);
+        }
+        const counts = countsCheck.data;
+        if (counts.hourly_pr_count >= rateLimits.maxPerHour || counts.daily_pr_count >= rateLimits.maxPerDay) {
+          throw new RateLimitError("RateLimitError: external PR approval would exceed rolling hourly or daily cap");
+        }
+      }
     }
 
     const updatedPayload = JSON.stringify({
@@ -1038,7 +1052,76 @@ export function createOpsDeployPack(options: CreateOpsDeployPackOptions): ToolPa
         throw new VetoError(`Autonomous rollback of "${input.app_id}" is prohibited`);
       }
       assertUntaintedTurn(ctx, "ops_rollback_prod");
-      const res = await hostOps.rollbackProd(input.app_id);
+      const nowMs = clock.nowMs();
+      const outboxId = `ob_${generateUuidV7(nowMs)}`;
+      const payloadJson = JSON.stringify({
+        action: "rollback-prod",
+        app_id: input.app_id
+      });
+      const idempotencyKey = `rollback:${ctx.taskId}:${ctx.execId}:${input.app_id}:${nowMs}`;
+
+      session.withWriteTx((tx) => {
+        const taskExists =
+          tx.prepare("SELECT 1 FROM tasks WHERE task_id = ? LIMIT 1").get(ctx.taskId) !== undefined;
+        const execExists =
+          tx.prepare("SELECT 1 FROM executions WHERE exec_id = ? LIMIT 1").get(ctx.execId) !== undefined;
+        tx.prepare(
+          `INSERT INTO outbox_effects (
+             outbox_id, exec_id, task_id, step, idempotency_key,
+             effect_kind, target_channel, payload_json, status,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, 1, ?, ?, 'host_ops', ?, 'DISPATCHING', ?, ?)`
+        ).run(
+          outboxId,
+          execExists ? ctx.execId : null,
+          taskExists ? ctx.taskId : null,
+          idempotencyKey,
+          OutboxEffectKind.NARIN_OPS_ACTION,
+          payloadJson,
+          nowMs,
+          nowMs
+        );
+      });
+
+      let res: HostOpsRollbackResult;
+      try {
+        res = await hostOps.rollbackProd(input.app_id);
+      } catch (err) {
+        const failMs = clock.nowMs();
+        session.withWriteTx((tx) => {
+          tx.prepare(
+            `UPDATE outbox_effects
+             SET status = 'FAILED',
+                 remote_ref = ?,
+                 updated_at = ?
+             WHERE outbox_id = ?`
+          ).run(err instanceof Error ? err.message : String(err), failMs, outboxId);
+        });
+        throw err;
+      }
+
+      const endMs = clock.nowMs();
+      session.withWriteTx((tx) => {
+        if (res.exitCode === 0) {
+          tx.prepare(
+            `UPDATE outbox_effects
+             SET status = 'ACKED',
+                 remote_ref = ?,
+                 external_ack_at = ?,
+                 updated_at = ?
+             WHERE outbox_id = ?`
+          ).run(res.activeSha256 ?? input.app_id, endMs, endMs, outboxId);
+        } else {
+          tx.prepare(
+            `UPDATE outbox_effects
+             SET status = 'FAILED',
+                 remote_ref = ?,
+                 updated_at = ?
+             WHERE outbox_id = ?`
+          ).run(res.output || `rollback-prod exited with code ${res.exitCode}`, endMs, outboxId);
+        }
+      });
+
       return {
         app_id: res.appId,
         active_sha256: res.activeSha256,

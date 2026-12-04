@@ -10,6 +10,7 @@ import {
 
 export const DEFAULT_QUOTA_PROVIDER = "antigravity";
 export const DEFAULT_MAX_QUOTA_RETRIES = 5;
+export const MAX_RETRY_AFTER_MS = 86_400_000;
 export const QUOTA_COOLDOWN_BUFFER_MS = 5_000;
 export const QUOTA_SLEEP_ALERT_META_KEY = "quota_sleep_alert_active";
 export const OPAQUE_BACKOFF_STEPS_MS = [300_000, 900_000, 3_600_000, 14_400_000] as const;
@@ -35,7 +36,8 @@ export const RecordQuotaExhaustionInputSchema = z.object({
   retryAfterMs: z.number().int().nonnegative().nullable(),
   opaqueError: z.boolean(),
   errorCode: NonEmptyStringSchema.max(128),
-  vpsNowMs: EpochMsSchema
+  vpsNowMs: EpochMsSchema,
+  maxQuotaRetries: PositiveIntSchema.optional()
 });
 export type RecordQuotaExhaustionInput = z.infer<typeof RecordQuotaExhaustionInputSchema>;
 
@@ -151,7 +153,7 @@ export function recordQuotaExhaustion(
       .get(input.accountId);
     const prevOpaque = acctRow !== undefined ? Number(acctRow["consecutive_opaque_errors"] ?? 0) : 0;
 
-    let effectiveRetryMs = input.retryAfterMs;
+    let effectiveRetryMs = input.retryAfterMs !== null ? Math.min(input.retryAfterMs, MAX_RETRY_AFTER_MS) : null;
     // Preserve consecutive_opaque_errors across non-opaque quota failures; only clean completion resets it.
     let nextOpaqueCount = prevOpaque;
     if (effectiveRetryMs === null || input.opaqueError) {
@@ -169,7 +171,8 @@ export function recordQuotaExhaustion(
            consecutive_opaque_errors = ?,
            last_error_code = ?,
            updated_at = ?
-       WHERE account_id = ?`
+       WHERE account_id = ?
+         AND status != 'DISABLED'`
     ).run(cooldownUntil, nextOpaqueCount, input.errorCode, input.vpsNowMs, input.accountId);
 
     tx.prepare(
@@ -177,7 +180,8 @@ export function recordQuotaExhaustion(
        SET status = 'QUOTA_EXHAUSTED',
            error_code = ?,
            finished_at = ?
-       WHERE exec_id = ?`
+       WHERE exec_id = ?
+         AND status IN ('RUNNING', 'RECONCILING')`
     ).run(input.errorCode, input.vpsNowMs, input.execId);
 
     tx.prepare(
@@ -200,13 +204,23 @@ export function recordQuotaExhaustion(
     let taskEnteredSleep = false;
     let emitCoalescedInfo = false;
 
+    const taskState = tx
+      .prepare(`SELECT status, quota_retry_count FROM tasks WHERE task_id = ?`)
+      .get(input.taskId) as { status?: unknown; quota_retry_count?: unknown } | undefined;
+    const isTaskActive =
+      taskState?.status === "RUNNING" || taskState?.status === "QUEUED" || taskState?.status === "RECONCILING";
+
     if (readyCheck === undefined) {
+      if (!isTaskActive) {
+        return { cooldownUntil, taskEnteredSleep: false, emitCoalescedInfo: false };
+      }
       tx.prepare(
         `UPDATE tasks
          SET status = 'SLEEPING_QUOTA',
              status_reason = 'ALL_ACCOUNTS_IN_COOLDOWN',
              updated_at = ?
-         WHERE task_id = ?`
+         WHERE task_id = ?
+           AND status IN ('QUEUED', 'RUNNING', 'RECONCILING')`
       ).run(input.vpsNowMs, input.taskId);
       taskEnteredSleep = true;
 
@@ -223,14 +237,29 @@ export function recordQuotaExhaustion(
         ).run(QUOTA_SLEEP_ALERT_META_KEY, input.vpsNowMs);
         emitCoalescedInfo = true;
       }
-    } else {
-      tx.prepare(
-        `UPDATE tasks
-         SET status = 'QUEUED',
-             status_reason = 'QUOTA_ROTATE_NEXT_ACCOUNT',
-             updated_at = ?
-         WHERE task_id = ?`
-      ).run(input.vpsNowMs, input.taskId);
+    } else if (isTaskActive) {
+      const maxRetries = input.maxQuotaRetries ?? DEFAULT_MAX_QUOTA_RETRIES;
+      const quotaRetryCount = Number(taskState?.quota_retry_count ?? 0);
+      if (quotaRetryCount >= maxRetries) {
+        tx.prepare(
+          `UPDATE tasks
+           SET status = 'QUARANTINED_MANUAL',
+               status_reason = 'QUOTA_RETRY_CAP_EXCEEDED',
+               updated_at = ?
+           WHERE task_id = ?
+             AND status IN ('QUEUED', 'RUNNING', 'RECONCILING')`
+        ).run(input.vpsNowMs, input.taskId);
+      } else {
+        tx.prepare(
+          `UPDATE tasks
+           SET status = 'QUEUED',
+               quota_retry_count = quota_retry_count + 1,
+               status_reason = 'QUOTA_ROTATE_NEXT_ACCOUNT',
+               updated_at = ?
+           WHERE task_id = ?
+             AND status IN ('QUEUED', 'RUNNING', 'RECONCILING')`
+        ).run(input.vpsNowMs, input.taskId);
+      }
     }
 
     return {
@@ -412,6 +441,7 @@ export function createQuotaPoolService(options: CreateQuotaPoolServiceOptions): 
       const vpsNowMs = input.vpsNowMs ?? clock.nowMs();
       const provider = input.provider ?? defaultProvider;
       const result = recordQuotaExhaustion(tx ?? session, {
+        maxQuotaRetries: input.maxQuotaRetries ?? defaultMaxQuotaRetries,
         ...input,
         provider,
         vpsNowMs

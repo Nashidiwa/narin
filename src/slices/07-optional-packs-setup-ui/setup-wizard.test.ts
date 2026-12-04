@@ -338,7 +338,10 @@ describe("07-optional-packs-setup-ui setup-wizard", () => {
     const envVars = parseEnvFile(fs.readFileSync(envOut, "utf8"));
     assert.equal(envVars["GEMINI_API_KEY"], "gem-stdin-secret-01");
     assert.equal(envVars["OPENAI_API_KEY"], "oai-stdin-secret-02");
-    assert.ok(stdoutLines.join("\n").includes("Phân quyền máy chủ"));
+    const viLocale = JSON.parse(
+      fs.readFileSync(path.resolve(import.meta.dirname, "..", "..", "..", "assets", "setup", "i18n", "vi.json"), "utf8")
+    ) as Record<string, string>;
+    assert.ok(stdoutLines.join("\n").includes(viLocale["ownershipTitle"] ?? ""));
   });
 
   it("supports interactive @clack/prompts adapter flow and graceful cancellation", async () => {

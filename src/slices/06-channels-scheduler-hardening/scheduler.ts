@@ -119,6 +119,7 @@ export type CronSchedulerOptions = {
   readonly evidenceStore?: EvidenceStore;
   readonly cgroupTelemetry?: HealthTelemetry;
   readonly quotaPool?: QuotaPoolService;
+  readonly onQuotaTaskWoken?: (taskId: string) => Promise<void> | void;
   readonly outbox?: Partial<Pick<OutboxDispatcher, "stageNoticeOutbox">>;
   readonly hostOps?: Pick<HostOpsShimPort, "status" | "readLogs">;
   readonly auditorService?: AuditorService;
@@ -145,6 +146,7 @@ export type CronSchedulerOptions = {
 export interface CronScheduler {
   start(): void;
   stop(): void;
+  drain(timeoutMs?: number): Promise<void>;
   isRunning(): boolean;
   listSchedules(): ScheduleRecord[];
   runJobNow(jobKind: ScheduleJobKind): Promise<ScheduleLastStatus>;
@@ -367,6 +369,7 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
   }
 
   const activeJobs = new Map<string, Cron>();
+  const inFlightJobs = new Set<Promise<unknown>>();
   let running = false;
 
   const ensureDefaultSchedules = (): void => {
@@ -709,7 +712,10 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
         }
         case "quota_wakeup_tick": {
           if (quotaPool) {
-            quotaPool.wakeSingleSleepingTask({ vpsNowMs: nowMs });
+            const wokenTaskId = quotaPool.wakeSingleSleepingTask({ vpsNowMs: nowMs });
+            if (wokenTaskId && options.onQuotaTaskWoken) {
+              await options.onQuotaTaskWoken(wokenTaskId);
+            }
           }
           break;
         }
@@ -762,10 +768,18 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
             unref: unrefTimers
           },
           async () => {
+            const p = (async () => {
+              try {
+                await executeJobInternal(row.job_kind, row);
+              } catch {
+                // Error already logged and persisted to schedules.last_status = 'ERROR'.
+              }
+            })();
+            inFlightJobs.add(p);
             try {
-              await executeJobInternal(row.job_kind, row);
-            } catch {
-              // Error already logged and persisted to schedules.last_status = 'ERROR'.
+              await p;
+            } finally {
+              inFlightJobs.delete(p);
             }
           }
         );
@@ -788,6 +802,31 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
       logger?.info("CronScheduler stopped");
     },
 
+    async drain(timeoutMs = 5_000): Promise<void> {
+      this.stop();
+      if (inFlightJobs.size === 0) {
+        return;
+      }
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        await Promise.allSettled([...inFlightJobs]);
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          Promise.allSettled([...inFlightJobs]),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+            timer.unref?.();
+          })
+        ]);
+      } finally {
+        if (timer !== null) {
+          clearTimeout(timer);
+        }
+      }
+    },
+
     isRunning(): boolean {
       return running;
     },
@@ -795,7 +834,13 @@ export function createCronScheduler(options: CronSchedulerOptions): CronSchedule
     listSchedules,
 
     async runJobNow(jobKind: ScheduleJobKind): Promise<ScheduleLastStatus> {
-      return executeJobInternal(jobKind);
+      const p = executeJobInternal(jobKind);
+      inFlightJobs.add(p);
+      try {
+        return await p;
+      } finally {
+        inFlightJobs.delete(p);
+      }
     },
 
     async triggerProbe(): Promise<DeterministicProbeReport> {

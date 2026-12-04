@@ -252,6 +252,8 @@ describe("07/dashboard-ui FORK-9 static EN/VI micro-UI, root-jailed guides, and 
     assert.equal(totalBytes > 1024, true);
 
     assert.equal(htmlRes.headers["content-security-policy"], DASHBOARD_CSP);
+    assert.match(String(htmlRes.headers["content-security-policy"]), /frame-ancestors 'none'/);
+    assert.equal(htmlRes.headers["x-frame-options"], "DENY");
     assert.equal(htmlRes.headers["x-content-type-options"], "nosniff");
     assert.equal(htmlRes.headers["referrer-policy"], "no-referrer");
     assert.equal(htmlRes.headers["link"], `<${SOURCE_URL}>; rel="source"`);
@@ -337,6 +339,7 @@ describe("07/dashboard-ui FORK-9 static EN/VI micro-UI, root-jailed guides, and 
       assert.equal(gEn.status, 200);
       assert.equal(gVi.status, 200);
       assert.equal(gEn.headers["content-security-policy"], DASHBOARD_CSP);
+      assert.equal(gEn.headers["x-frame-options"], "DENY");
       assert.equal(gEn.body.includes("/dashboard"), true);
       assert.equal(gEn.body.includes("/source"), true);
       assert.equal(gEn.body.includes("<script"), false);
@@ -488,5 +491,16 @@ describe("07/dashboard-ui FORK-9 static EN/VI micro-UI, root-jailed guides, and 
       payload: { ok: true },
       emittedAtMs: Date.now()
     });
+  });
+
+  it("rejects non-http(s) or malformed sourceUrl values with ValidationError", () => {
+    assert.throws(
+      () => createDashboardUi({ enabled: true, sourceUrl: "javascript:alert(1)" }),
+      ValidationError
+    );
+    assert.throws(
+      () => createDashboardUi({ enabled: true, sourceUrl: "not-a-valid-url" }),
+      ValidationError
+    );
   });
 });

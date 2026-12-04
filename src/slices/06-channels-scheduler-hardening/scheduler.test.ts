@@ -356,4 +356,44 @@ describe("06/scheduler CronScheduler", () => {
     // Idle WAL checkpoint succeeds because no task is stranded in RUNNING.
     assert.equal(await scheduler.runJobNow("wal_checkpoint"), "OK");
   });
+
+  it("drains in-flight scheduled jobs on drain() and bounds slow jobs by timeoutMs", async () => {
+    const { dbPath, stateDir, evidenceDir, cgroupEventsPath, clock, session } = setupTestEnv();
+
+    let releaseProbe!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    let probeDone = false;
+
+    const scheduler = createCronScheduler({
+      session,
+      stateDir,
+      walWatchdog: createWalWatchdog({ session, dbPath }),
+      evidenceStore: createEvidenceStore({ evidenceDir, clock }),
+      cgroupTelemetry: createCgroupTelemetry({ stateDir, cgroupEventsPath, session, clock }),
+      quotaPool: createQuotaPoolService({ session, clock }),
+      outbox: createOutboxDispatcher({ session, clock }),
+      hostOps: createHealthyHostOps(),
+      httpHealthProbe: async () => {
+        await gate;
+        probeDone = true;
+        return { ok: true, statusCode: 200, url: "http://127.0.0.1:8443/health" };
+      },
+      clock
+    });
+    schedulers.push(scheduler);
+    scheduler.start();
+
+    const runningJob = scheduler.runJobNow("health_probe");
+    const boundedDrain = scheduler.drain(25);
+    await boundedDrain;
+    assert.equal(scheduler.isRunning(), false);
+    assert.equal(probeDone, false);
+
+    releaseProbe();
+    await runningJob;
+    await scheduler.drain(500);
+    assert.equal(probeDone, true);
+  });
 });

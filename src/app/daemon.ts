@@ -5,10 +5,14 @@ import { fileURLToPath } from "node:url";
 import yaml from "yaml";
 import { z } from "zod/v4";
 import {
+  AgentTier,
   ConfigError,
   ConflictError,
   OutboxEffectKind,
+  SecurityError,
   SystemClock,
+  TaskKind,
+  TaskStatus,
   ValidationError,
   createRedactingLogger,
   createSafeEgressClient,
@@ -88,6 +92,7 @@ import {
 } from "../slices/03-governance-and-memory/index.ts";
 import {
   AuditorVerdictSchema,
+  CouncilRoundSchema,
   EscalateTurnInputSchema,
   createAntigravityDispatchTool,
   createAuditorService,
@@ -106,6 +111,7 @@ import {
   type LlmClient,
   type RouteIngressResult,
   type RunTurnInput,
+  type RunTurnResult,
   type ToolRegistry,
   type TurnRunner
 } from "../slices/04-llm-gateway-and-council/index.ts";
@@ -289,6 +295,7 @@ export interface NarinDaemon {
   readonly initialMemoryReconcile: ReconcileMemoryResult;
   handleCommand(command: InboundChannelCommand): Promise<string>;
   drainOutboxNotices(): Promise<number>;
+  drainQueuedTasks(targetTaskId?: string): Promise<number>;
   reload(): Promise<DaemonReloadResult>;
   stop(signalName?: string): Promise<ShutdownResult>;
 }
@@ -610,6 +617,48 @@ function ensureRuntimeDirectories(config: NarinConfig): void {
   fs.mkdirSync(config.repoDir, { recursive: true });
 }
 
+export function assertLinuxNonDumpable(options: {
+  readonly platform?: NodeJS.Platform;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly readProcStatus?: () => string;
+  readonly logger?: Logger;
+} = {}): void {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "linux") {
+    return;
+  }
+  const env = options.env ?? process.env;
+  const requireNonDumpable = env["NARIN_REQUIRE_NONDUMPABLE"] === "1";
+  let statusText = "";
+  try {
+    statusText = options.readProcStatus ? options.readProcStatus() : fs.readFileSync("/proc/self/status", "utf8");
+  } catch (err) {
+    if (requireNonDumpable) {
+      throw new SecurityError(
+        `PR_SET_DUMPABLE=0 verification failed: unable to read /proc/self/status (${err instanceof Error ? err.message : String(err)})`,
+        { code: "PROCESS_DUMPABLE", cause: err }
+      );
+    }
+    options.logger?.warn("Unable to inspect /proc/self/status for Dumpable flag", {
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return;
+  }
+  const match = /^Dumpable:\s*(\d+)/m.exec(statusText);
+  const dumpable = match?.[1] ?? "unknown";
+  if (dumpable !== "0") {
+    if (requireNonDumpable) {
+      throw new SecurityError(
+        `PR_SET_DUMPABLE=0 is required in production (Dumpable=${dumpable}); preload libnarin_nondumpable.so`,
+        { code: "PROCESS_DUMPABLE" }
+      );
+    }
+    options.logger?.warn("Process is dumpable on Linux; child processes may inspect /proc/$PPID/environ", {
+      dumpable
+    });
+  }
+}
+
 /**
  * Boots the full Slice 01-06 Narin daemon with strict Boot Crash Recovery Gate ordering,
  * late-bound WorkerBridgePort, optional Slice 07 loader hooks, SIGHUP reload, and CLEAN_SHUTDOWN.
@@ -618,6 +667,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
   const env = options.env ?? process.env;
   const clock = options.clock ?? new SystemClock();
   const logger = options.logger ?? createRedactingLogger({ component: "daemon", clock });
+  assertLinuxNonDumpable({ env, logger });
   const appVersion = options.appVersion ?? DEFAULT_APP_VERSION;
   const gitCommit = options.gitCommit ?? env["NARIN_BUILD_COMMIT"] ?? "unknown";
   const defaultProjectId = options.defaultProjectId ?? "default";
@@ -729,7 +779,19 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       logger
     });
     const memorySearch = createMemorySearch({ session });
-    const docReader = createDocReader({ repoRoot: config.repoDir });
+    const docReader = createDocReader({
+      repoRoot: config.repoDir,
+      isMemoryPathTainted: (canonicalPath) => {
+        const barePath = canonicalPath.startsWith("/") ? canonicalPath.slice(1) : canonicalPath;
+        const row = session.withReadTx(
+          (tx) =>
+            tx
+              .prepare("SELECT tainted FROM memory_files WHERE path IN (?, ?) LIMIT 1")
+              .get(canonicalPath, barePath) as { readonly tainted?: unknown } | undefined
+        );
+        return row?.tainted === 1;
+      }
+    });
 
     // Slice 06 HostOpsShimPort (constructed early so optional packs can share it)
     const hostOps: HostOpsShimPort =
@@ -745,9 +807,11 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
         logger
       });
 
-    // Scrub CREDENTIALS_DIRECTORY from process.env once OpsShimClient has cached ops_ipc_token in RAM.
+    // Scrub CREDENTIALS_DIRECTORY and token FD env vars once OpsShimClient has cached ops_ipc_token in RAM.
     if (options.env === undefined) {
       delete process.env["CREDENTIALS_DIRECTORY"];
+      delete process.env["NARIN_OPS_TOKEN_FD"];
+      delete process.env["NARIN_REQUIRE_NONDUMPABLE"];
     }
 
     // Slice 04: LLM Gateway, ToolRegistry, Router, Council, Auditor, TurnRunner
@@ -867,39 +931,88 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
         maxPerDay: config.packs.github.bot_account.max_external_prs_per_day
       }
     });
+    const hasMediumApiKey = Boolean(env[config.llm.tiers.medium.secretRef]?.trim());
+    const effectiveCouncilRunSpeakerRound: CouncilSpeakerRoundFn | undefined =
+      options.councilRunSpeakerRound ??
+      (options.llmTransport === undefined && hasMediumApiKey
+        ? async (roundInput) => {
+            const out = await llmClient.completeTurn(
+              {
+                request: {
+                  tier: "medium",
+                  system_prompt:
+                    "You are a Narin Council Arbiter speaker. Return ONLY valid JSON matching { claims: [{ claim_id: string, target_path: string, action: 'keep' | 'modify' | 'reject' | 'escalate', principle_ref: string, risk_level: 'low' | 'medium' | 'high' | 'critical', evidence_paths: string[] }], resolution: 'PENDING' | 'RESOLVED' | 'WARN_DEGRADED' | 'VETO_BLOCKING' } with no extra keys. Round 2 must emit a non-PENDING resolution.",
+                  user_prompt: JSON.stringify({
+                    taskId: roundInput.taskId,
+                    execId: roundInput.execId,
+                    attempt: roundInput.attempt,
+                    round: roundInput.round,
+                    speakerRole: roundInput.speakerRole,
+                    remainingConflictBudgetTokens: roundInput.remainingConflictBudgetTokens,
+                    conflictSummary: roundInput.conflictSummary ?? null,
+                    priorRounds: roundInput.priorRounds
+                  }),
+                  tools: [],
+                  max_tokens: Math.min(1024, Math.max(256, roundInput.remainingConflictBudgetTokens)),
+                  response_schema: CouncilRoundSchema,
+                  privacy_tier: "zdr_strict",
+                  tainted_context: true,
+                  idempotency_key: `council:${roundInput.taskId}:${roundInput.attempt}:${roundInput.round}:${roundInput.speakerRole}`
+                },
+                nowMs: clock.nowMs()
+              },
+              roundInput.signal
+            );
+            const parsed = CouncilRoundSchema.safeParse(out.parsed_json);
+            if (!parsed.success) {
+              throw new ValidationError(`Invalid default council speaker round: ${parsed.error.message}`);
+            }
+            const totalTokens =
+              out.input_tokens !== null && out.output_tokens !== null
+                ? out.input_tokens + out.output_tokens
+                : out.chargedTokens;
+            return {
+              payload: parsed.data,
+              tokensUsed: Math.max(1, totalTokens)
+            };
+          }
+        : undefined);
     const councilArbiter = createCouncilArbiter({
       session,
       clock,
       logger,
       precedentGovernance,
-      ...(options.councilRunSpeakerRound ? { runSpeakerRound: options.councilRunSpeakerRound } : {})
+      ...(effectiveCouncilRunSpeakerRound ? { runSpeakerRound: effectiveCouncilRunSpeakerRound } : {})
     });
-    const hasMediumApiKey = Boolean(env[config.llm.tiers.medium.secretRef]?.trim());
     const effectiveAuditorEvaluate: AuditorEvaluatorFn | undefined =
       options.auditorEvaluate ??
       (options.llmTransport === undefined && hasMediumApiKey
         ? async (ctx) => {
-            const out = await llmClient.completeTurn({
-              request: {
-                tier: "medium",
-                system_prompt:
-                  "You are Narin Exception-Only Auditor. Return JSON matching { severity: 'NONE' | 'WARN_DEGRADED' | 'VETO_BLOCKING', reason: string, conflict_detected: boolean, veto_scope?: string }.",
-                user_prompt: JSON.stringify({
-                  taskId: ctx.taskId,
-                  execId: ctx.execId,
-                  taskKind: ctx.taskKind,
-                  conflictDetected: ctx.conflictDetected,
-                  summary: ctx.summary
-                }),
-                tools: [],
-                max_tokens: 512,
-                response_schema: AuditorVerdictSchema,
-                privacy_tier: config.llm.privacyPolicy?.defaultPrivacyTier ?? "zdr_strict",
-                tainted_context: true,
-                idempotency_key: `auditor:${ctx.execId}`
+            const out = await llmClient.completeTurn(
+              {
+                request: {
+                  tier: "medium",
+                  system_prompt:
+                    "You are Narin Exception-Only Auditor. Return ONLY valid JSON matching { severity: 'NONE' | 'WARN_DEGRADED' | 'VETO_BLOCKING', reason: string, conflict_detected: boolean, evidence_paths?: string[] } with no extra keys.",
+                  user_prompt: JSON.stringify({
+                    taskId: ctx.taskId,
+                    execId: ctx.execId,
+                    taskKind: ctx.taskKind,
+                    conflictDetected: ctx.conflictDetected,
+                    taintedContext: ctx.taintedContext ?? false,
+                    summary: ctx.summary
+                  }),
+                  tools: [],
+                  max_tokens: 512,
+                  response_schema: AuditorVerdictSchema,
+                  privacy_tier: "zdr_strict",
+                  tainted_context: true,
+                  idempotency_key: `auditor:${ctx.execId}`
+                },
+                nowMs: clock.nowMs()
               },
-              nowMs: clock.nowMs()
-            });
+              ctx.signal
+            );
             const parsed = AuditorVerdictSchema.safeParse(out.parsed_json);
             if (!parsed.success) {
               throw new ValidationError(`Invalid default auditor verdict: ${parsed.error.message}`);
@@ -920,8 +1033,9 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       evidenceStore,
       outboxDispatcher,
       workerBridge: lateBridge.port,
-      councilArbiter,
-      ...(options.councilRunSpeakerRound ? { councilRunSpeakerRound: options.councilRunSpeakerRound } : {}),
+      ...(effectiveCouncilRunSpeakerRound
+        ? { councilArbiter, councilRunSpeakerRound: effectiveCouncilRunSpeakerRound }
+        : {}),
       ...(effectiveAuditorEvaluate ? { auditorService, auditorEvaluate: effectiveAuditorEvaluate } : {}),
       executionSlotLock,
       clock,
@@ -1141,6 +1255,9 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       evidenceStore,
       cgroupTelemetry,
       quotaPool,
+      onQuotaTaskWoken: async (taskId) => {
+        await drainQueuedTasks(taskId);
+      },
       outbox: outboxDispatcher,
       hostOps,
       ...(effectiveAuditorEvaluate ? { auditorService, auditorEvaluate: effectiveAuditorEvaluate } : {}),
@@ -1190,7 +1307,9 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       run: () => cronScheduler.stop()
     });
 
-    const dispatchPendingApprovedActions = async (outboxIdFilter?: string): Promise<number> => {
+    const dispatchPendingApprovedActions = async (
+      outboxIdFilter?: string
+    ): Promise<{ readonly count: number; readonly outcomes: readonly string[] }> => {
       const enabledKinds: string[] = [];
       if (config.packs.github.enabled) {
         enabledKinds.push(OutboxEffectKind.GITHUB_EXTERNAL_PR);
@@ -1199,7 +1318,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
         enabledKinds.push(OutboxEffectKind.NARIN_OPS_ACTION);
       }
       if (enabledKinds.length === 0) {
-        return 0;
+        return { count: 0, outcomes: [] };
       }
 
       const rawRows = session.withReadTx((tx) => {
@@ -1234,11 +1353,12 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
         .filter((r) => r.success)
         .map((r) => r.data);
       if (candidates.length === 0) {
-        return 0;
+        return { count: 0, outcomes: [] };
       }
 
       const slice07 = await import("../slices/07-optional-packs-setup-ui/index.ts");
       let dispatchedCount = 0;
+      const outcomes: string[] = [];
 
       for (const row of candidates) {
         try {
@@ -1263,9 +1383,10 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
               }
             );
             dispatchedCount += 1;
+            outcomes.push(`${row.outbox_id} (github_external_pr): DISPATCHED`);
           } else if (row.effect_kind === OutboxEffectKind.NARIN_OPS_ACTION && config.packs.ops_deploy.enabled) {
             const { promoteProdWithAutoRollback } = await slice07.loadOpsDeployPackModule();
-            await promoteProdWithAutoRollback(
+            const promoteRes = await promoteProdWithAutoRollback(
               session,
               hostOps,
               {
@@ -1279,21 +1400,204 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
               config.packs.ops_deploy.healthProbeSeconds * 1000
             );
             dispatchedCount += 1;
+            outcomes.push(`${row.outbox_id} (deploy): ${promoteRes.outcome}`);
           }
         } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          outcomes.push(`${row.outbox_id} (${row.effect_kind}): FAILED (${message})`);
           logger.warn("Deterministic approved outbox dispatch failed", {
             outboxId: row.outbox_id,
             effectKind: row.effect_kind,
-            error: err instanceof Error ? err.message : String(err)
+            error: message
           });
         }
       }
 
-      return dispatchedCount;
+      return { count: dispatchedCount, outcomes };
+    };
+
+    const hasAnyLlmExecutionPath =
+      options.llmTransport !== undefined ||
+      Boolean(env[config.llm.tiers.fast.secretRef]?.trim()) ||
+      Boolean(env[config.llm.tiers.medium.secretRef]?.trim()) ||
+      Boolean(env[config.llm.tiers.heavy.secretRef]?.trim());
+
+    let shuttingDown = false;
+    let activeQueueDrain: Promise<number> | null = null;
+
+    const runTaskWithEscalation = async (initialInput: RunTurnInput): Promise<RunTurnResult> => {
+      let currentInput = initialInput;
+      let turnResult = await turnRunner.runTurn(currentInput);
+      emitDashboardTelemetry("task_state", {
+        event: "turn_completed",
+        task_id: turnResult.taskId,
+        exec_id: turnResult.execId,
+        status: turnResult.status,
+        tier: turnResult.tier
+      });
+
+      let continuations = 0;
+      const maxContinuations = Math.max(1, config.maxLlmTurnsPerTask);
+      while (
+        !shuttingDown &&
+        turnResult.escalated === true &&
+        turnResult.status === TaskStatus.RUNNING &&
+        continuations < maxContinuations
+      ) {
+        continuations += 1;
+        currentInput = {
+          ...currentInput,
+          tier: turnResult.tier
+        };
+        turnResult = await turnRunner.runTurn(currentInput);
+        emitDashboardTelemetry("task_state", {
+          event: "turn_completed",
+          task_id: turnResult.taskId,
+          exec_id: turnResult.execId,
+          status: turnResult.status,
+          tier: turnResult.tier
+        });
+      }
+      return turnResult;
+    };
+
+    const extractQueuedPrompt = (task: {
+      readonly task_id: string;
+      readonly task_kind: string;
+      readonly status_reason: string | null;
+      readonly payload_json: string;
+    }): string => {
+      try {
+        const parsed: unknown = JSON.parse(task.payload_json);
+        if (parsed !== null && typeof parsed === "object") {
+          const rec = parsed as Record<string, unknown>;
+          if (typeof rec["rawText"] === "string" && rec["rawText"].trim().length > 0) {
+            return rec["rawText"].trim();
+          }
+          if (typeof rec["prompt"] === "string" && rec["prompt"].trim().length > 0) {
+            return rec["prompt"].trim();
+          }
+        }
+      } catch {
+        // Fallback below when payload_json is empty or non-JSON.
+      }
+      return `Execute queued task ${task.task_id} (${task.status_reason ?? task.task_kind})`;
+    };
+
+    const drainQueuedTasksInternal = async (targetTaskId?: string): Promise<number> => {
+      if (shuttingDown || !hasAnyLlmExecutionPath) {
+        return 0;
+      }
+
+      let processed = 0;
+      const maxTasksPerDrain = targetTaskId ? 1 : 8;
+      for (let i = 0; i < maxTasksPerDrain && !shuttingDown; i += 1) {
+        const nextTask = session.withReadTx((tx) => {
+          if (targetTaskId) {
+            const candidate = repositories.tasks.getById(targetTaskId, tx);
+            return candidate && candidate.status === TaskStatus.QUEUED ? candidate : undefined;
+          }
+          const row = tx
+            .prepare(
+              `SELECT task_id
+               FROM tasks
+               WHERE status = 'QUEUED'
+               ORDER BY priority ASC, created_at ASC
+               LIMIT 1`
+            )
+            .get() as { readonly task_id?: unknown } | undefined;
+          if (!row || typeof row.task_id !== "string") {
+            return undefined;
+          }
+          return repositories.tasks.getById(row.task_id, tx);
+        });
+
+        if (!nextTask) {
+          break;
+        }
+
+        const resolvedAgentId =
+          nextTask.agent_id ?? options.defaultAgentId ?? resolveDefaultActiveAgentId(configSync);
+        const targetTier =
+          (nextTask.escalation_count > 0 ||
+            nextTask.task_kind === TaskKind.AUDIT_RECOVERY ||
+            nextTask.task_kind === TaskKind.PROBE_ANOMALY) &&
+          nextTask.requested_tier === AgentTier.FAST
+            ? AgentTier.MEDIUM
+            : nextTask.requested_tier;
+        const userPrompt = extractQueuedPrompt(nextTask);
+
+        try {
+          await runTaskWithEscalation({
+            taskId: nextTask.task_id,
+            ...(resolvedAgentId !== undefined ? { agentId: resolvedAgentId } : {}),
+            tier: targetTier,
+            userPrompt,
+            sourceChannel: nextTask.source_channel
+          });
+          processed += 1;
+        } catch (err) {
+          logger.error("Queued task execution failed", {
+            taskId: nextTask.task_id,
+            statusReason: nextTask.status_reason,
+            error: err instanceof Error ? err.message : String(err)
+          });
+          // Ensure a woken task that failed before TurnRunner transitioned it does not remain stuck in QUEUED.
+          const current = repositories.tasks.getById(nextTask.task_id);
+          if (current && current.status === TaskStatus.QUEUED) {
+            try {
+              session.withWriteTx((wtx) => {
+                repositories.tasks.transitionStatus(
+                  {
+                    task_id: nextTask.task_id,
+                    status: TaskStatus.FAILED,
+                    status_reason: isNarinError(err) ? err.code : "QUEUED_DISPATCH_ERROR",
+                    updated_at: clock.nowMs()
+                  },
+                  wtx
+                );
+              });
+            } catch {
+              // Ignore secondary transition failure during error recovery.
+            }
+          }
+        }
+
+        if (targetTaskId) {
+          break;
+        }
+      }
+      return processed;
+    };
+
+    const drainQueuedTasks = async (targetTaskId?: string): Promise<number> => {
+      if (shuttingDown || !hasAnyLlmExecutionPath) {
+        return 0;
+      }
+      const prev = activeQueueDrain;
+      const runPromise = (async () => {
+        if (prev) {
+          try {
+            await prev;
+          } catch {
+            // Prior drain failure already logged.
+          }
+        }
+        return drainQueuedTasksInternal(targetTaskId);
+      })();
+      activeQueueDrain = runPromise;
+      try {
+        return await runPromise;
+      } finally {
+        if (activeQueueDrain === runPromise) {
+          activeQueueDrain = null;
+        }
+      }
     };
 
     // Wire inbound commands from DiscordAdapter and HttpApiServer -> HybridRouter + TurnRunner
-    const handleCommand = async (cmd: InboundChannelCommand): Promise<string> => {
+    const inFlightCommands = new Set<Promise<unknown>>();
+    const executeInboundCommand = async (cmd: InboundChannelCommand): Promise<string> => {
       const projectId = cmd.project_id ?? defaultProjectId;
       const nowMs = cmd.received_at_ms || clock.nowMs();
 
@@ -1349,8 +1653,15 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
               }
             }
           }
+          let approvalOutcomeSuffix = "";
           if (cmd.command === "approve" && "targetType" in routed.data && routed.data.targetType === "outbox") {
-            await dispatchPendingApprovedActions(routed.data.targetId);
+            const dispatched = await dispatchPendingApprovedActions(routed.data.targetId);
+            if (dispatched.outcomes.length > 0) {
+              approvalOutcomeSuffix = `\nDispatch outcomes: ${dispatched.outcomes.join("; ")}`;
+            }
+          }
+          if (cmd.command === "resume" && "taskId" in routed.data && typeof routed.data.taskId === "string") {
+            await drainQueuedTasks(routed.data.taskId);
           }
           if (cmd.command === "approve" || cmd.command === "cancel") {
             const targetId =
@@ -1370,7 +1681,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
               nowMs
             );
           }
-          return routed.summary;
+          return `${routed.summary}${approvalOutcomeSuffix}`;
         }
         return `Command /${cmd.command} routed with unexpected state "${routed.kind}"`;
       }
@@ -1399,7 +1710,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
           return `Loop breaker blocked (${routed.trippedScope}) for project "${routed.projectId}"`;
         case "enqueue_turn": {
           const overrideInput = options.resolveRunTurnInput ? options.resolveRunTurnInput(routed, cmd) : {};
-          const turnResult = await turnRunner.runTurn({
+          const turnResult = await runTaskWithEscalation({
             taskId: routed.task.task_id,
             ...(routed.agentId !== null ? { agentId: routed.agentId } : {}),
             tier: routed.requestedTier,
@@ -1412,19 +1723,21 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
             },
             ...overrideInput
           });
-          emitDashboardTelemetry("task_state", {
-            event: "turn_completed",
-            task_id: turnResult.taskId,
-            exec_id: turnResult.execId,
-            status: turnResult.status,
-            tier: turnResult.tier
-          });
           const detail = turnResult.llmResult?.raw_text || turnResult.reason || "";
           return detail.length > 0
             ? `Task ${turnResult.taskId} [${turnResult.status}]: ${detail}`
             : `Task ${turnResult.taskId} [${turnResult.status}]`;
         }
       }
+    };
+
+    const handleCommand = (cmd: InboundChannelCommand): Promise<string> => {
+      const p = executeInboundCommand(cmd);
+      inFlightCommands.add(p);
+      void p.finally(() => {
+        inFlightCommands.delete(p);
+      });
+      return p;
     };
 
     httpApi.onCommand(handleCommand);
@@ -1572,6 +1885,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       run: () => stopOutboxDrainTimer()
     });
 
+    let activeOutboxDrain: Promise<unknown> | null = null;
     const shutdownHandler = createShutdownController({
       session,
       childRunner,
@@ -1581,6 +1895,31 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       ...(options.drainGraceMs !== undefined ? { drainGraceMs: options.drainGraceMs } : {}),
       logger,
       onBeforeDrain: async () => {
+        shuttingDown = true;
+        await cronScheduler.drain(5_000);
+        const pendingWork: Promise<unknown>[] = [...inFlightCommands];
+        if (activeQueueDrain) {
+          pendingWork.push(activeQueueDrain);
+        }
+        if (activeOutboxDrain) {
+          pendingWork.push(activeOutboxDrain);
+        }
+        if (pendingWork.length > 0) {
+          let drainTimer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            await Promise.race([
+              Promise.allSettled(pendingWork),
+              new Promise<void>((resolve) => {
+                drainTimer = setTimeout(resolve, 5_000);
+                drainTimer.unref?.();
+              })
+            ]);
+          } finally {
+            if (drainTimer !== null) {
+              clearTimeout(drainTimer);
+            }
+          }
+        }
         await runTeardownSteps("shutdown");
       }
     });
@@ -1604,14 +1943,25 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
 
     await drainOutboxNotices();
     await dispatchPendingApprovedActions();
+    await drainQueuedTasks();
     outboxDrainTimer = setInterval(() => {
-      void drainOutboxNotices()
+      if (shuttingDown || activeOutboxDrain !== null) {
+        return;
+      }
+      const run = drainOutboxNotices()
         .then(() => dispatchPendingApprovedActions())
+        .then(() => drainQueuedTasks())
         .catch((err) => {
           logger.warn("Periodic outbox drain tick failed", {
             error: err instanceof Error ? err.message : String(err)
           });
+        })
+        .finally(() => {
+          if (activeOutboxDrain === run) {
+            activeOutboxDrain = null;
+          }
         });
+      activeOutboxDrain = run;
     }, 15_000);
     outboxDrainTimer.unref?.();
 
@@ -1677,6 +2027,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       initialMemoryReconcile,
       handleCommand,
       drainOutboxNotices,
+      drainQueuedTasks,
       reload,
       stop
     };
@@ -1720,6 +2071,20 @@ function isDirectExecution(): boolean {
 }
 
 if (isDirectExecution()) {
+  process.on("unhandledRejection", (reason) => {
+    const msg = isNarinError(reason)
+      ? `[${reason.code}] ${reason.message}`
+      : reason instanceof Error
+        ? reason.message
+        : String(reason);
+    process.stderr.write(`Fatal unhandledRejection in daemon: ${msg}\n`);
+    process.exitCode = 1;
+  });
+  process.on("uncaughtException", (err) => {
+    const msg = isNarinError(err) ? `[${err.code}] ${err.message}` : err.message;
+    process.stderr.write(`Fatal uncaughtException in daemon: ${msg}\n`);
+    process.exit(1);
+  });
   const parsedArgs = parseDaemonCliArgs(process.argv.slice(2));
   void startNarinDaemon({
     ...(parsedArgs.configPath !== undefined ? { configPath: parsedArgs.configPath } : {})

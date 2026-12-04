@@ -50,7 +50,7 @@ const PRECEDENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const PRECEDENT_APPROVE_RAW_RE = /^\/api\/precedents\/([^/]+)\/approve$/;
 const EPOCH_META_PREFIX = "bridge_session_epoch:";
 const URL_HTTP_HTTPS_SCHEMA = z.url({ protocol: /^https?$/ });
-const DEFAULT_CSP = "default-src 'self'; script-src 'self'; object-src 'none'";
+const DEFAULT_CSP = "default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'";
 
 export const HttpTasksQuerySchema = z.object({
   status: z
@@ -1124,6 +1124,15 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
   }
 
   function handleDashboardRoute(req: IncomingMessage, res: ServerResponse, pathname: string): void {
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'"
+    );
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Link", linkHeader);
+
     if (!dashboardEnabled) {
       writeJson(res, 404, { error: "Dashboard UI is disabled" });
       return;
@@ -1170,6 +1179,9 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
     if (!res.hasHeader("content-security-policy")) {
       res.setHeader("Content-Security-Policy", DEFAULT_CSP);
     }
+    if (!res.hasHeader("x-frame-options")) {
+      res.setHeader("X-Frame-Options", "DENY");
+    }
     if (!res.hasHeader("x-content-type-options")) {
       res.setHeader("X-Content-Type-Options", "nosniff");
     }
@@ -1189,6 +1201,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
   }
 
   async function requestListener(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    res.setHeader("Link", linkHeader);
     let url: URL;
     try {
       url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -1259,7 +1272,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
             options.logger?.error("Unhandled HTTP request error", {
               error: err instanceof Error ? err.message : String(err)
             });
-            writeJson(res, 500, { error: "Internal Server Error" });
+            writeJson(res, 500, { error: "Internal Server Error" }, { Link: linkHeader });
           });
         }
       )
@@ -1268,7 +1281,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
           options.logger?.error("Unhandled HTTP request error", {
             error: err instanceof Error ? err.message : String(err)
           });
-          writeJson(res, 500, { error: "Internal Server Error" });
+          writeJson(res, 500, { error: "Internal Server Error" }, { Link: linkHeader });
         });
       });
 

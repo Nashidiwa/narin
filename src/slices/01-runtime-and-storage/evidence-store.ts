@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  ConflictError,
   DiskSpaceError,
   EvidenceError,
   PathTraversalError,
@@ -233,6 +234,13 @@ export function createEvidenceStore(options: EvidenceStoreOptions): EvidenceStor
       const filePath = path.resolve(canonicalRoot, `${execId}.log`);
       if (!filePath.startsWith(canonicalRoot + path.sep)) {
         throw new PathTraversalError(`Evidence path "${filePath}" escapes "${canonicalRoot}"`);
+      }
+
+      if (activePaths.has(filePath)) {
+        throw new ConflictError(`Evidence file "${filePath}" is already open for writing`, {
+          code: "EVIDENCE_WRITER_CONFLICT",
+          details: { filePath }
+        });
       }
 
       const flags = fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0);

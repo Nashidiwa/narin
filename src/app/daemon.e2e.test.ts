@@ -12,6 +12,7 @@ import {
   AgentTier,
   ExecutionKind,
   ExecutionStatus,
+  SecurityError,
   SourceChannel,
   TaskKind,
   TaskStatus,
@@ -29,7 +30,7 @@ import {
   type DiscordCommandInteractionLike,
   type OceanicClientFactory
 } from "../slices/06-channels-scheduler-hardening/index.ts";
-import { startNarinDaemon, type NarinDaemon } from "./daemon.ts";
+import { assertLinuxNonDumpable, startNarinDaemon, type NarinDaemon } from "./daemon.ts";
 
 type FakeDiscordHarness = {
   readonly factory: OceanicClientFactory;
@@ -393,6 +394,7 @@ describe("app/daemon full E2E smoke suite", () => {
       listenSocketPath: socketPath,
       hostOps,
       llmTransport,
+      auditorEvaluate: () => ({ severity: "NONE", reason: "e2e clean", conflict_detected: false }),
       discordToken: "Bot fake-discord-token-e2e",
       discordClientFactory: discordHarness.factory,
       cgroupEventsPath,
@@ -401,7 +403,7 @@ describe("app/daemon full E2E smoke suite", () => {
       drainGraceMs: 1_000,
       defaultProjectId: "proj-e2e",
       defaultAgentId: "worker-e2e",
-      loadOptionalPacks: () => {
+      loadOptionalPacks: ({ evidenceStore }) => {
         const probePack: ToolPackPort = {
           packId: "ops_deploy",
           tools: () => [
@@ -414,7 +416,7 @@ describe("app/daemon full E2E smoke suite", () => {
               allowedWhenTainted: true,
               async execute(ctx, rawInput) {
                 const input = rawInput as { readonly message: string };
-                const writer = daemon.evidenceStore.openWriter(ctx.execId, "echo e2e-evidence");
+                const writer = evidenceStore.openWriter(ctx.execId, "echo e2e-evidence");
                 writer.write(`${input.message}\n`);
                 writer.finalize(0);
                 return { evidence_path: writer.filePath };
@@ -502,8 +504,10 @@ describe("app/daemon full E2E smoke suite", () => {
     assert.equal(listenerSocketNotOpenDuringBootGate, true);
     assert.equal(daemon.cronScheduler.isRunning(), true);
     assert.equal(daemon.discordAdapter.isConnected(), true);
+    assert.equal(daemon.repositories.tasks.getById("audit_exec-boot-local")?.status, TaskStatus.COMPLETED);
 
     // 2. Verify Tier-0 /status (0 LLM tokens) via HTTP API & Discord slash command.
+    const callsBeforeStatus = llmCalls.length;
     const statusRes = await httpSocketRequest(socketPath, "POST", "/api/commands", {
       headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
       body: JSON.stringify({ command: "status", args: [] })
@@ -525,9 +529,10 @@ describe("app/daemon full E2E smoke suite", () => {
     });
     assert.equal(discordReplies.length, 1);
     assert.match(discordReplies[0]!, /total=/);
-    assert.equal(llmCalls.length, 0);
+    assert.equal(llmCalls.length, callsBeforeStatus);
 
     // 3. Verify single-turn LLM + 512-byte Evidence Gate -> COMPLETED.
+    const callsBeforeRun = llmCalls.length;
     const runRes = await httpSocketRequest(socketPath, "POST", "/api/commands", {
       headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
       body: JSON.stringify({
@@ -539,7 +544,7 @@ describe("app/daemon full E2E smoke suite", () => {
     assert.equal(runRes.status, 200);
     const runBody = JSON.parse(runRes.body) as { readonly ok: boolean; readonly summary: string };
     assert.equal(runBody.ok, true);
-    assert.equal(llmCalls.length, 1);
+    assert.equal(llmCalls.length, callsBeforeRun + 1);
     assert.match(runBody.summary, /\[COMPLETED\]/);
 
     const completedExec = daemon.session.withReadTx((tx) =>
@@ -562,9 +567,9 @@ describe("app/daemon full E2E smoke suite", () => {
     assert.equal(verifiedHeader.exitCode, 0);
     assert.ok(verifiedHeader.byteSize > 512);
 
-    // 4. Verify SLEEPING_QUOTA LIMIT 1 wakeup tick.
+    // 4. Verify SLEEPING_QUOTA LIMIT 1 wakeup tick dispatches woken task to COMPLETED and unlocks next task.
     await daemon.cronScheduler.runJobNow("quota_wakeup_tick");
-    const sleepRows = daemon.session.withReadTx((tx) =>
+    const sleepRowsAfterTick1 = daemon.session.withReadTx((tx) =>
       tx
         .prepare("SELECT task_id, status, status_reason, quota_retry_count FROM tasks WHERE task_id IN ('task-sleep-1', 'task-sleep-2') ORDER BY task_id ASC")
         .all()
@@ -575,12 +580,24 @@ describe("app/daemon full E2E smoke suite", () => {
       readonly quota_retry_count: number;
     }>;
 
-    assert.equal(sleepRows[0]?.task_id, "task-sleep-1");
-    assert.equal(sleepRows[0]?.status, TaskStatus.QUEUED);
-    assert.equal(sleepRows[0]?.status_reason, "QUOTA_SINGLE_SLOT_WAKEUP");
-    assert.equal(sleepRows[0]?.quota_retry_count, 1);
-    assert.equal(sleepRows[1]?.task_id, "task-sleep-2");
-    assert.equal(sleepRows[1]?.status, TaskStatus.SLEEPING_QUOTA);
+    assert.equal(sleepRowsAfterTick1[0]?.task_id, "task-sleep-1");
+    assert.equal(sleepRowsAfterTick1[0]?.status, TaskStatus.COMPLETED);
+    assert.equal(sleepRowsAfterTick1[0]?.quota_retry_count, 1);
+    assert.equal(sleepRowsAfterTick1[1]?.task_id, "task-sleep-2");
+    assert.equal(sleepRowsAfterTick1[1]?.status, TaskStatus.SLEEPING_QUOTA);
+
+    await daemon.cronScheduler.runJobNow("quota_wakeup_tick");
+    const sleepRowsAfterTick2 = daemon.session.withReadTx((tx) =>
+      tx
+        .prepare("SELECT task_id, status, quota_retry_count FROM tasks WHERE task_id IN ('task-sleep-1', 'task-sleep-2') ORDER BY task_id ASC")
+        .all()
+    ) as Array<{
+      readonly task_id: string;
+      readonly status: string;
+      readonly quota_retry_count: number;
+    }>;
+    assert.equal(sleepRowsAfterTick2[1]?.status, TaskStatus.COMPLETED);
+    assert.equal(sleepRowsAfterTick2[1]?.quota_retry_count, 1);
 
     // 5. Verify reconcile_deadline_ms expiry -> QUARANTINED_MANUAL.
     clock.advanceBy(20_000);
@@ -1233,8 +1250,8 @@ describe("app/daemon full E2E smoke suite", () => {
       { jobId: "job-remote-99", execId: "exec-rem-cancel", reason: "CANCELLED_BY_OPERATOR" }
     ]);
 
-    // 4. /approve deploy <id> deterministically executes promoteProd without LLM re-entry
-    await daemon.handleCommand({
+    // 4. /approve deploy <id> deterministically executes promoteProd without LLM re-entry and reports outcome
+    const approveReply = await daemon.handleCommand({
       channel: "cli",
       sender_id: "admin-1",
       command: "approve",
@@ -1242,6 +1259,7 @@ describe("app/daemon full E2E smoke suite", () => {
       project_id: "proj-rem",
       received_at_ms: clock.nowMs()
     });
+    assert.match(approveReply, /Dispatch outcomes: ob-deploy-e2e \(deploy\): PROMOTED/);
     assert.deepEqual(promotedCalls, [{ appId: "demo-app", sha: validSha }]);
     assert.equal(daemon.outboxDispatcher.getById("ob-deploy-e2e")?.status, "ACKED");
     assert.equal(daemon.repositories.tasks.getById("task-deploy-1")?.status, TaskStatus.COMPLETED);
@@ -1343,6 +1361,185 @@ describe("app/daemon full E2E smoke suite", () => {
       telemetryEvents.some(
         (ev) => ev.type === "task_state" && ev.payload.event === "command_cancel" && ev.payload.target_id === "task-tel-cancel"
       )
+    );
+  });
+
+  it("executes /resume tasks and continues escalate_turn into medium tier end-to-end", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-daemon-queue-e2e-"));
+    tempDirs.push(tempDir);
+
+    const stateDir = path.join(tempDir, "state");
+    const repoDir = path.join(tempDir, "repo");
+    const evidenceDir = path.join(stateDir, "evidence");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(evidenceDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "agents"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "playbooks"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "memory", "external"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "principles.md"), "# Principles\n\n## Core Rules\n\n- Keep safe.\n", "utf8");
+    fs.writeFileSync(
+      path.join(repoDir, "agents", "liaison-fast.md"),
+      [
+        "---",
+        "id: liaison-fast",
+        "name: Liaison Fast",
+        "role: liaison",
+        "default_tier: fast",
+        "allowed_tools:",
+        "  - get_status",
+        "  - escalate_turn",
+        "triggers:",
+        "  - manual",
+        "enabled: true",
+        "version: 1",
+        "---",
+        "",
+        "Fast liaison agent.",
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+
+    const clock = new TestClock(1_700_000_500_000);
+    const tiersCalled: string[] = [];
+    const llmTransport: LlmTransportPort = {
+      async completeTurn(req) {
+        tiersCalled.push(req.tier);
+        if (req.tier === "fast" && req.user_prompt.includes("needs escalation")) {
+          return {
+            raw_text: "Escalating to medium",
+            parsed_json: null,
+            tool_calls: [
+              {
+                call_id: "call-esc-1",
+                name: "escalate_turn",
+                arguments: { target_tier: "medium", reason: "Requires medium analysis" }
+              }
+            ],
+            input_tokens: 12,
+            output_tokens: 8,
+            finish_reason: "tool_calls"
+          };
+        }
+        return {
+          raw_text: `Completed on ${req.tier}`,
+          parsed_json: null,
+          tool_calls: [],
+          input_tokens: 15,
+          output_tokens: 10,
+          finish_reason: "stop"
+        };
+      }
+    };
+
+    const daemon = await startNarinDaemon({
+      config: {
+        stateDir,
+        repoDir,
+        dbPath: path.join(stateDir, "state.db"),
+        evidenceDir,
+        http: { host: "127.0.0.1", port: 8443, tls: { enabled: false } },
+        mcp: {
+          inbound: { enabled: false },
+          sourceUrl: SOURCE_URL,
+          tokens: [
+            {
+              id: "admin-1",
+              tokenSha256: hashBearerTokenSha256(ADMIN_TOKEN),
+              scopes: ["operator_admin", "read_only"]
+            }
+          ]
+        },
+        bridge: { enabled: false },
+        channels: {
+          discord: { enabled: false },
+          http: { enabled: true },
+          cli: { enabled: false }
+        },
+        llm: {
+          tierHourlyTokenLimits: { fast: 50_000, medium: 100_000, heavy: 200_000 },
+          globalHourlyTokenLimit: 300_000,
+          tiers: {
+            fast: { provider: "openai", model: "gpt-4o-mini", secretRef: "OPENAI_API_KEY" },
+            medium: { provider: "openai", model: "gpt-4o", secretRef: "OPENAI_API_KEY" },
+            heavy: { provider: "anthropic", model: "claude-opus", secretRef: "ANTHROPIC_API_KEY" }
+          }
+        }
+      },
+      clock,
+      logger: createRedactingLogger({ minLevel: "error", clock, writeLine: () => {} }),
+      listenSocketPath: makeSocketPath(tempDir, "queue-e2e"),
+      hostOps: createHealthyHostOpsMock(),
+      llmTransport,
+      statfsFn: () => ({ bavail: 80, blocks: 100 }),
+      unrefTimers: true,
+      drainGraceMs: 250,
+      defaultProjectId: "proj-q",
+      defaultAgentId: "liaison-fast",
+      registerSignalHandlers: false
+    });
+    activeDaemons.push(daemon);
+
+    daemon.session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT INTO projects (
+           project_id, name, repo_path, default_branch, onboarding_confirmed, status, metadata_json, created_at, updated_at
+         ) VALUES ('proj-q', 'Queue Project', ?, 'main', 1, 'ACTIVE', '{}', ?, ?)`
+      ).run(repoDir, clock.nowMs(), clock.nowMs());
+    });
+
+    // 1. /run triggering escalate_turn continues immediately into medium tier and completes.
+    const escReply = await daemon.handleCommand({
+      channel: "cli",
+      sender_id: "admin-1",
+      command: "run",
+      args: ["needs", "escalation"],
+      project_id: "proj-q",
+      received_at_ms: clock.nowMs()
+    });
+    assert.match(escReply, /\[COMPLETED\]: Completed on medium/);
+    assert.deepEqual(tiersCalled, ["fast", "medium"]);
+
+    // 2. /resume dispatches the resumed task to COMPLETED instead of leaving it stranded in QUEUED.
+    daemon.repositories.tasks.create({
+      task_id: "task-resume-e2e",
+      project_id: "proj-q",
+      agent_id: "liaison-fast",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-resume-e2e",
+      requested_tier: AgentTier.FAST,
+      status: TaskStatus.FAILED,
+      payload_json: JSON.stringify({ rawText: "finish resumed task" }),
+      now_ms: clock.nowMs()
+    });
+    await daemon.handleCommand({
+      channel: "cli",
+      sender_id: "admin-1",
+      command: "resume",
+      args: ["task-resume-e2e"],
+      project_id: "proj-q",
+      received_at_ms: clock.nowMs()
+    });
+    assert.equal(daemon.repositories.tasks.getById("task-resume-e2e")?.status, TaskStatus.COMPLETED);
+  });
+
+  it("assertLinuxNonDumpable fails closed when Dumpable != 0 under NARIN_REQUIRE_NONDUMPABLE=1", () => {
+    assert.throws(
+      () =>
+        assertLinuxNonDumpable({
+          platform: "linux",
+          env: { NARIN_REQUIRE_NONDUMPABLE: "1" },
+          readProcStatus: () => "Name:\tnode\nDumpable:\t1\n"
+        }),
+      (err: unknown) => err instanceof SecurityError && err.code === "PROCESS_DUMPABLE"
+    );
+
+    assert.doesNotThrow(() =>
+      assertLinuxNonDumpable({
+        platform: "linux",
+        env: { NARIN_REQUIRE_NONDUMPABLE: "1" },
+        readProcStatus: () => "Name:\tnode\nDumpable:\t0\n"
+      })
     );
   });
 });

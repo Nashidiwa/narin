@@ -117,6 +117,8 @@ export type CouncilSpeakerRoundInput = {
   readonly priorRounds: readonly CouncilRecordedRound[];
   readonly remainingConflictBudgetTokens: number;
   readonly conflictSummary?: string;
+  readonly taintedContext?: boolean;
+  readonly signal?: AbortSignal;
 };
 
 export type CouncilSpeakerRoundFn = (
@@ -137,6 +139,8 @@ export type CouncilArbitrationInput = {
   readonly execId?: string | null;
   readonly attempt?: number;
   readonly conflictSummary?: string;
+  readonly taintedContext?: boolean;
+  readonly signal?: AbortSignal;
   readonly runSpeakerRound?: CouncilSpeakerRoundFn;
   readonly precedentProposal?: CouncilPrecedentProposal | null;
   readonly conflictTokenBudget?: number;
@@ -362,6 +366,11 @@ export function recordCouncilRound(
   return parsedRound.resolution;
 }
 
+function estimatePayloadTokens(payload: unknown): number {
+  const serialized = typeof payload === "string" ? payload : JSON.stringify(payload) ?? "";
+  return Math.max(1, Math.ceil(serialized.length / 4));
+}
+
 function unwrapSpeakerResult(rawResult: CouncilSpeakerRoundEnvelope | unknown): {
   readonly payload: unknown;
   readonly tokensUsed: number;
@@ -379,7 +388,7 @@ function unwrapSpeakerResult(rawResult: CouncilSpeakerRoundEnvelope | unknown): 
       readonly tokensUsed?: unknown;
       readonly precedentProposal?: unknown;
     };
-    let tokensUsed = 0;
+    let tokensUsed: number;
     if (envelope.tokensUsed !== undefined) {
       if (
         typeof envelope.tokensUsed !== "number" ||
@@ -389,6 +398,8 @@ function unwrapSpeakerResult(rawResult: CouncilSpeakerRoundEnvelope | unknown): 
         throw new ValidationError(`Invalid speaker tokensUsed: ${String(envelope.tokensUsed)}`);
       }
       tokensUsed = envelope.tokensUsed;
+    } else {
+      tokensUsed = estimatePayloadTokens(envelope.payload);
     }
     let precedentProposal: CouncilPrecedentProposal | null = null;
     if (envelope.precedentProposal !== undefined && envelope.precedentProposal !== null) {
@@ -412,7 +423,7 @@ function unwrapSpeakerResult(rawResult: CouncilSpeakerRoundEnvelope | unknown): 
 
   return {
     payload: rawResult,
-    tokensUsed: 0,
+    tokensUsed: estimatePayloadTokens(rawResult),
     precedentProposal: null
   };
 }
@@ -544,8 +555,27 @@ export function createCouncilArbiter(options: CouncilArbiterOptions): CouncilArb
         input.execId === undefined || input.execId === null
           ? null
           : validateNonEmptyId(input.execId, "execId");
-      const attempt = input.attempt ?? 1;
-      const attemptCheck = PositiveIntSchema.safeParse(attempt);
+      const requestedAttemptCheck = PositiveIntSchema.safeParse(input.attempt ?? 1);
+      if (!requestedAttemptCheck.success) {
+        throw new ValidationError(`Invalid attempt: ${requestedAttemptCheck.error.message}`);
+      }
+      const attemptInfo = session.withReadTx((tx) => {
+        const collision =
+          input.attempt !== undefined
+            ? tx
+                .prepare("SELECT 1 FROM council_debates WHERE task_id = ? AND attempt = ? LIMIT 1")
+                .get(taskId, requestedAttemptCheck.data)
+            : { exists: 1 };
+        const maxRow = tx
+          .prepare("SELECT COALESCE(MAX(attempt), 0) AS max_attempt FROM council_debates WHERE task_id = ?")
+          .get(taskId) as { max_attempt?: unknown } | undefined;
+        return { hasCollision: collision !== undefined, maxAttempt: Number(maxRow?.max_attempt ?? 0) };
+      });
+      const effectiveAttempt =
+        input.attempt === undefined || attemptInfo.hasCollision
+          ? attemptInfo.maxAttempt + 1
+          : requestedAttemptCheck.data;
+      const attemptCheck = PositiveIntSchema.safeParse(effectiveAttempt);
       if (!attemptCheck.success) {
         throw new ValidationError(`Invalid attempt: ${attemptCheck.error.message}`);
       }
@@ -597,7 +627,9 @@ export function createCouncilArbiter(options: CouncilArbiterOptions): CouncilArb
             speakerRole,
             priorRounds: [...rounds],
             remainingConflictBudgetTokens,
-            conflictSummary: input.conflictSummary
+            conflictSummary: input.conflictSummary,
+            taintedContext: input.taintedContext ?? false,
+            ...(input.signal !== undefined ? { signal: input.signal } : {})
           });
 
           const unwrapped = unwrapSpeakerResult(rawEnvelope);
@@ -649,14 +681,29 @@ export function createCouncilArbiter(options: CouncilArbiterOptions): CouncilArb
 
       const stagedPrecedents: PrecedentRecord[] = [];
       if (precedentGovernance && pendingPrecedents.length > 0) {
-        for (const proposal of pendingPrecedents) {
-          const staged = precedentGovernance.submitPrecedent({
-            rule_text: proposal.rule_text,
-            rationale: proposal.rationale,
-            source_task_id: taskId,
-            source_exec_id: execId ?? undefined
+        const dbTaintedRow = session.withReadTx(
+          (tx) =>
+            tx.prepare("SELECT tainted_context FROM tasks WHERE task_id = ?").get(taskId) as
+              | { readonly tainted_context?: unknown }
+              | undefined
+        );
+        const taskTainted = Boolean(input.taintedContext) || dbTaintedRow?.tainted_context === 1;
+        if (taskTainted) {
+          logger?.warn("Skipped staging proposed_precedents for tainted task", {
+            task_id: taskId,
+            exec_id: execId,
+            skipped_count: pendingPrecedents.length
           });
-          stagedPrecedents.push(staged);
+        } else {
+          for (const proposal of pendingPrecedents) {
+            const staged = precedentGovernance.submitPrecedent({
+              rule_text: proposal.rule_text,
+              rationale: proposal.rationale,
+              source_task_id: taskId,
+              source_exec_id: execId ?? undefined
+            });
+            stagedPrecedents.push(staged);
+          }
         }
       }
 

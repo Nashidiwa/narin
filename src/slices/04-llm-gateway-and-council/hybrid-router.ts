@@ -909,6 +909,7 @@ export function createHybridRouter(options: HybridRouterOptions): HybridRouter {
       const data = session.withWriteTx((tx) =>
         approveOutboxRowInTx(tx, outboxId, senderId, nowMs, {
           allowExternalPr: true,
+          requiredEffectKind: OutboxEffectKind.GITHUB_EXTERNAL_PR,
           shaPrefix,
           ackTainted,
           externalPrRateLimits

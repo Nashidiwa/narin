@@ -212,9 +212,20 @@ export function normalizeServiceUnitName(raw: string): string {
  * Checks whether a service or app identifier refers to narin or narin-ops self units.
  */
 export function isSelfProtectedUnit(raw: string): boolean {
-  const normalized = raw.endsWith(".service") || raw.endsWith(".socket") ? raw : `${raw}.service`;
-  const bare = raw.replace(/\.(?:service|socket)$/, "");
-  return SELF_PROTECTED_UNITS.has(raw) || SELF_PROTECTED_UNITS.has(normalized) || SELF_PROTECTED_UNITS.has(bare);
+  const trimmed = raw.trim().toLowerCase();
+  const normalized = trimmed.endsWith(".service") || trimmed.endsWith(".socket") ? trimmed : `${trimmed}.service`;
+  const bare = trimmed.replace(/\.(?:service|socket|timer|target|slice|path)$/, "");
+  return (
+    SELF_PROTECTED_UNITS.has(raw) ||
+    SELF_PROTECTED_UNITS.has(trimmed) ||
+    SELF_PROTECTED_UNITS.has(normalized) ||
+    SELF_PROTECTED_UNITS.has(bare) ||
+    bare === "narin" ||
+    bare.startsWith("narin-") ||
+    bare.startsWith("narin.") ||
+    bare.startsWith("narin_") ||
+    bare.startsWith("narin@")
+  );
 }
 
 /**
@@ -357,6 +368,28 @@ function resolveOpsIpcToken(options: OpsShimClientOptions): string {
   }
 
   const env = options.env ?? process.env;
+  const tokenFdRaw = env.NARIN_OPS_TOKEN_FD?.trim();
+  if (tokenFdRaw && /^\d+$/.test(tokenFdRaw)) {
+    const fd = Number.parseInt(tokenFdRaw, 10);
+    if (Number.isInteger(fd) && fd >= 3) {
+      let fdRead = "";
+      try {
+        fdRead = fs.readFileSync(fd, "utf8").trim();
+      } catch {
+        fdRead = "";
+      } finally {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // Ignore close error if FD was already closed by caller.
+        }
+      }
+      if (fdRead.length > 0) {
+        return fdRead;
+      }
+    }
+  }
+
   const candidateFiles: string[] = [];
   if (options.tokenFilePath) {
     candidateFiles.push(options.tokenFilePath);
