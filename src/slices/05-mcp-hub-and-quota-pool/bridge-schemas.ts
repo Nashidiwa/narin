@@ -118,9 +118,9 @@ export const JobResultPayloadSchema = z
     account_id: z.string().min(1),
     status: z.enum(["SUCCEEDED", "FAILED", "ABORTED"]),
     exit_code: z.int(),
-    command: z.string().min(1),
-    summary: z.string(),
-    diff_stat: z.string(),
+    command: z.string().min(1).max(1024),
+    summary: z.string().max(16_384),
+    diff_stat: z.string().max(16_384),
     evidence_chunk_utf8: z
       .string()
       .max(786_432)

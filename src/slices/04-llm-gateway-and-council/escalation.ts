@@ -140,7 +140,15 @@ export function handleEscalateTurn(
     }
 
     tx.prepare(
-      "UPDATE tasks SET escalation_count = escalation_count + 1, requested_tier = ?, status_reason = ?, updated_at = ? WHERE task_id = ?"
+      `UPDATE tasks
+       SET escalation_count = escalation_count + 1,
+           requested_tier = ?,
+           status_reason = CASE
+             WHEN status_reason IN ('QUOTA_SINGLE_SLOT_WAKEUP', 'QUOTA_ROTATE_NEXT_ACCOUNT') THEN status_reason
+             ELSE ?
+           END,
+           updated_at = ?
+       WHERE task_id = ?`
     ).run(validTargetTier, `escalate_turn:${validReason.slice(0, 120)}`, validNowMs, validTaskId);
 
     return {

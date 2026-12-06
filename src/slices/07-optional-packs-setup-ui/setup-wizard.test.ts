@@ -7,6 +7,7 @@ import { afterEach, describe, it } from "node:test";
 import yaml from "yaml";
 import {
   ConfigError,
+  DEFAULT_SOURCE_URL,
   NarinConfigSchema,
   SecurityError,
   ValidationError
@@ -268,6 +269,7 @@ describe("07-optional-packs-setup-ui setup-wizard", () => {
       managedApps: string[];
     };
     assert.ok(parsedAllowlist.readOnlyServices.includes("narin.service"));
+    assert.ok(parsedAllowlist.readOnlyServices.includes("demo-app.service"));
     assert.deepEqual(parsedAllowlist.managedApps, ["demo-app"]);
     assert.ok(stdoutLines.join("\n").includes("Host Ownership & systemd Enablement"));
   });
@@ -544,5 +546,88 @@ describe("07-optional-packs-setup-ui setup-wizard", () => {
         ]),
       ValidationError
     );
+  });
+
+  it("auto-populates ${app}.service in allowlistedServices/readOnlyServices, rejects .service in managedApps, and defaults sourceUrl to DEFAULT_SOURCE_URL", async () => {
+    const dir = makeTempDir();
+    const outDir = path.join(dir, "interactive-ops");
+    const answers = [
+      "127.0.0.1", // httpHost
+      "8443", // httpPort
+      "", // sourceUrl (uses defaultValue)
+      "/var/lib/narin", // stateDir
+      "gemini-2.5-flash", // fast model
+      "ANTHROPIC_API_KEY", // fast secretRef
+      "claude-sonnet-4-5", // medium model
+      "ANTHROPIC_API_KEY", // medium secretRef
+      "claude-opus-4-5", // heavy model
+      "ANTHROPIC_API_KEY", // heavy secretRef
+      "web-app,worker-app" // managedApps
+    ];
+    let idx = 0;
+    let seenDefaultSourceUrl: string | undefined;
+    let managedAppsValidator: ((val: string | undefined) => string | Error | undefined) | undefined;
+    const confirms = [false, false, false, false, true, false];
+    let cIdx = 0;
+    const selects = ["en", "anthropic", "anthropic", "anthropic"];
+    let sIdx = 0;
+
+    const adapter: SetupPromptAdapter = {
+      intro() {},
+      outro() {},
+      cancel() {},
+      note() {},
+      isCancel(v): v is symbol {
+        return typeof v === "symbol";
+      },
+      async text(opts) {
+        const currentIdx = idx++;
+        if (currentIdx === 2) {
+          seenDefaultSourceUrl = opts.defaultValue;
+        }
+        if (currentIdx === 10 && opts.validate) {
+          managedAppsValidator = opts.validate;
+        }
+        const val = answers[currentIdx] ?? opts.defaultValue ?? "";
+        return val.length > 0 ? val : (opts.defaultValue ?? "");
+      },
+      async password() {
+        return "";
+      },
+      async confirm() {
+        return confirms[cIdx++] ?? false;
+      },
+      async select<T extends string>(_opts: {
+        readonly message: string;
+        readonly options: readonly { readonly value: T; readonly label: string; readonly hint?: string }[];
+        readonly initialValue?: T;
+      }): Promise<T | symbol> {
+        return (selects[sIdx++] ?? "en") as T;
+      }
+    };
+
+    const outcome = await executeSetupWizard(["--out-dir", outDir], {
+      promptAdapter: adapter,
+      env: { ANTHROPIC_API_KEY: "sk-ant-api03-ok" }
+    });
+    assert.equal(outcome.status, "completed");
+    if (outcome.status === "completed") {
+      assert.equal(seenDefaultSourceUrl, DEFAULT_SOURCE_URL);
+      assert.equal(outcome.config.mcp.sourceUrl, DEFAULT_SOURCE_URL);
+      assert.deepEqual(outcome.config.hostOps.managedApps, ["web-app", "worker-app"]);
+      assert.ok(outcome.config.hostOps.allowlistedServices.includes("web-app.service"));
+      assert.ok(outcome.config.hostOps.allowlistedServices.includes("worker-app.service"));
+
+      const allowlistJson = JSON.parse(
+        fs.readFileSync(path.join(outcome.paths.deployOut, "narin-ops-allowlist.json"), "utf8")
+      ) as { readOnlyServices: string[] };
+      assert.ok(allowlistJson.readOnlyServices.includes("web-app.service"));
+      assert.ok(allowlistJson.readOnlyServices.includes("worker-app.service"));
+
+      assert.ok(managedAppsValidator);
+      assert.ok(managedAppsValidator!("bad.service") !== undefined);
+      assert.ok(managedAppsValidator!("narin-helper") !== undefined);
+      assert.equal(managedAppsValidator!("good-app"), undefined);
+    }
   });
 });

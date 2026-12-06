@@ -282,4 +282,36 @@ describe("04/escalation dual locks & max_llm_turns_per_task", () => {
       (err: unknown) => err instanceof ValidationError
     );
   });
+
+  it("preserves QUOTA_SINGLE_SLOT_WAKEUP and QUOTA_ROTATE_NEXT_ACCOUNT status_reason across escalation", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session } = setupDb(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    repos.projects.create({ project_id: "proj-1", name: "proj-1", now_ms: clock.nowMs() });
+    repos.tasks.create({
+      task_id: "task-woken-esc",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-woken-esc",
+      requested_tier: AgentTier.FAST,
+      status: TaskStatus.RUNNING,
+      status_reason: "QUOTA_SINGLE_SLOT_WAKEUP",
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+
+    const outcome = handleEscalateTurn(
+      session,
+      "task-woken-esc",
+      { already_escalated: false },
+      "medium",
+      "Needs deeper reasoning",
+      clock.nowMs() + 50
+    );
+    assert.equal(outcome.escalated, true);
+    assert.equal(repos.tasks.getById("task-woken-esc")?.status_reason, "QUOTA_SINGLE_SLOT_WAKEUP");
+  });
 });

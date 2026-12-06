@@ -603,4 +603,81 @@ describe("02/child-runner", () => {
     assert.equal(slotLock.isLocked(), false);
     assert.equal(failFinalizeRunner.activeCount(), 0);
   });
+
+  it("terminates long-running child before releasing slotLock when evidence write throws, and reaps pipe-inheriting grandchild on timeout", async () => {
+    const dir = makeTempDir();
+    const clock = new TestClock(1_700_000_000_000);
+    const slotLock = createExecutionSlotLock();
+    const pidFile = path.join(dir, "long-child.pid");
+
+    const failLongWriteRunner = createLocalChildRunner({
+      allowlist: [{ command: process.execPath, argPatterns: ["^-e$", ".*"], maxArgs: 2 }],
+      evidenceStore: {
+        evidenceDir: dir,
+        openWriter: (execId) => ({
+          execId,
+          filePath: path.join(dir, "w3.log"),
+          bodyBytesWritten: 0,
+          truncated: false,
+          write() {
+            throw Object.assign(new Error("ENOSPC: write failed"), { code: "ENOSPC" });
+          },
+          finalize() {
+            // noop
+          }
+        }),
+        verifyEvidenceHeader: () => {
+          throw new Error("unused");
+        },
+        reapExpired: () => 0
+      },
+      slotLock,
+      clock,
+      timeoutMs: 5_000,
+      killGraceMs: 60,
+      logger: createSilentLogger()
+    });
+
+    const childScript =
+      `const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));` +
+      `console.log('trigger-write');setInterval(()=>{},1000);`;
+    await assert.rejects(
+      () =>
+        failLongWriteRunner.run({
+          execId: "exec-enospc-kill",
+          command: process.execPath,
+          args: ["-e", childScript]
+        }),
+      /ENOSPC/
+    );
+    assert.equal(slotLock.isLocked(), false);
+    assert.equal(failLongWriteRunner.activeCount(), 0);
+    const killedPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    assert.throws(() => process.kill(killedPid, 0));
+
+    // Grandchild inheriting stdout pipe should not hang timeout/SIGKILL close or slotLock
+    const evidenceStore = createEvidenceStore({ evidenceDir: dir, clock });
+    const grandchildRunner = createLocalChildRunner({
+      allowlist: [{ command: process.execPath, argPatterns: ["^-e$", ".*"], maxArgs: 2 }],
+      evidenceStore,
+      slotLock,
+      clock,
+      timeoutMs: 120,
+      killGraceMs: 60,
+      logger: createSilentLogger()
+    });
+    const grandchildScript =
+      `const {spawn}=require('node:child_process');` +
+      `const c=spawn(process.execPath,['-e','setTimeout(()=>{},4000)'],{stdio:['ignore','inherit','inherit']});` +
+      `c.unref();setInterval(()=>{},1000);`;
+
+    const gcRes = await grandchildRunner.run({
+      execId: "exec-grandchild-timeout",
+      command: process.execPath,
+      args: ["-e", grandchildScript]
+    });
+    assert.equal(gcRes.timedOut, true);
+    assert.equal(slotLock.isLocked(), false);
+    assert.equal(grandchildRunner.activeCount(), 0);
+  });
 });

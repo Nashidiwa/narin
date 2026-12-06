@@ -1373,4 +1373,78 @@ describe("05/outbound-bridge WorkerBridgePort over /bridge/ws", () => {
     assert.equal(h.bridge.isWorkerConnected("worker-1"), true);
     await validClient.close();
   });
+
+  it("transitions prior pending/RUNNING deliveries to RECONCILING on superseded-epoch hello and prevents stale execStartedTimer from closing the new session", async () => {
+    const h = await setupHarness();
+    h.repos.accounts.upsert({
+      account_id: "acct-1",
+      label: "Primary",
+      provider: "antigravity",
+      profile_ref: "prof-1",
+      status: AccountStatus.READY,
+      priority: 1,
+      updated_at: h.clock.nowMs()
+    });
+
+    const w1 = await authenticateWorker(h.wsUrl, "Bearer valid-worker-token", "worker-1", 1, h.clock);
+
+    // Job A: delivered on epoch 1, EXEC_STARTED lost before reconnect
+    const sA = stageRemoteDispatch(h, { taskId: "task-sup-a", execId: "exec-sup-a", jobId: "job-sup-a" });
+    const dA = h.bridge.dispatchJob({
+      job_id: "job-sup-a",
+      exec_id: "exec-sup-a",
+      task_id: "task-sup-a",
+      project_id: "proj-1",
+      idempotency_key: sA.idempotencyKey,
+      account_id: "acct-1",
+      prompt: "run A",
+      repo_ref: "main",
+      permissions_allow: [],
+      timeout_ms: 60_000,
+      stream_idle_timeout_ms: 30_000
+    });
+    await w1.nextFrame();
+    w1.sendJson({
+      type: "DELIVERED",
+      job_id: "job-sup-a",
+      exec_id: "exec-sup-a",
+      idempotency_key: sA.idempotencyKey,
+      received_at_ms: h.clock.nowMs()
+    });
+    await dA;
+
+    // Job B: pending DELIVERED on epoch 1 when worker reconnects on epoch 2
+    const sB = stageRemoteDispatch(h, { taskId: "task-sup-b", execId: "exec-sup-b", jobId: "job-sup-b" });
+    const dB = h.bridge.dispatchJob({
+      job_id: "job-sup-b",
+      exec_id: "exec-sup-b",
+      task_id: "task-sup-b",
+      project_id: "proj-1",
+      idempotency_key: sB.idempotencyKey,
+      account_id: "acct-1",
+      prompt: "run B",
+      repo_ref: "main",
+      permissions_allow: [],
+      timeout_ms: 60_000,
+      stream_idle_timeout_ms: 30_000
+    });
+    const dBRejected = assert.rejects(() => dB, /SUPERSEDED_BY_NEW_EPOCH/);
+    await w1.nextFrame();
+
+    const w2 = await authenticateWorker(h.wsUrl, "Bearer valid-worker-token", "worker-1", 2, h.clock);
+    await dBRejected;
+
+    // Both A and B must have been transitioned to RECONCILING and queried on w2
+    assert.equal(h.repos.executions.getById("exec-sup-a")?.status, ExecutionStatus.RECONCILING);
+    assert.equal(h.repos.executions.getById("exec-sup-b")?.status, ExecutionStatus.RECONCILING);
+    const q1 = await w2.nextFrame();
+    const q2 = await w2.nextFrame();
+    assert.equal(q1.type, "QUERY_JOB");
+    assert.equal(q2.type, "QUERY_JOB");
+
+    // Advance past execStartedTimeoutMs (15s) -> stale timer from w1 must NOT disconnect w2!
+    h.timers.advanceBy(15_500);
+    assert.equal(h.bridge.isWorkerConnected("worker-1"), true);
+    await w2.close();
+  });
 });

@@ -551,13 +551,16 @@ export function createLocalChildRunner(options: LocalChildRunnerOptions): LocalC
           let timedOut = false;
           let aborted = false;
           let truncationTriggered = false;
+          let pendingWriteError: unknown = null;
           let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
           let killTimer: ReturnType<typeof setTimeout> | null = null;
+          const useProcessGroup = process.platform !== "win32";
 
           let child: ChildProcess;
           try {
             child = spawn(input.command, [...spawnArgs], {
               shell: false,
+              detached: useProcessGroup,
               stdio: ["ignore", "pipe", "pipe"],
               cwd: input.cwd,
               env: childEnv
@@ -571,6 +574,22 @@ export function createLocalChildRunner(options: LocalChildRunnerOptions): LocalC
           const done = new Promise<void>((r) => {
             resolveDone = r;
           });
+
+          const signalChildProcess = (sig: NodeJS.Signals): void => {
+            if (useProcessGroup && typeof child.pid === "number" && child.pid > 0) {
+              try {
+                process.kill(-child.pid, sig);
+                return;
+              } catch {
+                // Fallback to direct child signal if process group is already gone.
+              }
+            }
+            try {
+              child.kill(sig);
+            } catch {
+              // Child may have already exited
+            }
+          };
 
           const triggerTermination = (reason: "timeout" | "abort" | "truncation" | "drain"): void => {
             if (reason === "timeout") {
@@ -586,18 +605,12 @@ export function createLocalChildRunner(options: LocalChildRunnerOptions): LocalC
             }
             terminationStarted = true;
 
-            try {
-              child.kill("SIGTERM");
-            } catch {
-              // Child may have already exited
-            }
+            signalChildProcess("SIGTERM");
 
             killTimer = setTimeout(() => {
-              try {
-                child.kill("SIGKILL");
-              } catch {
-                // Child may have already exited
-              }
+              signalChildProcess("SIGKILL");
+              child.stdout?.destroy();
+              child.stderr?.destroy();
             }, killGraceMs);
             killTimer.unref?.();
           };
@@ -646,19 +659,19 @@ export function createLocalChildRunner(options: LocalChildRunnerOptions): LocalC
           };
 
           const onStreamChunk = (chunk: Buffer): void => {
-            if (truncationTriggered || settled) {
+            if (truncationTriggered || settled || pendingWriteError !== null) {
               return;
             }
             let ok: boolean;
             try {
               ok = activeWriter.write(chunk);
             } catch (writeErr) {
-              settled = true;
+              pendingWriteError = writeErr;
               child.stdout?.pause();
               child.stderr?.pause();
+              child.stdout?.destroy();
+              child.stderr?.destroy();
               triggerTermination("truncation");
-              cleanup();
-              reject(writeErr);
               return;
             }
             if (!ok) {
@@ -682,7 +695,7 @@ export function createLocalChildRunner(options: LocalChildRunnerOptions): LocalC
             }
             settled = true;
             cleanup();
-            reject(err);
+            reject(pendingWriteError ?? err);
           });
 
           child.once("close", (code, signal) => {
@@ -694,6 +707,18 @@ export function createLocalChildRunner(options: LocalChildRunnerOptions): LocalC
 
             const exitCode = resolveExitCode(code, signal);
             finalExitCode = exitCode;
+            if (pendingWriteError !== null) {
+              if (!finalized) {
+                try {
+                  activeWriter.finalize(exitCode, clock.nowIsoUtc());
+                } catch {
+                  // Preserve original evidence write error
+                }
+                finalized = true;
+              }
+              reject(pendingWriteError);
+              return;
+            }
             if (!finalized) {
               try {
                 activeWriter.finalize(exitCode, clock.nowIsoUtc());

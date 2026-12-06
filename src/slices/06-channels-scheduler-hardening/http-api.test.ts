@@ -722,4 +722,47 @@ describe("06/http-api server, auth, AGPL-3.0 Section 13, /mcp, /bridge/ws, and /
     });
     assert.equal(trailingSse.status, 200);
   });
+
+  it("sanitizes unhandled 500 errors, redacts secrets in 4xx errors, and omits host filesystem paths on missing /license", async () => {
+    const dir = makeTempDir();
+    const socketPath = makeTestSocketPath(dir, "sanitize");
+    const server = createHttpApiServer({
+      http: { host: "127.0.0.1", port: 0, tls: { enabled: false } },
+      listenSocketPath: socketPath,
+      tokens: [{ id: "tok-admin", tokenSha256: hashBearerTokenSha256(TOK_ADMIN), scopes: ["operator_admin"] }],
+      sourceUrl: SOURCE_URL,
+      licensePath: path.join(dir, "missing-secret-dir", "LICENSE")
+    });
+    server.onCommand(async (cmd) => {
+      if (cmd.args.includes("boom500")) {
+        throw new Error("db error with secret Bearer sk-live-secret-token-1234567890 at /var/lib/narin/state.db");
+      }
+      throw new ValidationError(`Rejected token sk-live-secret-token-1234567890`);
+    });
+    servers.push(server);
+    await server.start();
+
+    const licRes = await httpRequest(socketPath, "GET", "/license");
+    assert.equal(licRes.status, 404);
+    const licBody = JSON.parse(licRes.body) as Record<string, unknown>;
+    assert.equal(licBody.error, "LICENSE file unavailable");
+    assert.equal(licRes.body.includes("missing-secret-dir"), false);
+
+    const err500 = await httpRequest(socketPath, "POST", "/api/commands", {
+      headers: { Authorization: `Bearer ${TOK_ADMIN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ command: "run", args: ["boom500"] })
+    });
+    assert.equal(err500.status, 500);
+    const body500 = JSON.parse(err500.body) as Record<string, unknown>;
+    assert.equal(body500.error, "Internal Server Error");
+    assert.equal(err500.body.includes("sk-live-secret"), false);
+    assert.equal(err500.body.includes("/var/lib/narin"), false);
+
+    const err400 = await httpRequest(socketPath, "POST", "/api/commands", {
+      headers: { Authorization: `Bearer ${TOK_ADMIN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ command: "run", args: ["bad400"] })
+    });
+    assert.equal(err400.status, 400);
+    assert.equal(err400.body.includes("sk-live-secret-token-1234567890"), false);
+  });
 });

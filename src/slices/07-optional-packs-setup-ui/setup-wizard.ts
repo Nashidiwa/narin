@@ -6,9 +6,11 @@ import yaml from "yaml";
 import { z } from "zod/v4";
 import {
   ConfigError,
+  DEFAULT_SOURCE_URL,
   NarinConfigSchema,
   SecurityError,
   ValidationError,
+  isSelfProtectedUnitName,
   parseNarinConfig,
   type NarinConfig
 } from "../../shared/index.ts";
@@ -910,7 +912,13 @@ export function writeFileAtomic(targetPath: string, content: string, mode: numbe
  * Generates systemd unit files, tmpfiles.d rules, narin-ops allowlist, and host setup script.
  */
 export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutputPaths): SetupTemplateFiles {
-  const readOnlyServices = Array.from(new Set(["narin.service", ...config.hostOps.allowlistedServices]));
+  const readOnlyServices = Array.from(
+    new Set([
+      "narin.service",
+      ...config.hostOps.allowlistedServices,
+      ...config.hostOps.managedApps.map((app) => `${app}.service`)
+    ])
+  );
   const managedApps = [...config.hostOps.managedApps];
   const allowlistObj: {
     readOnlyServices: string[];
@@ -1186,12 +1194,29 @@ function buildConfigFromBootstrap(
     generatedTokenIds.push("workstation-runner");
   }
 
+  const managedApps = bootstrap.hostOps?.managedApps ?? [];
+  const allowlistedServices = Array.from(
+    new Set([
+      "narin.service",
+      ...(bootstrap.hostOps?.allowlistedServices ?? []),
+      ...managedApps.map((app) => `${app}.service`)
+    ])
+  );
+
   const candidate: Record<string, unknown> = {
     ...bootstrap,
     stateDir,
     repoDir,
     dbPath,
     evidenceDir,
+    ...(bootstrap.hostOps !== undefined || managedApps.length > 0
+      ? {
+          hostOps: {
+            ...bootstrap.hostOps,
+            allowlistedServices
+          }
+        }
+      : {}),
     mcp: {
       ...bootstrap.mcp,
       tokens: existingTokens
@@ -1357,7 +1382,7 @@ async function runInteractivePrompts(
 
   const sourceUrl = await askText(
     messages.prompts.sourceUrl,
-    defaults?.mcp.sourceUrl ?? "https://git.example.org/org/narin",
+    defaults?.mcp.sourceUrl ?? DEFAULT_SOURCE_URL,
     (v) => {
       const val = (v ?? "").trim();
       if (!/^https?:\/\/.+/.test(val)) return messages.errors.invalidUrl;
@@ -1543,7 +1568,24 @@ async function runInteractivePrompts(
 
   let managedApps: string[] = defaults?.hostOps?.managedApps ?? [];
   if (opsDeployEnabled) {
-    const rawApps = await askText(messages.prompts.managedApps, managedApps.join(","));
+    const rawApps = await askText(messages.prompts.managedApps, managedApps.join(","), (v) => {
+      const entries = (v ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      for (const entry of entries) {
+        if (!SERVICE_NAME_RE.test(entry)) {
+          return `Invalid app id "${entry}"`;
+        }
+        if (entry.toLowerCase().endsWith(".service")) {
+          return `App id "${entry}" must omit the .service suffix`;
+        }
+        if (isSelfProtectedUnitName(entry)) {
+          return `Self-protected unit "${entry}" cannot appear in managedApps`;
+        }
+      }
+      return undefined;
+    });
     if (rawApps === null) return null;
     managedApps = rawApps
       .split(",")
@@ -1611,6 +1653,13 @@ async function runInteractivePrompts(
       }
     },
     hostOps: {
+      allowlistedServices: Array.from(
+        new Set([
+          "narin.service",
+          ...(defaults?.hostOps?.allowlistedServices ?? []),
+          ...managedApps.map((app) => `${app}.service`)
+        ])
+      ),
       managedApps
     },
     packs: {

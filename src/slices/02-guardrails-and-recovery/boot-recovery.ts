@@ -6,6 +6,7 @@ import {
   ExecutionKindSchema,
   OutboxEffectKind,
   SystemClock,
+  TaskKind,
   TaskStatus,
   ValidationError,
   generateUuidV7,
@@ -30,6 +31,7 @@ const RunningExecRowSchema = z.object({
   exec_id: z.string().min(1),
   task_id: z.string().min(1),
   execution_kind: ExecutionKindSchema,
+  task_kind: z.string().min(1),
   idempotency_key: z.string().min(1),
   account_id: z.string().min(1).nullable(),
   recovery_attempts: z.number().int().nonnegative()
@@ -37,6 +39,7 @@ const RunningExecRowSchema = z.object({
 
 const OrphanTaskRowSchema = z.object({
   task_id: z.string().min(1),
+  task_kind: z.string().min(1),
   recovery_attempts: z.number().int().nonnegative()
 });
 
@@ -192,7 +195,7 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
     // 2. Scan remaining in-flight RUNNING executions (excluding AWAITING_APPROVAL, PENDING, DISPATCHING).
     const inFlightRows = tx
       .prepare(
-        `SELECT e.exec_id, e.task_id, e.execution_kind, e.idempotency_key, e.account_id, t.recovery_attempts
+        `SELECT e.exec_id, e.task_id, e.execution_kind, t.task_kind, e.idempotency_key, e.account_id, t.recovery_attempts
          FROM executions e
          JOIN tasks t ON t.task_id = e.task_id
          WHERE e.status = 'RUNNING'
@@ -239,11 +242,10 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
            WHERE exec_id = ?`
         ).run(execErrorCode, nowMs, row.exec_id);
 
-        if (row.execution_kind === ExecutionKind.AUDIT_RECOVERY || nextAttempts > 1) {
-          const reason =
-            row.execution_kind === ExecutionKind.AUDIT_RECOVERY
-              ? "AUDIT_RECOVERY_CRASH_QUARANTINE"
-              : "REPEAT_CRASH_QUARANTINE";
+        const isAuditRecovery =
+          row.execution_kind === ExecutionKind.AUDIT_RECOVERY || row.task_kind === TaskKind.AUDIT_RECOVERY;
+        if (isAuditRecovery || nextAttempts > 1) {
+          const reason = isAuditRecovery ? "AUDIT_RECOVERY_CRASH_QUARANTINE" : "REPEAT_CRASH_QUARANTINE";
           tx.prepare(
             `UPDATE tasks
              SET status = 'QUARANTINED_MANUAL',
@@ -284,7 +286,7 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
     // 3. Catch orphaned RUNNING tasks lacking active RUNNING or RECONCILING executions.
     const orphanTasks = tx
       .prepare(
-        `SELECT task_id, recovery_attempts
+        `SELECT task_id, task_kind, recovery_attempts
          FROM tasks
          WHERE status = 'RUNNING'
            AND NOT EXISTS (
@@ -297,19 +299,21 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
 
     for (const orphan of orphanTasks) {
       orphanTaskCount++;
+      const isAuditOrphan = orphan.task_kind === TaskKind.AUDIT_RECOVERY;
       const nextStatus =
-        orphan.recovery_attempts >= 1 ? TaskStatus.QUARANTINED_MANUAL : TaskStatus.CRASHED_UNKNOWN;
+        isAuditOrphan || orphan.recovery_attempts >= 1 ? TaskStatus.QUARANTINED_MANUAL : TaskStatus.CRASHED_UNKNOWN;
       if (nextStatus === TaskStatus.QUARANTINED_MANUAL) {
         quarantinedCount++;
       }
+      const statusReason = isAuditOrphan ? "AUDIT_RECOVERY_CRASH_QUARANTINE" : "BOOT_ORPHAN_RUNNING_TASK";
       tx.prepare(
         `UPDATE tasks
          SET status = ?,
              recovery_attempts = recovery_attempts + 1,
-             status_reason = 'BOOT_ORPHAN_RUNNING_TASK',
+             status_reason = ?,
              updated_at = ?
          WHERE task_id = ?`
-      ).run(nextStatus, nowMs, orphan.task_id);
+      ).run(nextStatus, statusReason, nowMs, orphan.task_id);
     }
 
     // 4. Clear leaked pre-call token reservations and prune stale budget_reconciled keys.

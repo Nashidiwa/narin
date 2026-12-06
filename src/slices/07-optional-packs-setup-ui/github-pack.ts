@@ -577,6 +577,10 @@ export function scanExternalPrDiff(
   }
 
   const diffSha256 = crypto.createHash("sha256").update(input.unifiedDiff, "utf8").digest("hex");
+  const patches = parseUnifiedDiff(input.unifiedDiff);
+  if (patches.length === 0) {
+    throw new ValidationError("ValidationError: external PR diff contains no valid file patches");
+  }
   return { passed: true, diffBytes, diffSha256 };
 }
 
@@ -889,6 +893,7 @@ type UnifiedDiffFilePatch = {
   readonly filePath: string;
   readonly isNewFile: boolean;
   readonly isDeleteFile: boolean;
+  readonly renameFrom?: string;
   readonly hunks: ReadonlyArray<{
     readonly oldStart: number;
     readonly oldCount: number;
@@ -896,37 +901,74 @@ type UnifiedDiffFilePatch = {
   }>;
 };
 
+function normalizeUnifiedDiffPath(rawTarget: string): string {
+  const withoutTimestamp = rawTarget.replace(/\t.*$/, "").trim();
+  const strippedTarget = withoutTimestamp.replace(/^[ab]\//, "");
+  if (strippedTarget.split("/").some((seg) => seg.length === 0 || seg === "." || seg === "..")) {
+    throw new ValidationError(`Invalid or traversing diff path "${rawTarget}"`);
+  }
+  const filePath = path.posix.normalize(strippedTarget);
+  if (filePath.startsWith("/") || filePath === "." || filePath === ".." || filePath.startsWith("../")) {
+    throw new ValidationError(`Invalid or traversing diff path "${rawTarget}"`);
+  }
+  return filePath;
+}
+
 function parseUnifiedDiff(unifiedDiff: string): UnifiedDiffFilePatch[] {
   const patches: UnifiedDiffFilePatch[] = [];
   const rawLines = unifiedDiff.replace(/\r\n/g, "\n").split("\n");
   let i = 0;
+  let pendingRenameFrom: string | null = null;
+  let pendingRenameTo: string | null = null;
+
+  const flushPureRenameIfPending = (): void => {
+    if (pendingRenameFrom !== null && pendingRenameTo !== null) {
+      patches.push({
+        filePath: pendingRenameTo,
+        isNewFile: false,
+        isDeleteFile: false,
+        renameFrom: pendingRenameFrom,
+        hunks: []
+      });
+    }
+    pendingRenameFrom = null;
+    pendingRenameTo = null;
+  };
 
   while (i < rawLines.length) {
     const line = rawLines[i]!;
+    if (line.startsWith("diff --git ")) {
+      flushPureRenameIfPending();
+      i += 1;
+      continue;
+    }
+    if (line.startsWith("rename from ")) {
+      pendingRenameFrom = normalizeUnifiedDiffPath(line.slice("rename from ".length));
+      i += 1;
+      continue;
+    }
+    if (line.startsWith("rename to ")) {
+      pendingRenameTo = normalizeUnifiedDiffPath(line.slice("rename to ".length));
+      i += 1;
+      continue;
+    }
     if (!line.startsWith("--- ")) {
       i += 1;
       continue;
     }
-    const oldHeader = line.slice(4).trim();
+    const oldHeader = line.slice(4).replace(/\t.*$/, "").trim();
     const nextLine = rawLines[i + 1];
     if (!nextLine || !nextLine.startsWith("+++ ")) {
       i += 1;
       continue;
     }
-    const newHeader = nextLine.slice(4).trim();
+    const newHeader = nextLine.slice(4).replace(/\t.*$/, "").trim();
     i += 2;
 
     const isNewFile = oldHeader === "/dev/null";
     const isDeleteFile = newHeader === "/dev/null";
     const targetRaw = isDeleteFile ? oldHeader : newHeader;
-    const strippedTarget = targetRaw.replace(/^[ab]\//, "");
-    if (strippedTarget.split("/").some((seg) => seg.length === 0 || seg === "." || seg === "..")) {
-      throw new ValidationError(`Invalid or traversing diff path "${targetRaw}"`);
-    }
-    const filePath = path.posix.normalize(strippedTarget);
-    if (filePath.startsWith("/") || filePath === "." || filePath === ".." || filePath.startsWith("../")) {
-      throw new ValidationError(`Invalid or traversing diff path "${targetRaw}"`);
-    }
+    const filePath = normalizeUnifiedDiffPath(targetRaw);
     const hunks: Array<{ oldStart: number; oldCount: number; lines: string[] }> = [];
 
     while (i < rawLines.length) {
@@ -938,17 +980,31 @@ function parseUnifiedDiff(unifiedDiff: string): UnifiedDiffFilePatch[] {
       if (hunkMatch) {
         const oldStart = Number(hunkMatch[1]);
         const oldCount = hunkMatch[2] !== undefined ? Number(hunkMatch[2]) : 1;
+        const newCount = hunkMatch[4] !== undefined ? Number(hunkMatch[4]) : 1;
         const hunkLines: string[] = [];
+        let oldSeen = 0;
+        let newSeen = 0;
         i += 1;
-        while (i < rawLines.length) {
+        while (i < rawLines.length && (oldSeen < oldCount || newSeen < newCount)) {
           const hl = rawLines[i]!;
-          if (hl.startsWith("@@ ") || hl.startsWith("diff --git ") || hl.startsWith("--- ")) {
+          if (hl.startsWith(" ")) {
+            hunkLines.push(hl);
+            oldSeen += 1;
+            newSeen += 1;
+            i += 1;
+          } else if (hl.startsWith("-")) {
+            hunkLines.push(hl);
+            oldSeen += 1;
+            i += 1;
+          } else if (hl.startsWith("+")) {
+            hunkLines.push(hl);
+            newSeen += 1;
+            i += 1;
+          } else if (hl === "\\ No newline at end of file") {
+            i += 1;
+          } else {
             break;
           }
-          if (hl.startsWith(" ") || hl.startsWith("+") || hl.startsWith("-")) {
-            hunkLines.push(hl);
-          }
-          i += 1;
         }
         hunks.push({ oldStart, oldCount, lines: hunkLines });
         continue;
@@ -956,11 +1012,22 @@ function parseUnifiedDiff(unifiedDiff: string): UnifiedDiffFilePatch[] {
       i += 1;
     }
 
-    if (filePath.length > 0 && hunks.length > 0) {
-      patches.push({ filePath, isNewFile, isDeleteFile, hunks });
+    const effectiveRenameFrom =
+      pendingRenameFrom !== null && pendingRenameTo === filePath ? pendingRenameFrom : undefined;
+    if (filePath.length > 0 && (hunks.length > 0 || effectiveRenameFrom !== undefined)) {
+      patches.push({
+        filePath,
+        isNewFile,
+        isDeleteFile,
+        ...(effectiveRenameFrom !== undefined ? { renameFrom: effectiveRenameFrom } : {}),
+        hunks
+      });
     }
+    pendingRenameFrom = null;
+    pendingRenameTo = null;
   }
 
+  flushPureRenameIfPending();
   return patches;
 }
 
@@ -1564,9 +1631,10 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
         }
         let original = "";
         if (!patch.isNewFile) {
+          const readPath = patch.renameFrom ?? patch.filePath;
           const fileObj = await apiRequest(
             "GET",
-            `${forkPrefix}/contents/${encodeGitHubRepoPath(patch.filePath)}?ref=${encodeURIComponent(baseRef.object.sha)}`,
+            `${forkPrefix}/contents/${encodeGitHubRepoPath(readPath)}?ref=${encodeURIComponent(baseRef.object.sha)}`,
             {
               authToken: botPat,
               schema: GitHubContentApiSchema,
@@ -1585,6 +1653,9 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
           label: "GitHubCreateForkBlob"
         });
         treeEntries.push({ path: patch.filePath, mode: "100644", type: "blob", sha: blob.sha });
+        if (patch.renameFrom && patch.renameFrom !== patch.filePath) {
+          treeEntries.push({ path: patch.renameFrom, mode: "100644", type: "blob", sha: null });
+        }
       }
 
       const newTree = await apiRequest("POST", `${forkPrefix}/git/trees`, {
@@ -1635,8 +1706,11 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
 }
 
 function isTaskTaintedInDb(session: DbSession | undefined, taskId: string): boolean {
-  if (!session || taskId.trim().length === 0) {
+  if (!session) {
     return false;
+  }
+  if (taskId.trim().length === 0) {
+    return true;
   }
   return session.withReadTx((tx) => {
     const row = tx.prepare("SELECT tainted_context FROM tasks WHERE task_id = ?").get(taskId) as
@@ -1691,10 +1765,101 @@ export function createGitHubPack(options: CreateGitHubPackOptions = {}): ToolPac
   };
   const githubPort = options.githubPort ?? createGitHubPort({ ...options, config: cfg });
 
+  const hasOwnedRepoAuth = Boolean(
+    options.githubPort ||
+      cfg.patFallbackEnvVar ||
+      (cfg.app?.appId && cfg.app?.installationId && cfg.app?.privateKeyPath)
+  );
+
   return {
     packId: "github",
 
     tools() {
+      const ownedRepoTools = hasOwnedRepoAuth
+        ? [
+            {
+              name: "github_create_pr",
+              description: "Create a feature branch and pull request on an owned repository (blocked when tainted).",
+              inputSchema: GitHubCreatePrInputSchema,
+              outputSchema: GitHubCreatePrOutputSchema,
+              mutating: true,
+              allowedWhenTainted: false,
+
+              async execute(ctx: ToolExecutionContext, rawInput: unknown): Promise<GitHubCreatePrOutput> {
+                if (
+                  ctx.taintedContext !== false ||
+                  options.turnState?.tainted_context === true ||
+                  isTaskTaintedInDb(options.session, ctx.taskId)
+                ) {
+                  throw new SecurityError(
+                    "SecurityError: TAINTED_CONTEXT_BLOCKED for mutating tool \"github_create_pr\"",
+                    {
+                      code: "TAINTED_CONTEXT_BLOCKED"
+                    }
+                  );
+                }
+                const parsed = GitHubCreatePrInputSchema.safeParse(rawInput);
+                if (!parsed.success) {
+                  throw new ValidationError(`Invalid github_create_pr input: ${formatZodIssues(parsed.error.issues)}`);
+                }
+                for (const file of parsed.data.files) {
+                  assertNoPullRequestTarget(file.content_utf8, file.path);
+                }
+                const created = await githubPort.createOwnedBranchAndPr({
+                  owner: parsed.data.owner,
+                  repo: parsed.data.repo,
+                  baseBranch: parsed.data.base_branch,
+                  headBranch: parsed.data.head_branch,
+                  title: parsed.data.title,
+                  body: parsed.data.body,
+                  files: parsed.data.files.map((f) => ({ path: f.path, contentUtf8: f.content_utf8 }))
+                });
+                return {
+                  pr_number: created.prNumber,
+                  html_url: created.htmlUrl
+                };
+              }
+            },
+            {
+              name: "github_merge_pr",
+              description: "Merge a pull request on an owned repository (blocked when tainted).",
+              inputSchema: GitHubMergePrInputSchema,
+              outputSchema: GitHubMergePrOutputSchema,
+              mutating: true,
+              allowedWhenTainted: false,
+
+              async execute(ctx: ToolExecutionContext, rawInput: unknown): Promise<GitHubMergePrOutput> {
+                if (
+                  ctx.taintedContext !== false ||
+                  options.turnState?.tainted_context === true ||
+                  isTaskTaintedInDb(options.session, ctx.taskId)
+                ) {
+                  throw new SecurityError(
+                    "SecurityError: TAINTED_CONTEXT_BLOCKED for mutating tool \"github_merge_pr\"",
+                    {
+                      code: "TAINTED_CONTEXT_BLOCKED"
+                    }
+                  );
+                }
+                const parsed = GitHubMergePrInputSchema.safeParse(rawInput);
+                if (!parsed.success) {
+                  throw new ValidationError(`Invalid github_merge_pr input: ${formatZodIssues(parsed.error.issues)}`);
+                }
+                const merged = await githubPort.mergeOwnedPr({
+                  owner: parsed.data.owner,
+                  repo: parsed.data.repo,
+                  prNumber: parsed.data.pr_number,
+                  mergeMethod: parsed.data.merge_method
+                });
+                return {
+                  merged: merged.merged,
+                  sha: merged.sha
+                };
+              }
+            }
+          ]
+        : [];
+
       return [
         {
           name: "github_search_repos",
@@ -1772,80 +1937,7 @@ export function createGitHubPack(options: CreateGitHubPackOptions = {}): ToolPac
             };
           }
         },
-        {
-          name: "github_create_pr",
-          description: "Create a feature branch and pull request on an owned repository (blocked when tainted).",
-          inputSchema: GitHubCreatePrInputSchema,
-          outputSchema: GitHubCreatePrOutputSchema,
-          mutating: true,
-          allowedWhenTainted: false,
-
-          async execute(ctx, rawInput): Promise<GitHubCreatePrOutput> {
-            if (
-              ctx.taintedContext !== false ||
-              options.turnState?.tainted_context === true ||
-              isTaskTaintedInDb(options.session, ctx.taskId)
-            ) {
-              throw new SecurityError("SecurityError: TAINTED_CONTEXT_BLOCKED for mutating tool \"github_create_pr\"", {
-                code: "TAINTED_CONTEXT_BLOCKED"
-              });
-            }
-            const parsed = GitHubCreatePrInputSchema.safeParse(rawInput);
-            if (!parsed.success) {
-              throw new ValidationError(`Invalid github_create_pr input: ${formatZodIssues(parsed.error.issues)}`);
-            }
-            for (const file of parsed.data.files) {
-              assertNoPullRequestTarget(file.content_utf8, file.path);
-            }
-            const created = await githubPort.createOwnedBranchAndPr({
-              owner: parsed.data.owner,
-              repo: parsed.data.repo,
-              baseBranch: parsed.data.base_branch,
-              headBranch: parsed.data.head_branch,
-              title: parsed.data.title,
-              body: parsed.data.body,
-              files: parsed.data.files.map((f) => ({ path: f.path, contentUtf8: f.content_utf8 }))
-            });
-            return {
-              pr_number: created.prNumber,
-              html_url: created.htmlUrl
-            };
-          }
-        },
-        {
-          name: "github_merge_pr",
-          description: "Merge a pull request on an owned repository (blocked when tainted).",
-          inputSchema: GitHubMergePrInputSchema,
-          outputSchema: GitHubMergePrOutputSchema,
-          mutating: true,
-          allowedWhenTainted: false,
-
-          async execute(ctx, rawInput): Promise<GitHubMergePrOutput> {
-            if (
-              ctx.taintedContext !== false ||
-              options.turnState?.tainted_context === true ||
-              isTaskTaintedInDb(options.session, ctx.taskId)
-            ) {
-              throw new SecurityError("SecurityError: TAINTED_CONTEXT_BLOCKED for mutating tool \"github_merge_pr\"", {
-                code: "TAINTED_CONTEXT_BLOCKED"
-              });
-            }
-            const parsed = GitHubMergePrInputSchema.safeParse(rawInput);
-            if (!parsed.success) {
-              throw new ValidationError(`Invalid github_merge_pr input: ${formatZodIssues(parsed.error.issues)}`);
-            }
-            const merged = await githubPort.mergeOwnedPr({
-              owner: parsed.data.owner,
-              repo: parsed.data.repo,
-              prNumber: parsed.data.pr_number,
-              mergeMethod: parsed.data.merge_method
-            });
-            return {
-              merged: merged.merged,
-              sha: merged.sha
-            };
-          }
-        },
+        ...ownedRepoTools,
         {
           name: "github_propose_external_fork_pr",
           description:

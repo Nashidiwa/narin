@@ -379,6 +379,28 @@ describe("shared/config", () => {
         ConfigError
       );
     }
+
+    assert.throws(
+      () =>
+        parseNarinConfig(
+          mutate((c) => {
+            c.hostOps = { managedApps: ["myapp.service"] };
+          })
+        ),
+      ConfigError
+    );
+
+    assert.throws(
+      () =>
+        parseNarinConfig(
+          mutate((c) => {
+            const llm = c.llm as Record<string, unknown>;
+            const tiers = llm.tiers as Record<string, Record<string, unknown>>;
+            tiers.fast = { ...tiers.fast, secretRef: "AKIAIOSFODNN7EXAMPLE" };
+          })
+        ),
+      ConfigError
+    );
   });
 });
 
@@ -954,5 +976,47 @@ describe("shared/ssrf", () => {
         SecurityError
       );
     }
+  });
+
+  it("aborts stalled response body stream on timeoutMs and disables global keep-alive agent", async () => {
+    let observedAgent: unknown = Symbol("unset");
+    const stallingClient = createSafeEgressClient({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: (_protocol, options, callback) => {
+        observedAgent = (options as unknown as { agent?: unknown }).agent;
+        const req = new EventEmitter() as unknown as ClientRequest;
+        req.write = () => true;
+        req.end = () => {
+          queueMicrotask(() => {
+            const res = new EventEmitter() as unknown as IncomingMessage;
+            res.statusCode = 200;
+            res.headers = {};
+            res.complete = false;
+            res.destroy = () => res;
+            res.resume = () => res;
+            res.pause = () => res;
+            callback(res);
+          });
+          return req;
+        };
+        req.destroy = () => req;
+        return req;
+      }
+    });
+
+    await assert.rejects(
+      () =>
+        stallingClient.fetchSafe({
+          url: "https://example.com/stall",
+          method: "GET",
+          policy: "public_https",
+          maxRedirects: 0,
+          maxBodyBytes: 4096,
+          maxDecompressedBytes: 4096,
+          timeoutMs: 40
+        }),
+      (err: unknown) => err instanceof SecurityError && /timed out/i.test(err.message)
+    );
+    assert.equal(observedAgent, false);
   });
 });

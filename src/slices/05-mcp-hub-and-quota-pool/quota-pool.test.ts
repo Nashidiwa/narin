@@ -765,4 +765,118 @@ describe("05/quota-pool rotation, opaque backoff, and LIMIT 1 wakeup", () => {
     assert.equal(expired, 0);
     assert.equal(repos.tasks.getById("task-rec-cycle")?.status, TaskStatus.RECONCILING);
   });
+
+  it("quarantines cap-exhausted tasks before SLEEPING_QUOTA, skips cap-exhausted head-of-line tasks on wake, and preserves single-slot guard across account rotation", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session } = setupDb(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+    const repos = createStorageRepositories(session);
+    const service = createQuotaPoolService({ session, clock, maxQuotaRetries: 3 });
+
+    repos.projects.create({ project_id: "proj-1", name: "Proj 1", now_ms: clock.nowMs() });
+    repos.accounts.upsert({
+      account_id: "acct-1",
+      label: "Agy 1",
+      provider: "antigravity",
+      profile_ref: "agy-1",
+      status: AccountStatus.READY,
+      updated_at: clock.nowMs()
+    });
+
+    // 1. Task already at maxRetries=3 must quarantine immediately even when all accounts are in cooldown.
+    repos.tasks.create({
+      task_id: "task-cap-hit",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-cap-hit",
+      status: TaskStatus.RUNNING,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+    session.withWriteTx((tx) => {
+      tx.prepare("UPDATE tasks SET quota_retry_count = 3 WHERE task_id = 'task-cap-hit'").run();
+    });
+    const capRes = service.recordQuotaExhaustion({
+      accountId: "acct-1",
+      execId: "exec-cap-1",
+      taskId: "task-cap-hit",
+      retryAfterMs: 30_000,
+      opaqueError: false,
+      errorCode: "RATE_LIMIT"
+    });
+    assert.equal(capRes.taskEnteredSleep, false);
+    assert.equal(capRes.taskQuarantined, true);
+    assert.equal(capRes.taskDisposition, "quarantined");
+    assert.equal(capRes.emitCoalescedInfo, false);
+    assert.equal(repos.tasks.getById("task-cap-hit")?.status, TaskStatus.QUARANTINED_MANUAL);
+    assert.equal(repos.tasks.getById("task-cap-hit")?.status_reason, "QUOTA_RETRY_CAP_EXCEEDED");
+
+    // 2. Two cap-exhausted SLEEPING_QUOTA tasks ahead of a healthy SLEEPING_QUOTA task must not stall wakeSingleSleepingTask.
+    clock.advanceBy(40_000);
+    for (let i = 0; i < 2; i++) {
+      const id = `task-hol-${i}`;
+      repos.tasks.create({
+        task_id: id,
+        project_id: "proj-1",
+        source_channel: SourceChannel.CLI,
+        dedup_fingerprint: `fp-${id}`,
+        status: TaskStatus.SLEEPING_QUOTA,
+        priority: 1,
+        payload_json: "{}",
+        now_ms: clock.nowMs() + i
+      });
+      session.withWriteTx((tx) => {
+        tx.prepare("UPDATE tasks SET quota_retry_count = 3 WHERE task_id = ?").run(id);
+      });
+    }
+    repos.tasks.create({
+      task_id: "task-healthy-sleep",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-healthy-sleep",
+      status: TaskStatus.SLEEPING_QUOTA,
+      priority: 50,
+      payload_json: "{}",
+      now_ms: clock.nowMs() + 10
+    });
+    repos.tasks.create({
+      task_id: "task-second-sleep",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-second-sleep",
+      status: TaskStatus.SLEEPING_QUOTA,
+      priority: 60,
+      payload_json: "{}",
+      now_ms: clock.nowMs() + 11
+    });
+
+    const woken = service.wakeSingleSleepingTask();
+    assert.equal(woken, "task-healthy-sleep");
+    assert.equal(repos.tasks.getById("task-hol-0")?.status, TaskStatus.QUARANTINED_MANUAL);
+    assert.equal(repos.tasks.getById("task-hol-1")?.status, TaskStatus.QUARANTINED_MANUAL);
+    assert.equal(repos.tasks.getById("task-healthy-sleep")?.status, TaskStatus.QUEUED);
+
+    // 3. Rotating woken probe onto account-2 must keep single-slot guard active so task-second-sleep cannot wake concurrently.
+    repos.accounts.upsert({
+      account_id: "acct-2",
+      label: "Agy 2",
+      provider: "antigravity",
+      profile_ref: "agy-2",
+      status: AccountStatus.READY,
+      updated_at: clock.nowMs()
+    });
+    const rotRes = service.recordQuotaExhaustion({
+      accountId: "acct-1",
+      execId: "exec-rot-1",
+      taskId: "task-healthy-sleep",
+      retryAfterMs: 30_000,
+      opaqueError: false,
+      errorCode: "RATE_LIMIT"
+    });
+    assert.equal(rotRes.taskDisposition, "rotated");
+    assert.equal(repos.tasks.getById("task-healthy-sleep")?.status_reason, "QUOTA_ROTATE_NEXT_ACCOUNT");
+    assert.equal(service.wakeSingleSleepingTask(), null);
+    assert.equal(repos.tasks.getById("task-second-sleep")?.status, TaskStatus.SLEEPING_QUOTA);
+  });
 });

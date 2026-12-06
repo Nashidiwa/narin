@@ -544,9 +544,25 @@ function buildDecompressor(
 function readBoundedResponseBody(
   res: IncomingMessage,
   maxBodyBytes: number,
-  maxDecompressedBytes: number
+  maxDecompressedBytes: number,
+  signal: AbortSignal,
+  isTimedOut: () => boolean,
+  timeoutMs: number
 ): Promise<{ readonly bodyBuffer: Buffer; readonly truncated: boolean }> {
   return new Promise((resolve, reject) => {
+    const buildAbortError = (): Error =>
+      isTimedOut()
+        ? new SecurityError(`SSRF egress request timed out after ${timeoutMs}ms`)
+        : signal.reason instanceof Error
+          ? signal.reason
+          : new SecurityError("SSRF egress request aborted");
+
+    if (signal.aborted) {
+      res.destroy();
+      reject(buildAbortError());
+      return;
+    }
+
     let decompressor: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null;
     try {
       decompressor = buildDecompressor(res.headers["content-encoding"], maxDecompressedBytes).stream;
@@ -563,11 +579,17 @@ function readBoundedResponseBody(
     let outTruncated = false;
     const outChunks: Buffer[] = [];
 
+    const onSignalAbort = (): void => {
+      finish(buildAbortError());
+    };
+    signal.addEventListener("abort", onSignalAbort, { once: true });
+
     const finish = (err?: unknown): void => {
       if (settled) {
         return;
       }
       settled = true;
+      signal.removeEventListener("abort", onSignalAbort);
       res.removeAllListeners();
       if (decompressor) {
         decompressor.removeAllListeners();
@@ -617,7 +639,11 @@ function readBoundedResponseBody(
       });
       res.on("aborted", () => {
         if (!settled) {
-          finish(new SecurityError("HTTP response aborted prematurely"));
+          finish(
+            isTimedOut()
+              ? new SecurityError(`SSRF egress request timed out after ${timeoutMs}ms`)
+              : new SecurityError("HTTP response aborted prematurely")
+          );
         }
       });
       res.on("close", () => {
@@ -850,6 +876,7 @@ export function createSafeEgressClient(deps: SafeEgressClientDeps = {}): SafeEgr
             path: `${parsed.url.pathname}${parsed.url.search}`,
             method: currentMethod,
             headers: currentHeaders,
+            agent: false,
             lookup: pinnedLookup,
             autoSelectFamily: false,
             signal: controller.signal,
@@ -904,7 +931,10 @@ export function createSafeEgressClient(deps: SafeEgressClientDeps = {}): SafeEgr
           const { bodyBuffer, truncated } = await readBoundedResponseBody(
             response,
             opts.maxBodyBytes,
-            opts.maxDecompressedBytes
+            opts.maxDecompressedBytes,
+            controller.signal,
+            () => timedOut,
+            opts.timeoutMs
           );
 
           return {

@@ -5,6 +5,7 @@ const SHA256_HEX_PATTERN = new RegExp("^[a-f0-9]{64}$");
 const SERVICE_NAME_PATTERN = new RegExp("^[a-z0-9][a-z0-9_.-]{0,63}$");
 const ENV_VAR_NAME_PATTERN = new RegExp("^[A-Z_][A-Z0-9_]{1,63}$");
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+export const DEFAULT_SOURCE_URL = "https://github.com/Nashidiwa/narin";
 const SELF_UNIT_NAMES = new Set(["narin", "narin.service", "narin-ops", "narin-ops.service", "narin-ops.socket"]);
 
 export function isSelfProtectedUnitName(raw: string): boolean {
@@ -246,6 +247,13 @@ export const NarinConfigSchema = z.object({
     if (isSelfProtectedUnitName(appName)) {
       ctx.addIssue({ code: "custom", path: ["hostOps", "managedApps"], message: "narin/narin-ops units cannot appear in hostOps.managedApps" });
     }
+    if (appName.trim().toLowerCase().endsWith(".service")) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["hostOps", "managedApps"],
+        message: "hostOps.managedApps entries must be bare app IDs without .service suffix"
+      });
+    }
   }
   for (const appName of cfg.packs.ops_deploy.autoPromotePatchApps) {
     if (isSelfProtectedUnitName(appName) || !managedSet.has(appName)) {
@@ -300,6 +308,16 @@ export const NarinConfigSchema = z.object({
   }
   if (cfg.llm.defaultEndpoint && !cfg.llm.endpoints?.[cfg.llm.defaultEndpoint]) {
     ctx.addIssue({ code: "custom", path: ["llm", "defaultEndpoint"], message: "defaultEndpoint must reference a key in llm.endpoints" });
+  }
+  for (const tierName of ["fast", "medium", "heavy"] as const) {
+    const tierCfg = cfg.llm.tiers[tierName];
+    if (tierCfg.secretRef.startsWith("AKIA")) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["llm", "tiers", tierName, "secretRef"],
+        message: "Literal API/AWS keys are forbidden in narin.yaml; specify an env variable name in secretRef"
+      });
+    }
   }
   for (const [epKey, ep] of Object.entries(cfg.llm.endpoints ?? {})) {
     if (ep.secretRef && ep.secretRef.startsWith("AKIA")) {

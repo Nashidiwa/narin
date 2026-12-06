@@ -1194,4 +1194,91 @@ describe("05/runner-client workstation adapter and bridge client", () => {
     assert.equal(failRes.status, "FAILED");
     assert.equal(fs.existsSync(path.join(worktreesDir, "job-fail-clean")), false);
   });
+
+  it("marks stale RUNNING/RECEIVED ledger entries FAILED on boot, truncates oversized summary <= 16_384 bytes, and advances session_epoch on non-4009 reconnect", async () => {
+    const dir = createTempDir();
+    const ledgerPath = path.join(dir, "crash-ledger.json");
+    const clock = new TestClock(1_700_000_000_000);
+    const preSeed = new AtomicWorkstationLedger(ledgerPath, clock, 86_400_000);
+    preSeed.upsertJob(
+      {
+        job_id: "job-crashed-1",
+        exec_id: "exec-crashed-1",
+        idempotency_key: "exec-crashed-1:1",
+        account_id: "acct-1",
+        state: "RUNNING",
+        received_at_ms: clock.nowMs() - 5000,
+        started_at_ms: clock.nowMs() - 4000,
+        updated_at_ms: clock.nowMs() - 1000
+      },
+      new Set(["exec-crashed-1:1"])
+    );
+
+    const observedHellos: number[] = [];
+    let connNum = 0;
+    const hugeSummary = "S".repeat(30_000);
+
+    const client = new WorkstationRunnerClient({
+      workerId: "w-boot-reconcile",
+      bridgeUrl: "wss://bridge.example.test/bridge/ws",
+      authToken: "tok",
+      ledgerPath,
+      repoDir: dir,
+      worktreesDir: path.join(dir, "wt"),
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(),
+      childSpawner: () => {
+        const child = new FakeChildProcess(false);
+        queueMicrotask(() => {
+          child.stdout.write(`${JSON.stringify({ phase: "finalizing", summary: hugeSummary })}\n`);
+          child.stdout.end();
+          child.stderr.end();
+          child.emit("close", 0, null);
+        });
+        return child;
+      },
+      createWebSocket: (url, wsOpts) => {
+        connNum += 1;
+        const thisConn = connNum;
+        const fakeWs = new FakeWebSocket(url, wsOpts);
+        fakeWs.on("client_send", (raw: string) => {
+          const parsed = BridgeFrameSchema.safeParse(JSON.parse(raw));
+          if (parsed.success && parsed.data.type === "WORKER_HELLO") {
+            observedHellos.push(parsed.data.session_epoch);
+            if (thisConn === 1) {
+              queueMicrotask(() => fakeWs.close(1006, "NETWORK_DROP"));
+            }
+          }
+        });
+        queueMicrotask(() => fakeWs.openNow());
+        return fakeWs;
+      },
+      clock,
+      allowFastTimersForTest: true,
+      reconnectBaseMs: 20,
+      reconnectMaxMs: 40
+    });
+
+    const queried = await client.queryLocalJob("exec-crashed-1:1");
+    assert.equal(queried.state, "FAILED");
+    assert.equal(queried.result?.summary, "RUNNER_CRASHED_BEFORE_COMPLETION");
+
+    const hugeOutcome = await client.executeJob(
+      makeDispatchReq({ job_id: "job-huge-sum", exec_id: "exec-huge-sum", idempotency_key: "exec-huge-sum:1" }),
+      {
+        onStarted: () => {},
+        onHeartbeat: () => {},
+        onQuotaExhausted: () => {},
+        onPausedSleep: () => {}
+      }
+    );
+    assert.ok(Buffer.byteLength(hugeOutcome.summary, "utf8") <= 16_384);
+    assert.equal(JobResultPayloadSchema.safeParse(hugeOutcome).success, true);
+
+    await client.start();
+    await new Promise((r) => setTimeout(r, 120));
+    await client.stop();
+    assert.ok(observedHellos.length >= 2, `Expected >=2 hellos across non-4009 reconnect, got ${observedHellos.length}`);
+    assert.ok(observedHellos[1]! > observedHellos[0]!, `Expected epoch to advance: ${observedHellos.join(",")}`);
+  });
 });

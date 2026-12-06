@@ -844,4 +844,67 @@ describe("02/boot-recovery synchronous boot gate & reconcile expiry", () => {
     assert.equal(env.repos.tasks.getById("t-http-mid")?.status, TaskStatus.QUARANTINED_MANUAL);
     assert.equal(env.repos.tasks.getById("t-http-mid")?.status_reason, "BOOT_MID_DISPATCH_AMBIGUOUS");
   });
+
+  it("quarantines crashed audit_recovery task even when execution_kind was persisted as local_turn and recovery_attempts=0, plus orphan audit_recovery tasks", () => {
+    const env = setupEnv();
+    const now = env.clock.nowMs();
+
+    env.repos.tasks.create({
+      task_id: "t-parent-root",
+      project_id: "proj-1",
+      source_channel: SourceChannel.HTTP,
+      dedup_fingerprint: "fp-parent-root",
+      status: TaskStatus.CRASHED_UNKNOWN,
+      payload_json: "{}",
+      now_ms: now
+    });
+    env.repos.tasks.create({
+      task_id: "t-audit-mislabelled",
+      project_id: "proj-1",
+      parent_task_id: "t-parent-root",
+      source_channel: SourceChannel.RECOVERY,
+      dedup_fingerprint: "audit_recovery:t-parent-root",
+      task_kind: TaskKind.AUDIT_RECOVERY,
+      status: TaskStatus.RUNNING,
+      payload_json: "{}",
+      now_ms: now
+    });
+    env.repos.executions.create({
+      exec_id: "exec-audit-mislabelled",
+      task_id: "t-audit-mislabelled",
+      execution_kind: ExecutionKind.LOCAL_TURN,
+      step: 1,
+      idempotency_key: "exec-audit-mislabelled:1",
+      status: ExecutionStatus.RUNNING,
+      started_at: now
+    });
+
+    env.repos.tasks.create({
+      task_id: "t-audit-orphan",
+      project_id: "proj-1",
+      parent_task_id: "t-parent-root",
+      source_channel: SourceChannel.RECOVERY,
+      dedup_fingerprint: "audit_recovery:t-parent-root:orphan",
+      task_kind: TaskKind.AUDIT_RECOVERY,
+      status: TaskStatus.RUNNING,
+      payload_json: "{}",
+      now_ms: now
+    });
+
+    const boot = runBootRecoveryGate({
+      session: env.session,
+      cgroupTelemetry: env.cgroupTelemetry,
+      outbox: env.outbox,
+      stateDir: env.stateDir,
+      clock: env.clock,
+      logger: env.logger
+    });
+
+    assert.equal(boot.queuedAuditCount, 0);
+    assert.equal(boot.quarantinedCount, 2);
+    assert.equal(env.repos.tasks.getById("t-audit-mislabelled")?.status, TaskStatus.QUARANTINED_MANUAL);
+    assert.equal(env.repos.tasks.getById("t-audit-mislabelled")?.status_reason, "AUDIT_RECOVERY_CRASH_QUARANTINE");
+    assert.equal(env.repos.tasks.getById("t-audit-orphan")?.status, TaskStatus.QUARANTINED_MANUAL);
+    assert.equal(env.repos.tasks.getById("t-audit-orphan")?.status_reason, "AUDIT_RECOVERY_CRASH_QUARANTINE");
+  });
 });

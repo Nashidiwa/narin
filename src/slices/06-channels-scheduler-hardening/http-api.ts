@@ -15,6 +15,7 @@ import {
   TaskStatus,
   ValidationError,
   generateUuidV7,
+  redactSecrets,
   type ChannelAdapterPort,
   type Clock,
   type DashboardUiPort,
@@ -349,14 +350,18 @@ function writeText(
   res.end(body);
 }
 
-function mapErrorToHttpStatus(err: unknown): { readonly status: number; readonly code: string; readonly message: string } {
+function mapErrorToHttpStatus(
+  err: unknown,
+  logger?: Logger
+): { readonly status: number; readonly code: string; readonly message: string } {
+  const safeMsg = (value: string): string => redactSecrets(value);
   if (err instanceof ValidationError) {
-    return { status: 400, code: err.code, message: err.message };
+    return { status: 400, code: err.code, message: safeMsg(err.message) };
   }
   if (err instanceof SecurityError) {
     const rawStatus = err.details?.["httpStatus"];
     const status = rawStatus === 401 ? 401 : 403;
-    return { status, code: err.code, message: err.message };
+    return { status, code: err.code, message: safeMsg(err.message) };
   }
   if (err instanceof ApprovalError) {
     if (
@@ -364,32 +369,39 @@ function mapErrorToHttpStatus(err: unknown): { readonly status: number; readonly
       err.code === "APPROVAL_TARGET_NOT_FOUND" ||
       err.code === "OUTBOX_NOT_FOUND"
     ) {
-      return { status: 404, code: err.code, message: err.message };
+      return { status: 404, code: err.code, message: safeMsg(err.message) };
     }
     if (err.code === "PRECEDENT_NOT_PENDING" || err.code === "OUTBOX_NOT_AWAITING_APPROVAL") {
-      return { status: 409, code: err.code, message: err.message };
+      return { status: 409, code: err.code, message: safeMsg(err.message) };
     }
-    return { status: 400, code: err.code, message: err.message };
+    return { status: 400, code: err.code, message: safeMsg(err.message) };
   }
   if (err instanceof ConflictError) {
-    return { status: 409, code: err.code, message: err.message };
+    return { status: 409, code: err.code, message: safeMsg(err.message) };
   }
   if (err instanceof StorageError) {
     if (err.code === "TASK_NOT_FOUND") {
-      return { status: 404, code: err.code, message: err.message };
+      return { status: 404, code: err.code, message: safeMsg(err.message) };
     }
-    return { status: 500, code: err.code, message: err.message };
+    logger?.error("HTTP API internal storage failure", {
+      code: err.code,
+      error: safeMsg(err.message)
+    });
+    return { status: 500, code: err.code, message: "Internal Server Error" };
   }
   if (err instanceof RateLimitError) {
-    return { status: 429, code: err.code, message: err.message };
+    return { status: 429, code: err.code, message: safeMsg(err.message) };
   }
   if (err instanceof NarinError) {
-    return { status: 400, code: err.code, message: err.message };
+    return { status: 400, code: err.code, message: safeMsg(err.message) };
   }
+  logger?.error("HTTP API unhandled error", {
+    error: safeMsg(err instanceof Error ? err.message : String(err))
+  });
   return {
     status: 500,
     code: "INTERNAL_ERROR",
-    message: err instanceof Error ? err.message : String(err)
+    message: "Internal Server Error"
   };
 }
 
@@ -661,10 +673,13 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
     try {
       text = fs.readFileSync(licensePath, "utf8");
     } catch (err) {
+      options.logger?.warn("Failed to read LICENSE file for GET /license", {
+        error: redactSecrets(err instanceof Error ? err.message : String(err))
+      });
       writeJson(
         res,
         404,
-        { error: `LICENSE file unavailable: ${err instanceof Error ? err.message : String(err)}` },
+        { error: "LICENSE file unavailable" },
         { Link: linkHeader }
       );
       return;
@@ -676,7 +691,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
     try {
       authorizeHttpApiRequest(token, "GET", "/api/status");
     } catch (err) {
-      const mapped = mapErrorToHttpStatus(err);
+      const mapped = mapErrorToHttpStatus(err, options.logger);
       writeJson(res, mapped.status, { error: mapped.message, code: mapped.code }, { Link: linkHeader });
       return;
     }
@@ -761,7 +776,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
     try {
       authorizeHttpApiRequest(token, "GET", "/api/tasks");
     } catch (err) {
-      const mapped = mapErrorToHttpStatus(err);
+      const mapped = mapErrorToHttpStatus(err, options.logger);
       writeJson(res, mapped.status, { error: mapped.message, code: mapped.code }, { Link: linkHeader });
       return;
     }
@@ -842,7 +857,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
         writeJson(res, 413, { error: err.message, code: "PAYLOAD_TOO_LARGE" }, { Link: linkHeader, Connection: "close" });
         return;
       }
-      const mapped = mapErrorToHttpStatus(err);
+      const mapped = mapErrorToHttpStatus(err, options.logger);
       writeJson(res, mapped.status, { error: mapped.message, code: mapped.code }, { Link: linkHeader });
       return;
     }
@@ -870,7 +885,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
     try {
       authorizeHttpApiRequest(token, "POST", "/api/commands", cmd.command);
     } catch (err) {
-      const mapped = mapErrorToHttpStatus(err);
+      const mapped = mapErrorToHttpStatus(err, options.logger);
       writeJson(res, mapped.status, { error: mapped.message, code: mapped.code }, { Link: linkHeader });
       return;
     }
@@ -945,7 +960,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
         { Link: linkHeader }
       );
     } catch (err) {
-      const mapped = mapErrorToHttpStatus(err);
+      const mapped = mapErrorToHttpStatus(err, options.logger);
       writeJson(res, mapped.status, { error: mapped.message, code: mapped.code }, { Link: linkHeader });
     }
   }
@@ -982,7 +997,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
     try {
       authorizeHttpApiRequest(token, "POST", `/api/precedents/${rawProposalId}/approve`);
     } catch (err) {
-      const mapped = mapErrorToHttpStatus(err);
+      const mapped = mapErrorToHttpStatus(err, options.logger);
       writeJson(res, mapped.status, { error: mapped.message, code: mapped.code }, { Link: linkHeader });
       return;
     }
@@ -995,7 +1010,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
         writeJson(res, 413, { error: err.message, code: "PAYLOAD_TOO_LARGE" }, { Link: linkHeader, Connection: "close" });
         return;
       }
-      const mapped = mapErrorToHttpStatus(err);
+      const mapped = mapErrorToHttpStatus(err, options.logger);
       writeJson(res, mapped.status, { error: mapped.message, code: mapped.code }, { Link: linkHeader });
       return;
     }
@@ -1048,7 +1063,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
         { Link: linkHeader }
       );
     } catch (err) {
-      const mapped = mapErrorToHttpStatus(err);
+      const mapped = mapErrorToHttpStatus(err, options.logger);
       writeJson(res, mapped.status, { error: mapped.message, code: mapped.code }, { Link: linkHeader });
     }
   }

@@ -809,7 +809,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
         return;
       }
       const current = activeWorkers.get(tracked.workerId);
-      if (current) {
+      if (current && current.socket === workerSession.socket) {
         markWorkerOffline(tracked.workerId, current.socket, "EXEC_STARTED_TIMEOUT");
         safeCloseSocket(current.socket, BRIDGE_CLOSE_EXEC_STARTED_TIMEOUT, "EXEC_STARTED_TIMEOUT");
       } else {
@@ -1534,6 +1534,36 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       if (priorSession.pingIntervalHandle !== null) {
         timers.clearInterval(priorSession.pingIntervalHandle);
         priorSession.pingIntervalHandle = null;
+      }
+      for (const [key, pending] of [...pendingDeliveries.entries()]) {
+        if (pending.socket !== priorSession.socket) {
+          continue;
+        }
+        timers.clearTimeout(pending.timer);
+        pendingDeliveries.delete(key);
+        transitionExecutionToReconciling(pending.req.exec_id, "SUPERSEDED_BY_NEW_EPOCH", "RUNNER_OFFLINE");
+        pending.reject(new GuardrailError("SUPERSEDED_BY_NEW_EPOCH", { code: "RUNNER_OFFLINE" }));
+      }
+      for (const tracked of [...trackedExecutionsByExecId.values()]) {
+        if (tracked.workerId === priorSession.workerId) {
+          transitionExecutionToReconciling(tracked.execId, "SUPERSEDED_BY_NEW_EPOCH", "RUNNER_OFFLINE");
+        }
+      }
+      const runningDbRows = session.withReadTx((rtx) =>
+        rtx
+          .prepare(
+            `SELECT exec_id
+             FROM executions
+             WHERE execution_kind = ?
+               AND status = 'RUNNING'
+               AND worker_id = ?`
+          )
+          .all(ExecutionKind.REMOTE_ANTIGRAVITY, priorSession.workerId) as Array<{ readonly exec_id: unknown }>
+      );
+      for (const row of runningDbRows) {
+        if (typeof row.exec_id === "string" && row.exec_id.length > 0) {
+          transitionExecutionToReconciling(row.exec_id, "SUPERSEDED_BY_NEW_EPOCH", "RUNNER_OFFLINE");
+        }
       }
       rejectSocketPendingPromises(priorSession.socket, "SUPERSEDED_BY_NEW_EPOCH");
       safeCloseSocket(priorSession.socket, BRIDGE_CLOSE_SUPERSEDED, "SUPERSEDED_BY_NEW_EPOCH");

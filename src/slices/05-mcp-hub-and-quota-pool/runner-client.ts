@@ -1073,6 +1073,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
   readonly #activeIdempotencyKeys = new Set<string>();
   readonly #inFlightPromises = new Map<string, Promise<BridgeCompletionEvent>>();
   readonly #pendingAborts = new Map<string, string>();
+  readonly #orphanJobIdsForCleanup = new Set<string>();
 
   #sessionEpoch = 0;
   #ws: WebSocketLike | null = null;
@@ -1123,7 +1124,56 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
     this.#reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
     this.#supportedHarnesses = options.supportedHarnesses ? [...options.supportedHarnesses] : ["agy"];
 
+    this.#reconcileStaleLedgerJobsOnBoot();
     this.#sessionEpoch = this.#ledger.initSessionEpoch(this.#activeIdempotencyKeys);
+  }
+
+  #reconcileStaleLedgerJobsOnBoot(): void {
+    const nowMs = this.#clock.nowMs();
+    const ledger = this.#ledger.load();
+    const defaultCmd = truncateUtf8WithoutSplitting(
+      Buffer.from(`${this.#options.agyBinary ?? "agy"} -p --output-format stream-json -- <prompt>`, "utf8"),
+      1024
+    ).text;
+    for (const entry of Object.values(ledger.jobs)) {
+      if (
+        (entry.state === "RECEIVED" || entry.state === "RUNNING") &&
+        !this.#activeIdempotencyKeys.has(entry.idempotency_key)
+      ) {
+        const crashedResult: JobResultPayload = {
+          job_id: entry.job_id,
+          exec_id: entry.exec_id,
+          idempotency_key: entry.idempotency_key,
+          account_id: entry.account_id,
+          status: "FAILED",
+          exit_code: 1,
+          command: defaultCmd,
+          summary: "RUNNER_CRASHED_BEFORE_COMPLETION",
+          diff_stat: "",
+          evidence_chunk_utf8: "",
+          evidence_truncated: false,
+          finished_at_ms: nowMs
+        };
+        this.#ledger.upsertJob(
+          {
+            job_id: entry.job_id,
+            exec_id: entry.exec_id,
+            idempotency_key: entry.idempotency_key,
+            account_id: entry.account_id,
+            state: "FAILED",
+            received_at_ms: entry.received_at_ms,
+            ...(entry.started_at_ms !== undefined ? { started_at_ms: entry.started_at_ms } : {}),
+            updated_at_ms: nowMs,
+            ...(entry.worktree_path !== undefined ? { worktree_path: entry.worktree_path } : {}),
+            result: crashedResult
+          },
+          this.#activeIdempotencyKeys
+        );
+        if (entry.worktree_path && SAFE_JOB_ID_RE.test(entry.job_id)) {
+          this.#orphanJobIdsForCleanup.add(entry.job_id);
+        }
+      }
+    }
   }
 
   get sessionEpoch(): number {
@@ -1161,6 +1211,19 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
     this.#started = true;
     if (this.#credentialProvider instanceof LocalAccountCredentialProvider) {
       await this.#credentialProvider.initialize();
+    }
+    if (this.#orphanJobIdsForCleanup.size > 0) {
+      for (const orphanJobId of [...this.#orphanJobIdsForCleanup]) {
+        this.#orphanJobIdsForCleanup.delete(orphanJobId);
+        try {
+          await this.cleanupWorktree(orphanJobId);
+        } catch (err) {
+          this.#logger.warn("Best-effort orphaned worktree cleanup failed on boot", {
+            jobId: orphanJobId,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
     }
     await this.#connectOnce();
   }
@@ -1284,6 +1347,50 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       };
     }
 
+    if ((entry.state === "RECEIVED" || entry.state === "RUNNING") && !this.#activeIdempotencyKeys.has(entry.idempotency_key)) {
+      const defaultCmd = truncateUtf8WithoutSplitting(
+        Buffer.from(`${this.#options.agyBinary ?? "agy"} -p --output-format stream-json -- <prompt>`, "utf8"),
+        1024
+      ).text;
+      const crashedResult: JobResultPayload = entry.result ?? {
+        job_id: entry.job_id,
+        exec_id: entry.exec_id,
+        idempotency_key: entry.idempotency_key,
+        account_id: entry.account_id,
+        status: "FAILED",
+        exit_code: 1,
+        command: defaultCmd,
+        summary: "RUNNER_CRASHED_BEFORE_COMPLETION",
+        diff_stat: "",
+        evidence_chunk_utf8: "",
+        evidence_truncated: false,
+        finished_at_ms: nowMs
+      };
+      this.#ledger.upsertJob(
+        {
+          job_id: entry.job_id,
+          exec_id: entry.exec_id,
+          idempotency_key: entry.idempotency_key,
+          account_id: entry.account_id,
+          state: "FAILED",
+          received_at_ms: entry.received_at_ms,
+          ...(entry.started_at_ms !== undefined ? { started_at_ms: entry.started_at_ms } : {}),
+          updated_at_ms: nowMs,
+          ...(entry.worktree_path !== undefined ? { worktree_path: entry.worktree_path } : {}),
+          result: crashedResult
+        },
+        this.#activeIdempotencyKeys
+      );
+      return {
+        request_id: requestId,
+        idempotency_key: entry.idempotency_key,
+        job_id: entry.job_id,
+        state: "FAILED",
+        result: crashedResult,
+        responded_at_ms: nowMs
+      };
+    }
+
     return {
       request_id: requestId,
       idempotency_key: entry.idempotency_key,
@@ -1400,8 +1507,11 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
         account_id: req.account_id,
         status: "FAILED",
         exit_code: -1,
-        command: `${this.#options.agyBinary ?? "agy"} -p --output-format stream-json -- <prompt>`,
-        summary: message,
+        command: truncateUtf8WithoutSplitting(
+          Buffer.from(`${this.#options.agyBinary ?? "agy"} -p --output-format stream-json -- <prompt>`, "utf8"),
+          1024
+        ).text,
+        summary: truncateUtf8WithoutSplitting(Buffer.from(message, "utf8"), 16_384).text,
         diff_stat: "",
         evidence_chunk_utf8: truncateUtf8WithoutSplitting(Buffer.from(message, "utf8"), MAX_EVIDENCE_CHUNK_BYTES).text,
         evidence_truncated: false,
@@ -1633,9 +1743,15 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
               streamOutcome.phase = parsed.data.phase;
             }
             if (parsed.data.summary) {
-              streamOutcome.lastSummary = parsed.data.summary;
+              streamOutcome.lastSummary = truncateUtf8WithoutSplitting(
+                Buffer.from(parsed.data.summary, "utf8"),
+                16_384
+              ).text;
             } else if (parsed.data.result) {
-              streamOutcome.lastSummary = parsed.data.result;
+              streamOutcome.lastSummary = truncateUtf8WithoutSplitting(
+                Buffer.from(parsed.data.result, "utf8"),
+                16_384
+              ).text;
             }
           }
         } catch {
@@ -1887,6 +2003,13 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
           summary = summary || `agy exited with code ${exitCode}`;
         }
 
+        const boundedCommand = truncateUtf8WithoutSplitting(Buffer.from(commandLabel, "utf8"), 1024).text;
+        const boundedSummary = truncateUtf8WithoutSplitting(
+          Buffer.from(redactSecrets(summary), "utf8"),
+          16_384
+        ).text;
+        const boundedDiffStat = truncateUtf8WithoutSplitting(Buffer.from(diffStat, "utf8"), 16_384).text;
+
         const resultPayload: JobResultPayload = {
           job_id: req.job_id,
           exec_id: req.exec_id,
@@ -1894,9 +2017,9 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
           account_id: req.account_id,
           status,
           exit_code: exitCode,
-          command: commandLabel,
-          summary: redactSecrets(summary),
-          diff_stat: diffStat,
+          command: boundedCommand,
+          summary: boundedSummary,
+          diff_stat: boundedDiffStat,
           evidence_chunk_utf8: boundedEvidence.text,
           evidence_truncated: boundedEvidence.truncated,
           finished_at_ms: finishedAtMs
@@ -1950,9 +2073,9 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       account_id: req.account_id,
       status,
       exit_code: exitCode,
-      command,
-      summary: redactSecrets(summary),
-      diff_stat: diffStat,
+      command: truncateUtf8WithoutSplitting(Buffer.from(command, "utf8"), 1024).text,
+      summary: truncateUtf8WithoutSplitting(Buffer.from(redactSecrets(summary), "utf8"), 16_384).text,
+      diff_stat: truncateUtf8WithoutSplitting(Buffer.from(diffStat, "utf8"), 16_384).text,
       evidence_chunk_utf8: evidenceChunkUtf8,
       evidence_truncated: evidenceTruncated,
       finished_at_ms: finishedAtMs
@@ -2070,6 +2193,9 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = null;
       if (!this.#stopped) {
+        if (!immediateEpochResync) {
+          this.#sessionEpoch = this.#ledger.initSessionEpoch(this.#activeIdempotencyKeys);
+        }
         void this.#connectOnce();
       }
     }, delayMs);

@@ -1898,4 +1898,188 @@ describe("04/turn-runner & barrel integration", () => {
     assert.equal(writeTxCountBeforeLlm, 2);
     assert.ok(totalWriteTxCount >= 3);
   });
+
+  it("persists audit_recovery execution_kind and restricts agentless audit_recovery turns to non-mutating tools", async () => {
+    const { dir, clock, session, evidenceStore } = setupTestEnv();
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    const now = clock.nowMs();
+    repos.tasks.create({
+      task_id: "task-audit-rec",
+      project_id: "proj-1",
+      source_channel: SourceChannel.RECOVERY,
+      dedup_fingerprint: "audit_recovery:parent-1",
+      task_kind: TaskKind.AUDIT_RECOVERY,
+      requested_tier: AgentTier.MEDIUM,
+      status: TaskStatus.QUEUED,
+      payload_json: "{}",
+      now_ms: now
+    });
+
+    let sawMutatingToolInCompile = false;
+    const toolRegistry = createToolRegistry();
+    toolRegistry.registerBuiltin({
+      name: "read_diag",
+      description: "Read-only diagnostics",
+      inputSchema: z.object({}),
+      mutating: false,
+      allowedWhenTainted: true,
+      async execute() {
+        return { ok: true };
+      }
+    });
+    toolRegistry.registerBuiltin({
+      name: "ops_stage_deploy",
+      description: "Mutating deploy tool",
+      inputSchema: z.object({}),
+      mutating: true,
+      allowedWhenTainted: false,
+      async execute() {
+        return { staged: true };
+      }
+    });
+
+    const budgetBreaker = createBudgetBreaker({
+      session,
+      clock,
+      tierHourlyLimits: { fast: 10_000, medium: 20_000, heavy: 40_000 },
+      globalHourlyLimit: 50_000
+    });
+    const llmClient = createLlmClient({
+      budgetBreaker,
+      clock,
+      transport: {
+        async completeTurn(req) {
+          if (req.tools.some((t) => t.name === "ops_stage_deploy")) {
+            sawMutatingToolInCompile = true;
+          }
+          return {
+            raw_text: "Audit diagnostic complete",
+            parsed_json: null,
+            tool_calls: [],
+            input_tokens: 10,
+            output_tokens: 5,
+            finish_reason: "stop"
+          };
+        }
+      }
+    });
+
+    const runner = createTurnRunner({
+      session,
+      llmClient,
+      toolRegistry,
+      evidenceStore,
+      clock
+    });
+
+    const res = await runner.runTurn({
+      taskId: "task-audit-rec",
+      auditorEvaluate: async () => ({
+        severity: "NONE",
+        reason: "Audit verified",
+        conflict_detected: false
+      })
+    });
+    assert.equal(res.status, TaskStatus.COMPLETED);
+    assert.equal(sawMutatingToolInCompile, false);
+    assert.equal(repos.executions.getById(res.execId ?? "")?.execution_kind, ExecutionKind.AUDIT_RECOVERY);
+  });
+
+  it("keeps tasks.status=RUNNING when a turn stages a non-notification AWAITING_APPROVAL outbox row", async () => {
+    const { dir, clock, session, evidenceStore } = setupTestEnv();
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    const now = clock.nowMs();
+    repos.tasks.create({
+      task_id: "task-staged-deploy",
+      project_id: "proj-1",
+      agent_id: "agent-liaison",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-staged-deploy",
+      requested_tier: AgentTier.MEDIUM,
+      status: TaskStatus.QUEUED,
+      payload_json: "{}",
+      now_ms: now
+    });
+
+    const toolRegistry = createToolRegistry();
+    toolRegistry.registerBuiltin({
+      name: "stage_action",
+      description: "Stage awaiting-approval action outbox",
+      inputSchema: z.object({}),
+      mutating: true,
+      allowedWhenTainted: false,
+      async execute(ctx) {
+        session.withWriteTx((tx) => {
+          tx.prepare(
+            `INSERT INTO executions (
+               exec_id, task_id, execution_kind, step, idempotency_key, status, started_at
+             ) VALUES ('exec-stage-1', ?, 'local_script', 2, 'exec-stage-1:2', 'RUNNING', ?)`
+          ).run(ctx.taskId, clock.nowMs());
+          tx.prepare(
+            `INSERT INTO outbox_effects (
+               outbox_id, exec_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, created_at, updated_at
+             ) VALUES ('ob-stage-1', 'exec-stage-1', ?, 2, 'ob-stage-1:2', 'narin_ops_action', 'host_ops', '{}', 'AWAITING_APPROVAL', ?, ?)`
+          ).run(ctx.taskId, clock.nowMs(), clock.nowMs());
+        });
+        return { staged: true, outbox_id: "ob-stage-1" };
+      }
+    });
+
+    let call = 0;
+    const budgetBreaker = createBudgetBreaker({
+      session,
+      clock,
+      tierHourlyLimits: { fast: 10_000, medium: 20_000, heavy: 40_000 },
+      globalHourlyLimit: 50_000
+    });
+    const llmClient = createLlmClient({
+      budgetBreaker,
+      clock,
+      transport: {
+        async completeTurn() {
+          call += 1;
+          if (call === 1) {
+            return {
+              raw_text: "",
+              parsed_json: null,
+              tool_calls: [{ name: "stage_action", arguments: {} }],
+              input_tokens: 10,
+              output_tokens: 5,
+              finish_reason: "tool_calls"
+            };
+          }
+          return {
+            raw_text: "Awaiting operator approval",
+            parsed_json: null,
+            tool_calls: [],
+            input_tokens: 10,
+            output_tokens: 5,
+            finish_reason: "stop"
+          };
+        }
+      }
+    });
+
+    const runner = createTurnRunner({
+      session,
+      llmClient,
+      toolRegistry,
+      evidenceStore,
+      clock
+    });
+
+    const res = await runner.runTurn({
+      taskId: "task-staged-deploy",
+      allowedTools: ["stage_action"]
+    });
+    assert.equal(res.status, TaskStatus.RUNNING);
+    assert.equal(repos.executions.getById(res.execId ?? "")?.status, ExecutionStatus.COMPLETED);
+    assert.equal(repos.tasks.getById("task-staged-deploy")?.status, TaskStatus.RUNNING);
+  });
 });

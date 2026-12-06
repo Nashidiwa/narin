@@ -1236,4 +1236,172 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
       SecurityError
     );
   });
+
+  it("rejects non-diff text with zero patches, handles deleted '--- ' lines and timestamps, supports renames, and omits owned-repo tools in bot-only mode", async () => {
+    // 1. Plain text without valid file patches must be rejected at scan time
+    assert.throws(
+      () => scanExternalPrDiff({ title: "Not a diff", body: "empty", unifiedDiff: "just plain prose\nno headers" }, 65_536),
+      ValidationError
+    );
+
+    // 2. Deleted '--- ' separator lines + header timestamps + file rename dispatch cleanly
+    const complexDiff = [
+      "diff --git a/docs/old-note.md b/docs/new-note.md",
+      "similarity index 80%",
+      "rename from docs/old-note.md",
+      "rename to docs/new-note.md",
+      "--- a/docs/old-note.md\t2026-01-01 00:00:00",
+      "+++ b/docs/new-note.md\t2026-01-01 00:01:00",
+      "@@ -1,3 +1,3 @@",
+      " # Header",
+      "---- separator",
+      "+--- updated",
+      " body"
+    ].join("\n");
+
+    const scan = scanExternalPrDiff({ title: "Rename note", body: "Clean rename", unifiedDiff: complexDiff }, 65_536);
+    assert.equal(scan.passed, true);
+
+    const { session, clock } = setupDb();
+    const transportCalls: Array<{ method: string; path: string; body: string }> = [];
+    const transport = createMockGitHubTransport((req) => {
+      transportCalls.push({ method: req.method, path: req.path, body: req.body });
+      if (req.method === "POST" && req.path === "/repos/up/repo/forks") {
+        return { status: 202, body: JSON.stringify({ full_name: "bot/repo", owner: { login: "bot" }, name: "repo" }) };
+      }
+      if (req.method === "GET" && req.path.includes("/git/ref/heads/main")) {
+        return { status: 200, body: JSON.stringify({ object: { sha: "base-sha-1" } }) };
+      }
+      if (req.method === "GET" && req.path.includes("/git/commits/base-sha-1")) {
+        return { status: 200, body: JSON.stringify({ sha: "base-sha-1", tree: { sha: "base-tree-1" } }) };
+      }
+      if (req.method === "GET" && req.path.includes("/contents/docs/old-note.md")) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            encoding: "base64",
+            content: Buffer.from("# Header\n--- separator\nbody", "utf8").toString("base64")
+          })
+        };
+      }
+      if (req.method === "POST" && req.path === "/repos/bot/repo/git/blobs") {
+        return { status: 201, body: JSON.stringify({ sha: "blob-new-1" }) };
+      }
+      if (req.method === "POST" && req.path === "/repos/bot/repo/git/trees") {
+        return { status: 201, body: JSON.stringify({ sha: "tree-new-1" }) };
+      }
+      if (req.method === "POST" && req.path === "/repos/bot/repo/git/commits") {
+        return { status: 201, body: JSON.stringify({ sha: "commit-new-1" }) };
+      }
+      if (req.method === "POST" && req.path === "/repos/bot/repo/git/refs") {
+        return { status: 201, body: JSON.stringify({ object: { sha: "commit-new-1" } }) };
+      }
+      if (req.method === "POST" && req.path === "/repos/up/repo/pulls") {
+        return { status: 201, body: JSON.stringify({ number: 88, html_url: "https://github.com/up/repo/pull/88" }) };
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.path}`);
+    });
+
+    const botOnlyPack = createGitHubPack({
+      config: {
+        enabled: true,
+        bot_account: {
+          enabled: true,
+          username: "bot",
+          pat_env_var: "GITHUB_BOT_PAT",
+          require_human_approval: true,
+          max_external_prs_per_hour: 2,
+          max_external_prs_per_day: 5,
+          max_diff_bytes: 65_536
+        }
+      },
+      session,
+      clock,
+      env: { GITHUB_BOT_PAT: "bot-secret-pat" },
+      egressClient: createSafeEgressClient({ lookup: GITHUB_DNS_LOOKUP, request: transport.request })
+    });
+
+    // 3. Bot-only mode without App/owned PAT omits github_create_pr and github_merge_pr
+    const toolNames = botOnlyPack.tools().map((t) => t.name);
+    assert.equal(toolNames.includes("github_create_pr"), false);
+    assert.equal(toolNames.includes("github_merge_pr"), false);
+    assert.equal(toolNames.includes("github_propose_external_fork_pr"), true);
+
+    const proposeTool = botOnlyPack.tools().find((t) => t.name === "github_propose_external_fork_pr")!;
+    const staged = (await proposeTool.execute(
+      makeToolCtx({ taintedContext: false }),
+      {
+        upstream_owner: "up",
+        upstream_repo: "repo",
+        base_branch: "main",
+        head_branch: "docs/rename",
+        title: "Rename note",
+        body: "Clean rename",
+        unified_diff: complexDiff
+      },
+      new AbortController().signal
+    )) as { outbox_id: string };
+
+    approveExternalForkPr(session, staged.outbox_id, {
+      decidedBy: "op-1",
+      shaPrefix: scan.diffSha256.slice(0, 6),
+      nowMs: clock.nowMs()
+    });
+    const botGitHubPort = createGitHubPort({
+      config: {
+        enabled: true,
+        bot_account: {
+          enabled: true,
+          username: "bot",
+          pat_env_var: "GITHUB_BOT_PAT",
+          require_human_approval: true,
+          max_external_prs_per_hour: 2,
+          max_external_prs_per_day: 5,
+          max_diff_bytes: 65_536
+        }
+      },
+      session,
+      env: { GITHUB_BOT_PAT: "bot-secret-pat" },
+      egressClient: createSafeEgressClient({ lookup: GITHUB_DNS_LOOKUP, request: transport.request }),
+      clock
+    });
+    const dispatched = await dispatchApprovedExternalForkPr(
+      session,
+      botGitHubPort,
+      staged.outbox_id,
+      clock.nowMs()
+    );
+    assert.equal(dispatched.htmlUrl, "https://github.com/up/repo/pull/88");
+    const treeCall = transportCalls.find((c) => c.path.endsWith("/git/trees"));
+    assert.ok(treeCall !== undefined);
+    const tree = (JSON.parse(treeCall.body) as { tree: Array<{ path: string; sha: string | null }> }).tree;
+    assert.equal(tree.some((e) => e.path === "docs/new-note.md" && e.sha === "blob-new-1"), true);
+    assert.equal(tree.some((e) => e.path === "docs/old-note.md" && e.sha === null), true);
+
+    // 4. Empty taskId with DB session fails closed as tainted in github_create_pr
+    const ownedPack = createGitHubPack({
+      config: { enabled: true, patFallbackEnvVar: "GITHUB_OWNED_PAT" },
+      session,
+      clock,
+      env: { GITHUB_OWNED_PAT: "owned-pat" }
+    });
+    const createTool = ownedPack.tools().find((t) => t.name === "github_create_pr")!;
+    await assert.rejects(
+      () =>
+        createTool.execute(
+          makeToolCtx({ taskId: "", taintedContext: false }),
+          {
+            owner: "org",
+            repo: "repo",
+            base_branch: "main",
+            head_branch: "feat/x",
+            title: "T",
+            body: "B",
+            files: [{ path: "src/a.ts", content_utf8: "export const a = 1;" }]
+          },
+          new AbortController().signal
+        ),
+      (err: unknown) => err instanceof SecurityError && err.code === "TAINTED_CONTEXT_BLOCKED"
+    );
+  });
 });

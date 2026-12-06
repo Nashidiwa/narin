@@ -45,6 +45,8 @@ export type RecordQuotaExhaustionResult = {
   readonly cooldownUntil: number;
   readonly taskEnteredSleep: boolean;
   readonly emitCoalescedInfo: boolean;
+  readonly taskQuarantined: boolean;
+  readonly taskDisposition: "slept" | "rotated" | "quarantined" | "unchanged";
 };
 
 const AvailableAccountIdsSchema = z.array(NonEmptyStringSchema).optional();
@@ -209,11 +211,39 @@ export function recordQuotaExhaustion(
       .get(input.taskId) as { status?: unknown; quota_retry_count?: unknown } | undefined;
     const isTaskActive =
       taskState?.status === "RUNNING" || taskState?.status === "QUEUED" || taskState?.status === "RECONCILING";
+    const maxRetries = input.maxQuotaRetries ?? DEFAULT_MAX_QUOTA_RETRIES;
+    const quotaRetryCount = Number(taskState?.quota_retry_count ?? 0);
+
+    if (!isTaskActive) {
+      return {
+        cooldownUntil,
+        taskEnteredSleep: false,
+        emitCoalescedInfo: false,
+        taskQuarantined: false,
+        taskDisposition: "unchanged"
+      };
+    }
+
+    if (quotaRetryCount >= maxRetries) {
+      tx.prepare(
+        `UPDATE tasks
+         SET status = 'QUARANTINED_MANUAL',
+             status_reason = 'QUOTA_RETRY_CAP_EXCEEDED',
+             reconcile_deadline_ms = NULL,
+             updated_at = ?
+         WHERE task_id = ?
+           AND status IN ('QUEUED', 'RUNNING', 'RECONCILING')`
+      ).run(input.vpsNowMs, input.taskId);
+      return {
+        cooldownUntil,
+        taskEnteredSleep: false,
+        emitCoalescedInfo: false,
+        taskQuarantined: true,
+        taskDisposition: "quarantined"
+      };
+    }
 
     if (readyCheck === undefined) {
-      if (!isTaskActive) {
-        return { cooldownUntil, taskEnteredSleep: false, emitCoalescedInfo: false };
-      }
       tx.prepare(
         `UPDATE tasks
          SET status = 'SLEEPING_QUOTA',
@@ -238,37 +268,32 @@ export function recordQuotaExhaustion(
         ).run(QUOTA_SLEEP_ALERT_META_KEY, input.vpsNowMs);
         emitCoalescedInfo = true;
       }
-    } else if (isTaskActive) {
-      const maxRetries = input.maxQuotaRetries ?? DEFAULT_MAX_QUOTA_RETRIES;
-      const quotaRetryCount = Number(taskState?.quota_retry_count ?? 0);
-      if (quotaRetryCount >= maxRetries) {
-        tx.prepare(
-          `UPDATE tasks
-           SET status = 'QUARANTINED_MANUAL',
-               status_reason = 'QUOTA_RETRY_CAP_EXCEEDED',
-               reconcile_deadline_ms = NULL,
-               updated_at = ?
-           WHERE task_id = ?
-             AND status IN ('QUEUED', 'RUNNING', 'RECONCILING')`
-        ).run(input.vpsNowMs, input.taskId);
-      } else {
-        tx.prepare(
-          `UPDATE tasks
-           SET status = 'QUEUED',
-               quota_retry_count = quota_retry_count + 1,
-               status_reason = 'QUOTA_ROTATE_NEXT_ACCOUNT',
-               reconcile_deadline_ms = NULL,
-               updated_at = ?
-           WHERE task_id = ?
-             AND status IN ('QUEUED', 'RUNNING', 'RECONCILING')`
-        ).run(input.vpsNowMs, input.taskId);
-      }
+      return {
+        cooldownUntil,
+        taskEnteredSleep,
+        emitCoalescedInfo,
+        taskQuarantined: false,
+        taskDisposition: "slept"
+      };
     }
+
+    tx.prepare(
+      `UPDATE tasks
+       SET status = 'QUEUED',
+           quota_retry_count = quota_retry_count + 1,
+           status_reason = 'QUOTA_ROTATE_NEXT_ACCOUNT',
+           reconcile_deadline_ms = NULL,
+           updated_at = ?
+       WHERE task_id = ?
+         AND status IN ('QUEUED', 'RUNNING', 'RECONCILING')`
+    ).run(input.vpsNowMs, input.taskId);
 
     return {
       cooldownUntil,
-      taskEnteredSleep,
-      emitCoalescedInfo
+      taskEnteredSleep: false,
+      emitCoalescedInfo: false,
+      taskQuarantined: false,
+      taskDisposition: "rotated"
     };
   });
 }
@@ -319,7 +344,7 @@ export function wakeSingleSleepingTask(
         `SELECT 1
          FROM tasks
          WHERE status IN ('QUEUED', 'RUNNING')
-           AND status_reason = 'QUOTA_SINGLE_SLOT_WAKEUP'
+           AND status_reason IN ('QUOTA_SINGLE_SLOT_WAKEUP', 'QUOTA_ROTATE_NEXT_ACCOUNT')
          LIMIT 1`
       )
       .get();
@@ -340,46 +365,47 @@ export function wakeSingleSleepingTask(
       return null;
     }
 
-    const sleeping = tx
-      .prepare(
-        `SELECT task_id, quota_retry_count
-         FROM tasks
-         WHERE status = 'SLEEPING_QUOTA'
-         ORDER BY priority ASC, created_at ASC
-         LIMIT 1`
-      )
-      .get();
+    while (true) {
+      const sleeping = tx
+        .prepare(
+          `SELECT task_id, quota_retry_count
+           FROM tasks
+           WHERE status = 'SLEEPING_QUOTA'
+           ORDER BY priority ASC, created_at ASC
+           LIMIT 1`
+        )
+        .get();
 
-    if (sleeping === undefined) {
-      clearQuotaSleepAlertIfEmpty(tx, validNowMs);
-      return null;
-    }
+      if (sleeping === undefined) {
+        clearQuotaSleepAlertIfEmpty(tx, validNowMs);
+        return null;
+      }
 
-    const taskId = String(sleeping["task_id"]);
-    const quotaRetryCount = Number(sleeping["quota_retry_count"] ?? 0);
+      const taskId = String(sleeping["task_id"]);
+      const quotaRetryCount = Number(sleeping["quota_retry_count"] ?? 0);
 
-    if (quotaRetryCount >= validMaxRetries) {
+      if (quotaRetryCount >= validMaxRetries) {
+        tx.prepare(
+          `UPDATE tasks
+           SET status = 'QUARANTINED_MANUAL',
+               status_reason = 'QUOTA_RETRY_CAP_EXCEEDED',
+               updated_at = ?
+           WHERE task_id = ?`
+        ).run(validNowMs, taskId);
+        continue;
+      }
+
       tx.prepare(
         `UPDATE tasks
-         SET status = 'QUARANTINED_MANUAL',
-             status_reason = 'QUOTA_RETRY_CAP_EXCEEDED',
+         SET status = 'QUEUED',
+             quota_retry_count = quota_retry_count + 1,
+             status_reason = 'QUOTA_SINGLE_SLOT_WAKEUP',
              updated_at = ?
          WHERE task_id = ?`
       ).run(validNowMs, taskId);
-      clearQuotaSleepAlertIfEmpty(tx, validNowMs);
-      return null;
+
+      return taskId;
     }
-
-    tx.prepare(
-      `UPDATE tasks
-       SET status = 'QUEUED',
-           quota_retry_count = quota_retry_count + 1,
-           status_reason = 'QUOTA_SINGLE_SLOT_WAKEUP',
-           updated_at = ?
-       WHERE task_id = ?`
-    ).run(validNowMs, taskId);
-
-    return taskId;
   });
 }
 
@@ -450,7 +476,7 @@ export function createQuotaPoolService(options: CreateQuotaPoolServiceOptions): 
         vpsNowMs
       });
 
-      if (result.taskEnteredSleep) {
+      if (result.taskDisposition === "slept") {
         logger?.info("Quota pool exhausted for provider; task entered SLEEPING_QUOTA", {
           provider,
           accountId: input.accountId,
@@ -459,8 +485,24 @@ export function createQuotaPoolService(options: CreateQuotaPoolServiceOptions): 
           cooldownUntil: result.cooldownUntil,
           emitCoalescedInfo: result.emitCoalescedInfo
         });
-      } else {
+      } else if (result.taskDisposition === "quarantined") {
+        logger?.warn("Quota retry cap exceeded; task transitioned to QUARANTINED_MANUAL", {
+          provider,
+          accountId: input.accountId,
+          taskId: input.taskId,
+          execId: input.execId,
+          cooldownUntil: result.cooldownUntil
+        });
+      } else if (result.taskDisposition === "rotated") {
         logger?.info("Account entered cooldown; task rotated to next ready account", {
+          provider,
+          accountId: input.accountId,
+          taskId: input.taskId,
+          execId: input.execId,
+          cooldownUntil: result.cooldownUntil
+        });
+      } else {
+        logger?.info("Account entered cooldown; task status unchanged", {
           provider,
           accountId: input.accountId,
           taskId: input.taskId,

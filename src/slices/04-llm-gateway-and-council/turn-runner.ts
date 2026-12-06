@@ -784,13 +784,17 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         const initialTainted = task.tainted_context || externalFeedTainted;
         const initialConflict = task.conflict_detected || (parsedInput.conflictDetected ?? false);
 
+        const executionKind =
+          parsedInput.executionKind ??
+          (task.task_kind === TaskKind.AUDIT_RECOVERY ? ExecutionKind.AUDIT_RECOVERY : ExecutionKind.LOCAL_TURN);
+
         const createdExec = executionRepo.create(
           {
             exec_id: execId,
             task_id: task.task_id,
             agent_id: resolvedAgentId,
             account_id: parsedInput.accountId ?? null,
-            execution_kind: parsedInput.executionKind ?? ExecutionKind.LOCAL_TURN,
+            execution_kind: executionKind,
             step,
             idempotency_key: idempotencyKey,
             status: ExecutionStatus.RUNNING,
@@ -812,11 +816,24 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           wtx
         );
 
-        const hasExplicitAllowlist = parsedInput.allowedTools !== undefined || agentAllowedTools !== null;
+        const isAgentlessAuditRecovery =
+          parsedInput.allowedTools === undefined &&
+          agentAllowedTools === null &&
+          task.task_kind === TaskKind.AUDIT_RECOVERY;
+        const hasExplicitAllowlist =
+          parsedInput.allowedTools !== undefined || agentAllowedTools !== null || isAgentlessAuditRecovery;
         const allowedTools =
           parsedInput.allowedTools ??
           agentAllowedTools ??
-          [...toolRegistry.listDescriptors().map((descriptor) => descriptor.name), "escalate_turn"];
+          (isAgentlessAuditRecovery
+            ? [
+                ...toolRegistry
+                  .listDescriptors()
+                  .filter((descriptor) => !descriptor.mutating)
+                  .map((descriptor) => descriptor.name),
+                "escalate_turn"
+              ]
+            : [...toolRegistry.listDescriptors().map((descriptor) => descriptor.name), "escalate_turn"]);
 
         return {
           kind: "ready",
@@ -1756,6 +1773,31 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             },
             wtx
           );
+
+          const pendingActionOutbox = wtx
+            .prepare(
+              `SELECT 1
+               FROM outbox_effects
+               WHERE task_id = ?
+                 AND effect_kind != 'notification'
+                 AND status IN ('AWAITING_APPROVAL', 'PENDING', 'DISPATCHING')
+               LIMIT 1`
+            )
+            .get(preTurn.task.task_id);
+          const activeSiblingExecution = wtx
+            .prepare(
+              `SELECT 1
+               FROM executions
+               WHERE task_id = ?
+                 AND exec_id != ?
+                 AND status IN ('RUNNING', 'RECONCILING')
+               LIMIT 1`
+            )
+            .get(preTurn.task.task_id, preTurn.execId);
+
+          if (pendingActionOutbox !== undefined || activeSiblingExecution !== undefined) {
+            return TaskStatus.RUNNING;
+          }
 
           taskRepo.transitionStatus(
             {

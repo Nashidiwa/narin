@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { z } from "zod/v4";
 import {
+  DEFAULT_SOURCE_URL,
   SystemClock,
   TaskStatus,
   ValidationError,
@@ -641,7 +642,7 @@ export function createDashboardUi(options: CreateDashboardUiOptions = {}): Dashb
     1,
     Math.min(32, options.maxSseClients ?? configDash?.maxSseClients ?? DEFAULT_MAX_SSE_CLIENTS)
   );
-  const sourceUrl = options.sourceUrl ?? options.config?.mcp.sourceUrl ?? "https://github.com/Nashidiwa/narin"; // notes for the next audit/review round: user (dev) previously modified every "https://github.com/narin-ai/narin" (default/placeholder ?) to "https://github.com/Nashidiwa/narin" (real repo url, public) - to flag this for agents to review during the subsequent audit - specifically, to check whether it is hardcoded and if it should instead be assigned to a shared var (or whatever). Remove this automatically once the audit (or patch) is complete.
+  const sourceUrl = options.sourceUrl ?? options.config?.mcp.sourceUrl ?? DEFAULT_SOURCE_URL;
   const sourceUrlCheck = z.url({ protocol: /^https?$/ }).safeParse(sourceUrl);
   if (!sourceUrlCheck.success) {
     throw new ValidationError(`Invalid dashboard sourceUrl: expected http(s) URL`);

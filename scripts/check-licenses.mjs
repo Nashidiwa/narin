@@ -65,18 +65,21 @@ function tokenizeSpdx(expr) {
 function parseSpdxFactor(tokens, state) {
   const tok = tokens[state.pos];
   if (tok === undefined) {
+    state.invalid = true;
     return false;
   }
   if (tok === "(") {
     state.pos += 1;
     const inner = parseSpdxOr(tokens, state);
     if (tokens[state.pos] !== ")") {
+      state.invalid = true;
       return false;
     }
     state.pos += 1;
     return inner;
   }
   if (tok === ")" || tok === "AND" || tok === "OR") {
+    state.invalid = true;
     return false;
   }
   state.pos += 1;
@@ -117,12 +120,51 @@ export function isLicenseExpressionAllowed(rawLicense) {
   if (tokens.length === 0) {
     return { allowed: false, reason: "Empty license expression" };
   }
-  const state = { pos: 0 };
-  const allowed = parseSpdxOr(tokens, state) && state.pos === tokens.length;
+  const state = { pos: 0, invalid: false };
+  const allowed = parseSpdxOr(tokens, state) && !state.invalid && state.pos === tokens.length;
   if (!allowed) {
     return { allowed: false, reason: `License "${expr}" is outside strict allowlist` };
   }
   return { allowed: true, expr };
+}
+
+function extractNpmAliasTarget(spec) {
+  if (typeof spec !== "string") {
+    return null;
+  }
+  const trimmed = spec.trim();
+  if (!trimmed.startsWith("npm:")) {
+    return null;
+  }
+  const rest = trimmed.slice(4);
+  if (rest.startsWith("@")) {
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx <= 1) {
+      return rest;
+    }
+    const atIdx = rest.indexOf("@", slashIdx + 1);
+    return atIdx === -1 ? rest : rest.slice(0, atIdx);
+  }
+  const atIdx = rest.indexOf("@");
+  return atIdx === -1 ? rest : rest.slice(0, atIdx);
+}
+
+function hasActiveMplExhibitB(text) {
+  let normalized = text.replace(/\r\n/g, "\n");
+  const isFullMpl20Text =
+    /\bMozilla Public License\s+Version\s+2\.0\b/i.test(normalized) &&
+    /\b1\.\s+Definitions\b/i.test(normalized) &&
+    /\b13\.\s+Miscellaneous\b/i.test(normalized);
+  if (isFullMpl20Text) {
+    normalized = normalized
+      .replace(/1\.6\.\s*"Incompatible With Secondary Licenses"[\s\S]*?(?=\n\s*1\.7\.)/i, "")
+      .replace(/3\.3\.[\s\S]*?(?=\n\s*(?:3\.4\.|4\.|13\.))/i, "")
+      .replace(
+        /Exhibit B\s*[-–—]\s*"Incompatible With Secondary Licenses"\s*Notice[\s\S]*?defined by the Mozilla Public License,\s*v\.\s*2\.0\./i,
+        ""
+      );
+  }
+  return /Incompatible\s+With\s+Secondary\s+Licenses/i.test(normalized);
 }
 
 function collectInstalledPackages(nodeModulesDir) {
@@ -183,7 +225,7 @@ function scanPackageLicenseAndNoticeFiles(pkgDir, depth = 0) {
     }
     if (/^license(?:\.|$)/i.test(entry.name)) {
       licenseFiles.push(fullPath);
-    } else if (/^notice(?:\.(?:txt|md))?$/i.test(entry.name) || /thirdpartynotice/i.test(entry.name)) {
+    } else if (/^notices?(?:\.[a-z0-9]+)?$/i.test(entry.name) || /thirdpartynotice/i.test(entry.name)) {
       noticeFiles.push(fullPath);
     }
   }
@@ -241,14 +283,19 @@ export function auditLicenses(rootDir = process.cwd()) {
 
   for (const section of ["dependencies", "devDependencies", "optionalDependencies"]) {
     const deps = rootPkg[section] ?? {};
-    for (const depName of Object.keys(deps)) {
+    for (const [depName, depSpec] of Object.entries(deps)) {
       if (BANNED_PACKAGE_NAMES.has(depName)) {
         violations.push(`package.json ${section}: banned package "${depName}"`);
+      }
+      const aliasTarget = extractNpmAliasTarget(depSpec);
+      if (aliasTarget && BANNED_PACKAGE_NAMES.has(aliasTarget)) {
+        violations.push(`package.json ${section}: banned package alias "${depName}" -> "${aliasTarget}"`);
       }
     }
   }
 
   const devPackagePaths = new Set();
+  const runtimeApacheNoticePackages = new Set();
   const runtimeApacheNotices = [];
   const lockPath = path.join(rootDir, "package-lock.json");
   if (fs.existsSync(lockPath)) {
@@ -265,6 +312,9 @@ export function auditLicenses(rootDir = process.cwd()) {
       const pkgName = pkgPath.replace(/^.*node_modules\//, "");
       if (BANNED_PACKAGE_NAMES.has(pkgName)) {
         violations.push(`package-lock.json (${pkgPath}): banned package "${pkgName}"`);
+      }
+      if (meta && typeof meta.name === "string" && BANNED_PACKAGE_NAMES.has(meta.name)) {
+        violations.push(`package-lock.json (${pkgPath}): banned package name "${meta.name}"`);
       }
       const check = isLicenseExpressionAllowed(meta.license);
       if (!check.allowed) {
@@ -285,32 +335,60 @@ export function auditLicenses(rootDir = process.cwd()) {
     const check = isLicenseExpressionAllowed(pkg.license);
     if (!check.allowed) {
       violations.push(`node_modules (${pkgName}): ${check.reason}`);
-    } else if (/\bApache-2\.0\b/.test(check.expr)) {
-      const noticeResult = checkApacheNoticePreservation(item.dir, pkgName, rootDir);
-      if (!noticeResult.ok) {
-        violations.push(noticeResult.error);
-      } else if (noticeResult.preservedNotices.length > 0) {
-        noticesToPreserve.push(...noticeResult.preservedNotices);
-        const relPosixPath = path.relative(rootDir, item.dir).replace(/\\/g, "/");
-        if (!devPackagePaths.has(relPosixPath)) {
-          runtimeApacheNotices.push(...noticeResult.preservedNotices);
+    } else {
+      if (/\bMPL-2\.0\b/.test(check.expr)) {
+        const { licenseFiles, noticeFiles } = scanPackageLicenseAndNoticeFiles(item.dir, 0);
+        for (const filePath of [...licenseFiles, ...noticeFiles]) {
+          try {
+            const text = fs.readFileSync(filePath, "utf8");
+            if (hasActiveMplExhibitB(text)) {
+              violations.push(
+                `node_modules (${pkgName}): MPL-2.0 Exhibit B ("Incompatible With Secondary Licenses") detected in ${path.relative(rootDir, filePath)}`
+              );
+            }
+          } catch {
+            // Ignore unreadable file if already non-regular
+          }
+        }
+      }
+      if (/\bApache-2\.0\b/.test(check.expr)) {
+        const noticeResult = checkApacheNoticePreservation(item.dir, pkgName, rootDir);
+        if (!noticeResult.ok) {
+          violations.push(noticeResult.error);
+        } else if (noticeResult.preservedNotices.length > 0) {
+          noticesToPreserve.push(...noticeResult.preservedNotices);
+          const relPosixPath = path.relative(rootDir, item.dir).replace(/\\/g, "/");
+          if (!devPackagePaths.has(relPosixPath)) {
+            runtimeApacheNotices.push(...noticeResult.preservedNotices);
+            runtimeApacheNoticePackages.add(pkgName.toLowerCase());
+          }
         }
       }
     }
   }
 
-  if (auditedLockPackages > 0 && auditedNodeModules === 0) {
-    violations.push("node_modules directory is missing or empty while package-lock.json declares packages");
+  const hasRuntimeDeps = Object.keys(rootPkg.dependencies ?? {}).length > 0;
+  if ((auditedLockPackages > 0 || hasRuntimeDeps) && auditedNodeModules === 0) {
+    violations.push("node_modules directory is missing or empty while dependencies are declared");
   }
 
   if (runtimeApacheNotices.length > 0) {
     const rootNoticePath = path.join(rootDir, "NOTICE");
-    const hasRootNotice =
-      fs.existsSync(rootNoticePath) && fs.readFileSync(rootNoticePath, "utf8").trim().length > 0;
+    const rootNoticeText = fs.existsSync(rootNoticePath) ? fs.readFileSync(rootNoticePath, "utf8") : "";
+    const hasRootNotice = rootNoticeText.trim().length > 0;
     if (!hasRootNotice) {
       violations.push(
         `Root NOTICE file is required to preserve runtime Apache-2.0 NOTICE(s): ${runtimeApacheNotices.join(", ")}`
       );
+    } else {
+      const lowerNotice = rootNoticeText.toLowerCase();
+      for (const pkgName of runtimeApacheNoticePackages) {
+        if (!lowerNotice.includes(pkgName)) {
+          violations.push(
+            `Root NOTICE file must reference runtime Apache-2.0 package attribution for "${pkgName}"`
+          );
+        }
+      }
     }
   }
 

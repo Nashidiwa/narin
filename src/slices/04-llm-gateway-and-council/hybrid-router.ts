@@ -5,6 +5,7 @@ import {
   AgentTierSchema,
   ApprovalError,
   ConflictError,
+  DEFAULT_SOURCE_URL,
   OutboxEffectKind,
   OutboxStatus,
   ProjectStatus,
@@ -45,7 +46,6 @@ import {
 import { AgentStatusSchema } from "../03-governance-and-memory/index.ts";
 
 const HOUR_MS = 3_600_000;
-const DEFAULT_SOURCE_URL = "https://github.com/Nashidiwa/narin"; // notes for the next audit/review round: user (dev) previously modified every "https://github.com/narin-ai/narin" (default/placeholder ?) to "https://github.com/Nashidiwa/narin" (real repo url, public) - to flag this for agents to review during the subsequent audit - specifically, to check whether it is hardcoded and if it should instead be assigned to a shared var (or whatever). Remove this automatically once the audit (or patch) is complete.
 const DEFAULT_APP_VERSION = "1.0.0";
 const DEFAULT_PROVIDER = "antigravity";
 
