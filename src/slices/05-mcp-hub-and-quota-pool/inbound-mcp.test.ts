@@ -375,7 +375,7 @@ describe("05/inbound-mcp Streamable HTTP /mcp router", () => {
     const caps = readClient.getServerCapabilities();
     assert.deepEqual(caps?.tools, { listChanged: false });
     assert.deepEqual(caps?.experimental?.agplSourceOffer, {
-      license: "AGPL-3.0",
+      license: "AGPL-3.0-or-later",
       sourceUrl: SOURCE_URL
     });
     assert.deepEqual(readClient.getServerVersion(), { name: "narin-mcp-hub", version: "1.0.0" });

@@ -1015,8 +1015,67 @@ describe("shared/ssrf", () => {
           maxDecompressedBytes: 4096,
           timeoutMs: 40
         }),
-      (err: unknown) => err instanceof SecurityError && /timed out/i.test(err.message)
+      (err: unknown) =>
+        err instanceof SecurityError &&
+        err.code === "EGRESS_TIMEOUT" &&
+        err.details?.["pre_first_byte"] === false &&
+        /timed out/i.test(err.message)
     );
     assert.equal(observedAgent, false);
+  });
+
+  it("matches bracketed IPv6 host:port allowlist entries and marks mid-stream closes as post-dispatch", async () => {
+    const v6Allowed = validateIpForPolicy({
+      rawIp: "::1",
+      targetHostname: "::1",
+      targetPort: 11434,
+      protocol: "http:",
+      policy: "loopback_allowlisted",
+      allowlistedHosts: ["[::1]:11434"]
+    });
+    assert.equal(v6Allowed.address, "::1");
+
+    const abortingClient = createSafeEgressClient({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: (_protocol, _options, callback) => {
+        const req = new EventEmitter() as unknown as ClientRequest;
+        req.write = () => true;
+        req.end = () => {
+          queueMicrotask(() => {
+            const res = new EventEmitter() as unknown as IncomingMessage;
+            res.statusCode = 200;
+            res.headers = {};
+            res.complete = false;
+            res.destroy = () => res;
+            res.resume = () => res;
+            res.pause = () => res;
+            callback(res);
+            queueMicrotask(() => {
+              res.emit("close");
+            });
+          });
+          return req;
+        };
+        req.destroy = () => req;
+        return req;
+      }
+    });
+
+    await assert.rejects(
+      () =>
+        abortingClient.fetchSafe({
+          url: "https://example.com/drop",
+          method: "GET",
+          policy: "public_https",
+          maxRedirects: 0,
+          maxBodyBytes: 4096,
+          maxDecompressedBytes: 4096,
+          timeoutMs: 5000
+        }),
+      (err: unknown) =>
+        err instanceof SecurityError &&
+        err.code === "EGRESS_STREAM_ABORTED" &&
+        err.details?.["pre_first_byte"] === false
+    );
   });
 });

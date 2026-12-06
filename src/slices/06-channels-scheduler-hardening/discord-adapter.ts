@@ -192,6 +192,12 @@ export function buildOceanicClientOptions(input: BuildOceanicClientOptionsInput)
   return {
     auth,
     disableCache: "no-warning",
+    allowedMentions: {
+      everyone: false,
+      roles: false,
+      users: false,
+      repliedUser: false
+    },
     collectionLimits: { ...ZERO_OCEANIC_COLLECTION_LIMITS },
     gateway: {
       intents: input.intents ?? [...MINIMAL_DISCORD_INTENTS],
@@ -269,11 +275,24 @@ function isSleepingQuotaInfoNotice(notice: OutboundChannelNotice): boolean {
   );
 }
 
-function readDaemonMetaValue(session: DbSession, key: string): string | undefined {
+function readDaemonMetaEntry(
+  session: DbSession,
+  key: string
+): { readonly value: string; readonly updatedAt: number } | undefined {
   return session.withReadTx((tx) => {
-    const row = tx.prepare("SELECT meta_value FROM daemon_meta WHERE meta_key = ?").get(key);
-    return typeof row?.["meta_value"] === "string" ? row["meta_value"] : undefined;
+    const row = tx.prepare("SELECT meta_value, updated_at FROM daemon_meta WHERE meta_key = ?").get(key);
+    if (typeof row?.["meta_value"] !== "string" || typeof row?.["updated_at"] !== "number") {
+      return undefined;
+    }
+    return {
+      value: row["meta_value"],
+      updatedAt: row["updated_at"]
+    };
   });
+}
+
+function readDaemonMetaValue(session: DbSession, key: string): string | undefined {
+  return readDaemonMetaEntry(session, key)?.value;
 }
 
 function writeDaemonMetaValue(session: DbSession, key: string, value: string, nowMs: number): void {
@@ -671,13 +690,19 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
       if (isQuotaAlert) {
         let isCoalesced = false;
         if (session) {
-          const activeFlag = readDaemonMetaValue(session, QUOTA_SLEEP_ALERT_META_KEY);
-          if (activeFlag === "0") {
+          const activeEntry = readDaemonMetaEntry(session, QUOTA_SLEEP_ALERT_META_KEY);
+          if (activeEntry?.value === "0") {
             sleepingQuotaCoalescedMem = false;
             writeDaemonMetaValue(session, DISCORD_QUOTA_ALERT_COALESCED_KEY, "0", nowMs);
+          } else {
+            const alreadySent = readDaemonMetaValue(session, DISCORD_QUOTA_ALERT_COALESCED_KEY);
+            if (activeEntry?.value === "1") {
+              const currentEpisode = `episode:${activeEntry.updatedAt}`;
+              isCoalesced = alreadySent === currentEpisode;
+            } else {
+              isCoalesced = alreadySent === "1" || sleepingQuotaCoalescedMem;
+            }
           }
-          const alreadySent = readDaemonMetaValue(session, DISCORD_QUOTA_ALERT_COALESCED_KEY);
-          isCoalesced = alreadySent === "1" || sleepingQuotaCoalescedMem;
         } else {
           isCoalesced = sleepingQuotaCoalescedMem;
         }
@@ -761,7 +786,10 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
       if (isQuotaAlert) {
         sleepingQuotaCoalescedMem = true;
         if (session) {
-          writeDaemonMetaValue(session, DISCORD_QUOTA_ALERT_COALESCED_KEY, "1", clock.nowMs());
+          const activeEntry = readDaemonMetaEntry(session, QUOTA_SLEEP_ALERT_META_KEY);
+          const episodeMarker =
+            activeEntry?.value === "1" ? `episode:${activeEntry.updatedAt}` : "1";
+          writeDaemonMetaValue(session, DISCORD_QUOTA_ALERT_COALESCED_KEY, episodeMarker, clock.nowMs());
         }
       }
 

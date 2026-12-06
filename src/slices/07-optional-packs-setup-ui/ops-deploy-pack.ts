@@ -38,6 +38,7 @@ import {
   wrapUntrustedExternalContent,
   type TurnSecurityContext
 } from "../04-llm-gateway-and-council/index.ts";
+import { isStrictSemverPatchIncrement } from "../06-channels-scheduler-hardening/index.ts";
 
 export const DEFAULT_EVIDENCE_DIR = "/var/lib/narin/evidence";
 export const DEFAULT_PROBE_WINDOW_MS = 30_000;
@@ -323,7 +324,12 @@ export async function stageCandidateRelease(
     stageDeploy: (
       appId: string,
       sha: string
-    ) => Promise<Pick<HostOpsStageResult, "exitCode" | "smokePassed" | "stagedPath">>;
+    ) => Promise<
+      Pick<
+        HostOpsStageResult,
+        "exitCode" | "smokePassed" | "stagedPath" | "activeVersion" | "candidateVersion" | "verifiedPatchRelease"
+      >
+    >;
   },
   verifyEvidenceFn: (evidencePath: string) => { readonly exitCode: number },
   input: StageCandidateInput
@@ -347,8 +353,14 @@ export async function stageCandidateRelease(
     throw new VerificationError(`VerificationError: verify_release non-zero exit_code ${verified.exitCode}`);
   }
 
+  const patchVerified =
+    stageResult.verifiedPatchRelease === true ||
+    (typeof stageResult.activeVersion === "string" &&
+      typeof stageResult.candidateVersion === "string" &&
+      isStrictSemverPatchIncrement(stageResult.activeVersion, stageResult.candidateVersion));
   const autoEligible =
     input.isPatchRelease &&
+    patchVerified &&
     !input.taintedContext &&
     input.autoPromotePatchApps.includes(input.appId);
   const initialStatus = autoEligible ? "PENDING" : "AWAITING_APPROVAL";

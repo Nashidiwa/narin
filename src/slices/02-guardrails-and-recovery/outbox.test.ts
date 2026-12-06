@@ -415,4 +415,51 @@ describe("02/outbox transactional outbox", () => {
       ["exec-rem-run:1", "exec-rem-rec:3"]
     );
   });
+
+  it("rejects stageExecutionAndOutbox with ConflictError when task is terminal, vetoed, quarantined, or reconciling", () => {
+    const { session, repos, clock } = setupDb();
+    const outbox = createOutboxDispatcher({ session, clock });
+
+    const blockedStatuses = [
+      TaskStatus.FAILED,
+      TaskStatus.VETO_BLOCKING,
+      TaskStatus.QUARANTINED_MANUAL,
+      TaskStatus.RECONCILING,
+      TaskStatus.COMPLETED
+    ] as const;
+
+    for (let i = 0; i < blockedStatuses.length; i++) {
+      const status = blockedStatuses[i]!;
+      const taskId = `t-blocked-${i}`;
+      repos.tasks.create({
+        task_id: taskId,
+        project_id: "proj-1",
+        source_channel: SourceChannel.CLI,
+        dedup_fingerprint: `fp-blocked-${i}`,
+        status,
+        ...(status === TaskStatus.RECONCILING ? { reconcile_deadline_ms: clock.nowMs() + 900_000 } : {}),
+        payload_json: "{}",
+        now_ms: clock.nowMs()
+      });
+
+      assert.throws(
+        () =>
+          outbox.stageEffect({
+            execId: `exec-blocked-${i}`,
+            outboxId: `ob-blocked-${i}`,
+            taskId,
+            executionKind: ExecutionKind.LOCAL_SCRIPT,
+            step: 1,
+            effectKind: OutboxEffectKind.NARIN_OPS_ACTION,
+            targetChannel: "ops:app",
+            payload: { action: "restart" }
+          }),
+        (err: unknown) => err instanceof Error && err.name === "ConflictError"
+      );
+
+      assert.equal(repos.executions.getById(`exec-blocked-${i}`), undefined);
+      assert.equal(outbox.getById(`ob-blocked-${i}`), undefined);
+      assert.equal(repos.tasks.getById(taskId)?.status, status);
+    }
+  });
 });

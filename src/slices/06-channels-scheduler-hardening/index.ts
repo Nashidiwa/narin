@@ -93,6 +93,7 @@ export {
   createOpsShimClient,
   encodeOpsIpcFrame,
   isSelfProtectedUnit,
+  isStrictSemverPatchIncrement,
   normalizeServiceUnitName,
   readOpsIpcFrame,
   type OpsIpcRequest,

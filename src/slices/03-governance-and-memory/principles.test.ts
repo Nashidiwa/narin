@@ -215,6 +215,16 @@ describe("03/principles createPrecedentGovernance", () => {
       assert.equal(gov.listPendingPrecedents().length, 0);
 
       assert.throws(() => gov.approvePrecedent(staged.proposal_id, "operator-carol"), ApprovalError);
+
+      assert.throws(
+        () =>
+          gov.submitPrecedent({
+            source_task_id: "nonexistent-task-fk",
+            rule_text: "[2026-11-29] Reject invalid foreign key references cleanly.",
+            rationale: "Ensures SQLite FOREIGN KEY constraint failures map to ValidationError."
+          }),
+        ValidationError
+      );
     } finally {
       session.close();
     }

@@ -259,7 +259,12 @@ describe("07-optional-packs-setup-ui setup-wizard", () => {
     assert.match(narinService, /User=narin/);
     assert.match(narinService, /MemoryMax=256M/);
     assert.match(narinService, /--max-old-space-size=128 --optimize-for-size/);
+    assert.equal(/LoadCredential=ops_ipc_token/.test(narinService), false);
+    assert.match(narinService, /NARIN_OPS_TOKEN_ONCE_FILE=\/run\/narin\/ops_ipc_token\.once/);
+    assert.match(narinService, /NARIN_REQUIRE_ONESHOT_OPS_TOKEN=1/);
     assert.match(narinOpsService, /MemoryMax=64M/);
+    assert.match(narinOpsService, /LimitCORE=0/);
+    assert.match(narinOpsService, /libnarin_nondumpable\.so/);
     assert.match(narinOpsSocket, /SocketGroup=narin-ops/);
     assert.match(tmpfiles, /d \/var\/lib\/narin 0750 narin narin -/);
     assert.match(installSh, /install -d -o narin -g narin -m 0750 '\/var\/lib\/narin'/);

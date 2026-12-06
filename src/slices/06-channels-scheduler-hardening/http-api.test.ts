@@ -210,7 +210,7 @@ describe("06/http-api server, auth, AGPL-3.0 Section 13, /mcp, /bridge/ws, and /
     assert.equal(sourceRes.status, 200);
     assert.equal(sourceRes.headers["link"], `<${SOURCE_URL}>; rel="source"`);
     const sourceJson = JSON.parse(sourceRes.body) as Record<string, unknown>;
-    assert.equal(sourceJson["license"], "AGPL-3.0");
+    assert.equal(sourceJson["license"], "AGPL-3.0-or-later");
     assert.equal(sourceJson["source_url"], SOURCE_URL);
     assert.equal(sourceJson["version"], "1.0.0");
     assert.equal(sourceJson["commit"], "abc1234");

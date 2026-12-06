@@ -1429,6 +1429,42 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
 
     this.#activeIdempotencyKeys.add(req.idempotency_key);
     try {
+      const abortOnStopIfNeeded = async (reason: string): Promise<BridgeCompletionEvent | null> => {
+        if (!this.#stopped) {
+          return null;
+        }
+        const abortedAtMs = this.#clock.nowMs();
+        const abortedResult = this.#syntheticTerminalEvent(req, "ABORTED", -1, reason, "");
+        this.#ledger.upsertJob(
+          {
+            job_id: req.job_id,
+            exec_id: req.exec_id,
+            idempotency_key: req.idempotency_key,
+            account_id: req.account_id,
+            state: "ABORTED",
+            received_at_ms: receivedAtMs,
+            updated_at_ms: abortedAtMs,
+            worktree_path: worktreePath,
+            result: abortedResult
+          },
+          this.#activeIdempotencyKeys
+        );
+        if (worktreeCreated && !worktreeCleaned) {
+          await this.#worktreeRunner.removeWorktree({
+            repoDir: this.#options.repoDir,
+            worktreePath,
+            branchName
+          });
+          worktreeCleaned = true;
+        }
+        return abortedResult;
+      };
+
+      const preSetupStop = await abortOnStopIfNeeded("Runner stopping before worktree setup");
+      if (preSetupStop !== null) {
+        return preSetupStop;
+      }
+
       fs.mkdirSync(this.#options.worktreesDir, { recursive: true });
       await this.#worktreeRunner.createWorktree({
         repoDir: this.#options.repoDir,
@@ -1439,8 +1475,18 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       });
       worktreeCreated = true;
 
+      const postWorktreeStop = await abortOnStopIfNeeded("Runner stopping after worktree setup");
+      if (postWorktreeStop !== null) {
+        return postWorktreeStop;
+      }
+
       this.#injectPermissionsSettings(worktreePath, req.permissions_allow);
       const profile = await this.#credentialProvider.prepareProfile(req.account_id);
+
+      const postProfileStop = await abortOnStopIfNeeded("Runner stopping before agy spawn");
+      if (postProfileStop !== null) {
+        return postProfileStop;
+      }
 
       const pendingAbortReason = this.#pendingAborts.get(req.job_id);
       if (pendingAbortReason !== undefined) {
@@ -1934,6 +1980,9 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
 
         if (streamOutcome.quotaError && terminationKind === "NONE" && exitCode !== 0) {
           const scrubbedErrorCode = boundErrorCode(redactSecrets(streamOutcome.quotaError.error_code));
+          const scrubbedErrorKind = streamOutcome.quotaError.error_kind
+            ? redactSecrets(streamOutcome.quotaError.error_kind).slice(0, 128)
+            : undefined;
           const quotaPayload = {
             job_id: req.job_id,
             exec_id: req.exec_id,
@@ -1942,7 +1991,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
             retry_after_ms: streamOutcome.quotaError.retry_after_ms,
             opaque_error: streamOutcome.quotaError.opaque_error,
             error_code: scrubbedErrorCode,
-            ...(streamOutcome.quotaError.error_kind ? { error_kind: streamOutcome.quotaError.error_kind } : {}),
+            ...(scrubbedErrorKind ? { error_kind: scrubbedErrorKind } : {}),
             occurred_at_ms: finishedAtMs
           };
           this.#ledger.upsertJob(
@@ -2109,6 +2158,16 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       wsOptions.servername = this.#options.tls.servername;
     }
 
+    if (this.#ws !== null) {
+      const prior = this.#ws;
+      this.#ws = null;
+      try {
+        prior.close(1000, "SUPERSEDED_LOCAL_CONNECT");
+      } catch {
+        prior.terminate();
+      }
+    }
+
     const socket = this.#createWebSocket(this.#options.bridgeUrl, wsOptions);
     this.#ws = socket;
 
@@ -2122,6 +2181,15 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       };
 
       socket.on("open", () => {
+        if (this.#ws !== socket || this.#stopped) {
+          try {
+            socket.close(1000, "STALE_SOCKET_OPEN");
+          } catch {
+            socket.terminate();
+          }
+          doneReady();
+          return;
+        }
         this.#reconnectAttempt = 0;
         const hello: WorkerHelloFrame = {
           type: "WORKER_HELLO",
@@ -2138,16 +2206,25 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       });
 
       socket.on("message", (rawData) => {
+        if (this.#ws !== socket) {
+          return;
+        }
         const text = typeof rawData === "string" ? rawData : rawData.toString("utf8");
         this.#handleIncomingWsMessage(socket, text);
       });
 
       socket.on("close", (code, reasonBuf) => {
-        if (this.#ws === socket) {
+        const wasCurrent = this.#ws === socket;
+        if (wasCurrent) {
           this.#ws = null;
         }
         const reason = reasonBuf.toString("utf8");
-        this.#logger.info("Bridge WebSocket closed", { code, reason });
+        this.#logger.info("Bridge WebSocket closed", { code, reason, wasCurrent });
+
+        if (!wasCurrent) {
+          doneReady();
+          return;
+        }
 
         if (code === 4009 && reason.startsWith("STALE_SESSION_EPOCH:")) {
           const parsedFloor = Number.parseInt(reason.slice("STALE_SESSION_EPOCH:".length), 10);
@@ -2205,7 +2282,37 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       return;
     }
-    socket.send(JSON.stringify(frame));
+    const maxSerializedBytes = 2_400_000;
+    let serialized = JSON.stringify(frame);
+    if (
+      Buffer.byteLength(serialized, "utf8") > maxSerializedBytes &&
+      "evidence_chunk_utf8" in frame &&
+      typeof frame.evidence_chunk_utf8 === "string"
+    ) {
+      let chunkBuf = Buffer.from(frame.evidence_chunk_utf8, "utf8");
+      while (chunkBuf.length > 0 && Buffer.byteLength(serialized, "utf8") > maxSerializedBytes) {
+        const currentSerializedLen = Buffer.byteLength(serialized, "utf8");
+        const targetBytes = Math.min(
+          chunkBuf.length - 1,
+          Math.max(0, Math.floor((chunkBuf.length * (maxSerializedBytes - 32_768)) / currentSerializedLen))
+        );
+        chunkBuf = Buffer.from(truncateUtf8WithoutSplitting(chunkBuf, targetBytes).text, "utf8");
+        const boundedFrame = {
+          ...frame,
+          evidence_chunk_utf8: chunkBuf.toString("utf8"),
+          evidence_truncated: true
+        };
+        serialized = JSON.stringify(boundedFrame);
+      }
+      if (Buffer.byteLength(serialized, "utf8") > maxSerializedBytes) {
+        serialized = JSON.stringify({
+          ...frame,
+          evidence_chunk_utf8: "",
+          evidence_truncated: true
+        });
+      }
+    }
+    socket.send(serialized);
   }
 
   #handleIncomingWsMessage(socket: WebSocketLike, rawText: string): void {

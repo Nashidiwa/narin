@@ -160,7 +160,7 @@ function hasActiveMplExhibitB(text) {
       .replace(/1\.6\.\s*"Incompatible With Secondary Licenses"[\s\S]*?(?=\n\s*1\.7\.)/i, "")
       .replace(/3\.3\.[\s\S]*?(?=\n\s*(?:3\.4\.|4\.|13\.))/i, "")
       .replace(
-        /Exhibit B\s*[-–—]\s*"Incompatible With Secondary Licenses"\s*Notice[\s\S]*?defined by the Mozilla Public License,\s*v\.\s*2\.0\./i,
+        /Exhibit B\s*[-\u2013\u2014]\s*"Incompatible With Secondary Licenses"\s*Notice[\s\S]*?defined by the Mozilla Public License,\s*v\.\s*2\.0\./i,
         ""
       );
   }
@@ -305,7 +305,7 @@ export function auditLicenses(rootDir = process.cwd()) {
       if (!pkgPath) {
         continue;
       }
-      if (meta && meta.dev === true) {
+      if (meta && (meta.dev === true || meta.devOptional === true)) {
         devPackagePaths.add(pkgPath.replace(/\\/g, "/"));
       }
       auditedLockPackages += 1;

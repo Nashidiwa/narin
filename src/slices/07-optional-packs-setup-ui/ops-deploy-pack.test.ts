@@ -558,7 +558,98 @@ describe("07/ops-deploy-pack FORK-6 staging gate, taint guard, and 30s auto-roll
       IdempotencyError
     );
 
-    // 7. Auto-promote patch app stages directly to PENDING when untainted & is_patch_release=true
+    // 7. Auto-promote patch app stays AWAITING_APPROVAL when stageDeploy lacks verified semver patch increment,
+    //    and stages directly to PENDING when stageDeploy returns verifiedPatchRelease / strict semver patch increment.
+    fx.repos.tasks.create({
+      task_id: "task-patch-unverified",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-patch-unverified",
+      status: TaskStatus.RUNNING,
+      requested_tier: "medium",
+      payload_json: "{}",
+      now_ms: fx.clock.advanceBy(1000)
+    });
+    const unverifiedStage = await stageCandidateRelease(
+      fx.session,
+      hostOps,
+      (p) => fx.evidenceStore.verifyEvidenceHeader(p),
+      {
+        execId: "exec-patch-unverified",
+        outboxId: "ob-patch-unverified",
+        taskId: "task-patch-unverified",
+        agentId: null,
+        appId: "patch-app",
+        artifactSha256: SHA_B,
+        evidencePath: smokeOut.evidence_path,
+        isPatchRelease: true,
+        autoPromotePatchApps: ["patch-app"],
+        taintedContext: false,
+        nowMs: fx.clock.nowMs()
+      }
+    );
+    assert.equal(unverifiedStage.status, "AWAITING_APPROVAL");
+
+    const minorOnlyHostOps = createFakeHostOps({
+      async stageDeploy(appId, artifactSha256) {
+        return {
+          exitCode: 0,
+          appId,
+          artifactSha256,
+          stagedPath: `/opt/apps/${appId}/releases/${artifactSha256}`,
+          smokePassed: true,
+          output: "smoke ok",
+          activeVersion: "1.2.3",
+          candidateVersion: "1.3.0",
+          verifiedPatchRelease: false
+        };
+      }
+    });
+    fx.repos.tasks.create({
+      task_id: "task-patch-minor",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-patch-minor",
+      status: TaskStatus.RUNNING,
+      requested_tier: "medium",
+      payload_json: "{}",
+      now_ms: fx.clock.advanceBy(1000)
+    });
+    const minorStage = await stageCandidateRelease(
+      fx.session,
+      minorOnlyHostOps,
+      (p) => fx.evidenceStore.verifyEvidenceHeader(p),
+      {
+        execId: "exec-patch-minor",
+        outboxId: "ob-patch-minor",
+        taskId: "task-patch-minor",
+        agentId: null,
+        appId: "patch-app",
+        artifactSha256: SHA_B,
+        evidencePath: smokeOut.evidence_path,
+        isPatchRelease: true,
+        autoPromotePatchApps: ["patch-app"],
+        taintedContext: false,
+        nowMs: fx.clock.nowMs()
+      }
+    );
+    assert.equal(minorStage.status, "AWAITING_APPROVAL");
+
+    const verifiedPatchHostOps = createFakeHostOps({
+      async stageDeploy(appId, artifactSha256) {
+        return {
+          exitCode: 0,
+          appId,
+          artifactSha256,
+          stagedPath: `/opt/apps/${appId}/releases/${artifactSha256}`,
+          smokePassed: true,
+          output: "smoke ok",
+          activeVersion: "1.2.3",
+          candidateVersion: "1.2.4",
+          verifiedPatchRelease: true
+        };
+      }
+    });
     fx.repos.tasks.create({
       task_id: "task-patch-1",
       project_id: "proj-1",
@@ -571,7 +662,7 @@ describe("07/ops-deploy-pack FORK-6 staging gate, taint guard, and 30s auto-roll
     });
     const patchStage = await stageCandidateRelease(
       fx.session,
-      hostOps,
+      verifiedPatchHostOps,
       (p) => fx.evidenceStore.verifyEvidenceHeader(p),
       {
         execId: "exec-patch-1",
@@ -1020,10 +1111,19 @@ describe("07/ops-deploy-pack FORK-6 staging gate, taint guard, and 30s auto-roll
     assert.equal(fx.repos.executions.getById("exec-rb-throw")?.error_code, "PROD_ROLLBACK_FAILED");
 
     // 4. approveOutboxEffect enforces staged_while_tainted and diff_sha256 prefix on github_external_pr.
+    fx.repos.tasks.create({
+      task_id: "task-extpr-sec",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-extpr-sec",
+      status: TaskStatus.RUNNING,
+      payload_json: "{}",
+      now_ms: fx.clock.nowMs()
+    });
     stageExecutionAndOutbox(fx.session, {
       execId: "exec-extpr-sec",
       outboxId: "ob-extpr-sec",
-      taskId: fx.task.task_id,
+      taskId: "task-extpr-sec",
       executionKind: "local_script",
       effectKind: OutboxEffectKind.GITHUB_EXTERNAL_PR,
       targetChannel: "github",
@@ -1141,11 +1241,6 @@ describe("07/ops-deploy-pack FORK-6 staging gate, taint guard, and 30s auto-roll
 
   it("quarantines an already-COMPLETED task to QUARANTINED_MANUAL when post-swap rollbackProd fails", async () => {
     const fx = setupFixture();
-    fx.repos.tasks.transitionStatus({
-      task_id: fx.task.task_id,
-      status: TaskStatus.COMPLETED,
-      updated_at: fx.clock.advanceBy(50)
-    });
     const sha = "d".repeat(64);
     stageExecutionAndOutbox(fx.session, {
       execId: "exec-done-rb",
@@ -1157,6 +1252,11 @@ describe("07/ops-deploy-pack FORK-6 staging gate, taint guard, and 30s auto-roll
       payloadJson: JSON.stringify({ action: "promote-prod", app_id: "demo-app", artifact_sha256: sha }),
       status: "PENDING",
       nowMs: fx.clock.advanceBy(50)
+    });
+    fx.repos.tasks.transitionStatus({
+      task_id: fx.task.task_id,
+      status: TaskStatus.COMPLETED,
+      updated_at: fx.clock.advanceBy(50)
     });
 
     const out = await promoteProdWithAutoRollback(

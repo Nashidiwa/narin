@@ -599,7 +599,10 @@ describe("app/narin-ops-daemon", () => {
     assert.match(narinService, /Environment=NARIN_REQUIRE_NONDUMPABLE=1/);
     assert.match(narinService, /ExecStart=\/usr\/bin\/node --max-old-space-size=128 --optimize-for-size/);
     assert.match(narinService, /SupplementaryGroups=narin-ops/);
-    assert.match(narinService, /LoadCredential=ops_ipc_token/);
+    assert.equal(/LoadCredential=ops_ipc_token/.test(narinService), false);
+    assert.match(narinService, /RuntimeDirectory=narin/);
+    assert.match(narinService, /Environment=NARIN_OPS_TOKEN_ONCE_FILE=\/run\/narin\/ops_ipc_token\.once/);
+    assert.match(narinService, /Environment=NARIN_REQUIRE_ONESHOT_OPS_TOKEN=1/);
     assert.match(narinService, /LimitCORE=0/);
     assert.match(narinService, /ProtectProc=invisible/);
     assert.match(narinService, /ProcSubset=pid/);
@@ -612,6 +615,13 @@ describe("app/narin-ops-daemon", () => {
     const opsService = fs.readFileSync(path.join(repoRoot, "deploy", "narin-ops.service"), "utf8");
     assert.match(opsService, /MemoryMax=64M/);
     assert.match(opsService, /LoadCredential=ops_ipc_token/);
+    assert.match(opsService, /Environment=LD_PRELOAD=\/opt\/narin\/deploy\/libnarin_nondumpable\.so/);
+    assert.match(opsService, /LimitCORE=0/);
+    assert.match(opsService, /PrivateDevices=yes/);
+    assert.match(opsService, /ProtectClock=yes/);
+    assert.match(opsService, /LockPersonality=yes/);
+    assert.match(opsService, /SystemCallFilter=~@debug/);
+    assert.match(opsService, /TimeoutStopSec=45s/);
 
     const opsSocket = fs.readFileSync(path.join(repoRoot, "deploy", "narin-ops.socket"), "utf8");
     assert.match(opsSocket, /ListenStream=\/run\/narin-ops\/ops\.sock/);
@@ -742,5 +752,135 @@ describe("app/narin-ops-daemon", () => {
     assert.equal(noPriorRes.exitCode, 1);
     assert.equal(noPriorRes.outcome, "FAILED");
     assert.match(noPriorRes.output, /is-active returned inactive/);
+  });
+
+  it("rolls back on thrown healthProbe, polls systemd is-active across probeSeconds, verifies stage-deploy semver patch, and drains active promote on stop()", async () => {
+    const shaA = "a".repeat(64);
+    const shaB = "b".repeat(64);
+    const releasesRoot = "/srv/narin-apps";
+    const rA = `${releasesRoot}/demo-app/releases/${shaA}`;
+    const rB = `${releasesRoot}/demo-app/releases/${shaB}`;
+    const currentLink = `${releasesRoot}/demo-app/current`;
+    const previousLink = `${releasesRoot}/demo-app/previous`;
+
+    const { fsOps, state } = createMockOpsFs({
+      dirs: new Set([`${releasesRoot}/demo-app/releases`, rA, rB]),
+      files: new Map([
+        [`${rA}/release.json`, { content: JSON.stringify({ version: "1.2.3" }), uid: 0, mode: 0o644 }],
+        [`${rB}/release.json`, { content: JSON.stringify({ version: "1.2.4" }), uid: 0, mode: 0o644 }]
+      ]),
+      symlinks: new Map([[currentLink, rA]])
+    });
+
+    // 1. M1: thrown healthProbe after symlink swap triggers rollbackToPrior.
+    const thrownRes = await promoteReleaseAtomic(releasesRoot, "demo-app", shaB, new Set(["demo-app"]), {
+      fsOps,
+      probeSeconds: 5,
+      execFile: async () => ({ stdout: "", stderr: "" }),
+      healthProbe: async () => {
+        throw new Error("probe socket blew up");
+      }
+    });
+    assert.equal(thrownRes.exitCode, 1);
+    assert.equal(thrownRes.swapped, true);
+    assert.equal(thrownRes.outcome, "ROLLED_BACK");
+    assert.equal(thrownRes.activeSha256, shaA);
+    assert.equal(state.symlinks.get(normalizeMockPath(currentLink)), normalizeMockPath(rA));
+
+    // 2. M2: fallback systemd is-active survives transient activating and catches post-start crash.
+    const activatingStates = ["activating", "active", "active"];
+    let vNow = 1_000;
+    const okSystemdProbe = await runDeterministicHealthProbe(
+      {
+        appId: "demo-app",
+        artifactSha256: shaB,
+        probeSeconds: 2,
+        systemctlBin: "/usr/bin/systemctl",
+        execFile: async () => ({ stdout: `${activatingStates.shift() ?? "active"}\n`, stderr: "" })
+      },
+      async (ms) => {
+        vNow += ms;
+      },
+      () => vNow
+    );
+    assert.equal(okSystemdProbe.healthy, true);
+
+    const crashStates = ["active", "failed"];
+    vNow = 5_000;
+    const crashedSystemdProbe = await runDeterministicHealthProbe(
+      {
+        appId: "demo-app",
+        artifactSha256: shaB,
+        probeSeconds: 2,
+        systemctlBin: "/usr/bin/systemctl",
+        execFile: async () => ({ stdout: `${crashStates.shift() ?? "failed"}\n`, stderr: "" })
+      },
+      async (ms) => {
+        vNow += ms;
+      },
+      () => vNow
+    );
+    assert.equal(crashedSystemdProbe.healthy, false);
+    assert.match(crashedSystemdProbe.detail, /failed/);
+
+    // 3. M3: stage-deploy inspects release.json versions and sets verifiedPatchRelease.
+    // 4. H6: daemon.stop() drains active promote-prod probe + auto-rollback before closing.
+    const socketPath = makeTestSocketPath();
+    let probeStartedResolve!: () => void;
+    const probeStarted = new Promise<void>((resolve) => {
+      probeStartedResolve = resolve;
+    });
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+
+    const daemon = createNarinOpsDaemon({
+      socketPath,
+      token: "drain-token",
+      requireRootOwnedAllowlist: false,
+      allowlist: { readOnlyServices: ["demo-app.service"], managedApps: ["demo-app"] },
+      releasesRoot,
+      idleTimeoutMs: 60_000,
+      fsOps,
+      execFile: async () => ({ stdout: "", stderr: "" }),
+      stagingSmoke: async () => ({ passed: true, output: "ok" }),
+      healthProbe: async () => {
+        probeStartedResolve();
+        await probeGate;
+        return { healthy: false, detail: "post-swap check failed" };
+      }
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    const client = createOpsShimClient({
+      socketPath,
+      token: "drain-token",
+      allowlistedServices: ["demo-app.service"],
+      managedApps: ["demo-app"]
+    });
+    const stageRes = await client.stageDeploy("demo-app", shaB);
+    assert.equal(stageRes.activeVersion, "1.2.3");
+    assert.equal(stageRes.candidateVersion, "1.2.4");
+    assert.equal(stageRes.verifiedPatchRelease, true);
+
+    const promotePromise = client.promoteProd("demo-app", shaB, 5);
+    await probeStarted;
+
+    let stopCompleted = false;
+    const stopPromise = daemon.stop().then(() => {
+      stopCompleted = true;
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(stopCompleted, false);
+
+    releaseProbe();
+    const [promoteRes] = await Promise.all([promotePromise, stopPromise]);
+    assert.equal(stopCompleted, true);
+    assert.equal(promoteRes.swapped, true);
+    assert.equal(promoteRes.outcome, "ROLLED_BACK");
+    assert.equal(state.symlinks.get(normalizeMockPath(currentLink)), normalizeMockPath(rA));
+    assert.equal(state.symlinks.get(normalizeMockPath(previousLink)), normalizeMockPath(rA));
   });
 });

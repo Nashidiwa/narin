@@ -1281,4 +1281,204 @@ describe("05/runner-client workstation adapter and bridge client", () => {
     assert.ok(observedHellos.length >= 2, `Expected >=2 hellos across non-4009 reconnect, got ${observedHellos.length}`);
     assert.ok(observedHellos[1]! > observedHellos[0]!, `Expected epoch to advance: ${observedHellos.join(",")}`);
   });
+
+  it("ignores stale WebSocket close after restart, prevents agy spawn on stop during setup, and caps serialized frame size + error_kind", async () => {
+    const dir = createTempDir();
+    const clock = new TestClock(1_700_000_000_000);
+
+    // 1. Stale WebSocket close after stop()+start() does not trigger reconnect storm.
+    const sockets: FakeWebSocket[] = [];
+    const wsClient = new WorkstationRunnerClient({
+      workerId: "w-stale-close",
+      bridgeUrl: "wss://bridge.example.test/bridge/ws",
+      authToken: "tok",
+      ledgerPath: path.join(dir, "ledger-stale.json"),
+      repoDir: dir,
+      worktreesDir: path.join(dir, "wt-stale"),
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(),
+      childSpawner: () => new FakeChildProcess(true),
+      createWebSocket: (url, wsOpts) => {
+        const ws = new FakeWebSocket(url, wsOpts);
+        sockets.push(ws);
+        queueMicrotask(() => ws.openNow());
+        return ws;
+      },
+      clock,
+      allowFastTimersForTest: true,
+      reconnectBaseMs: 15,
+      reconnectMaxMs: 30
+    });
+
+    await wsClient.start();
+    const firstWs = sockets[0]!;
+    await wsClient.stop();
+    await wsClient.start();
+    assert.equal(sockets.length, 2);
+    // Simulate delayed close from the old socket while sockets[1] is active.
+    firstWs.emit("close", 1006, Buffer.from("LATE_CLOSE"));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sockets.length, 2);
+    await wsClient.stop();
+
+    // 2. stop() during pending createWorktree prevents agy spawn and cleans worktree.
+    let spawnCalls = 0;
+    let removeCalls = 0;
+    let releaseSetup!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseSetup = resolve;
+    });
+    const baseWt = createFakeWorktreeRunner();
+    const stopClient = new WorkstationRunnerClient({
+      workerId: "w-stop-setup",
+      bridgeUrl: "wss://bridge.example.test/bridge/ws",
+      authToken: "tok",
+      ledgerPath: path.join(dir, "ledger-stop.json"),
+      repoDir: dir,
+      worktreesDir: path.join(dir, "wt-stop"),
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      gitWorktreeRunner: {
+        async createWorktree(opts) {
+          await gate;
+          await baseWt.createWorktree(opts);
+        },
+        diffStat: baseWt.diffStat,
+        async removeWorktree(opts) {
+          removeCalls += 1;
+          await baseWt.removeWorktree(opts);
+        }
+      },
+      childSpawner: () => {
+        spawnCalls += 1;
+        return new FakeChildProcess(true);
+      },
+      clock,
+      allowFastTimersForTest: true
+    });
+
+    const jobPromise = stopClient.executeJob(makeDispatchReq({ job_id: "job-stop-setup" }), {
+      onStarted: () => {},
+      onHeartbeat: () => {},
+      onQuotaExhausted: () => {},
+      onPausedSleep: () => {}
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const stopPromise = stopClient.stop();
+    releaseSetup();
+    const [stopOutcome] = await Promise.all([jobPromise, stopPromise]);
+    assert.equal(stopOutcome.status, "ABORTED");
+    assert.equal(spawnCalls, 0);
+    assert.ok(removeCalls >= 1);
+
+    // 3. Control-char-heavy evidence frame is bounded <= 2.4 MB serialized and quota error_kind is redacted + capped.
+    const sentFrames: string[] = [];
+    let observedQuota: { error_kind?: string } | null = null;
+    const frameClient = new WorkstationRunnerClient({
+      workerId: "w-frame-cap",
+      bridgeUrl: "wss://bridge.example.test/bridge/ws",
+      authToken: "tok",
+      ledgerPath: path.join(dir, "ledger-frame.json"),
+      repoDir: dir,
+      worktreesDir: path.join(dir, "wt-frame"),
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(),
+      childSpawner: () => {
+        const child = new FakeChildProcess(false);
+        queueMicrotask(() => {
+          const ansiBlob = "\x1b".repeat(700_000);
+          child.stdout.write(`${ansiBlob}\n`);
+          child.stdout.end();
+          child.stderr.end();
+          child.emit("close", 0, null);
+        });
+        return child;
+      },
+      createWebSocket: (url, wsOpts) => {
+        const ws = new FakeWebSocket(url, wsOpts);
+        ws.on("client_send", (raw: string) => {
+          sentFrames.push(raw);
+          const parsed = JSON.parse(raw) as { type?: string; job_id?: string; exec_id?: string; idempotency_key?: string };
+          if (parsed.type === "WORKER_HELLO") {
+            queueMicrotask(() => {
+              ws.emit(
+                "message",
+                JSON.stringify({
+                  type: "JOB_DISPATCH",
+                  job_id: "job-ansi-cap",
+                  exec_id: "exec-ansi-cap",
+                  task_id: "task-ansi-cap",
+                  project_id: "proj-1",
+                  idempotency_key: "exec-ansi-cap:1",
+                  account_id: "acct-1",
+                  prompt: "emit ansi",
+                  repo_ref: "main",
+                  permissions_allow: [],
+                  timeout_ms: 10_000,
+                  stream_idle_timeout_ms: 5_000,
+                  dispatched_at_ms: clock.nowMs()
+                })
+              );
+            });
+          }
+        });
+        queueMicrotask(() => ws.openNow());
+        return ws;
+      },
+      clock,
+      allowFastTimersForTest: true
+    });
+
+    await frameClient.start();
+    await new Promise((r) => setTimeout(r, 80));
+    await frameClient.stop();
+
+    const resultRaw = sentFrames.find((raw) => raw.includes('"type":"JOB_RESULT"'));
+    assert.ok(resultRaw);
+    assert.ok(Buffer.byteLength(resultRaw, "utf8") <= 2_400_000);
+    const parsedResult = JSON.parse(resultRaw) as { evidence_truncated: boolean };
+    assert.equal(parsedResult.evidence_truncated, true);
+
+    const quotaClient = new WorkstationRunnerClient({
+      workerId: "w-quota-redact",
+      bridgeUrl: "wss://bridge.example.test/bridge/ws",
+      authToken: "tok",
+      ledgerPath: path.join(dir, "ledger-quota.json"),
+      repoDir: dir,
+      worktreesDir: path.join(dir, "wt-quota"),
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(),
+      childSpawner: () => {
+        const child = new FakeChildProcess(false);
+        queueMicrotask(() => {
+          child.stdout.write(
+            `${JSON.stringify({
+              error_code: "QUOTA_EXHAUSTED",
+              error_kind: `sk-secret1234567890abcdef_${"x".repeat(200)}`
+            })}\n`
+          );
+          child.stdout.end();
+          child.stderr.end();
+          child.emit("close", 1, null);
+        });
+        return child;
+      },
+      clock,
+      allowFastTimersForTest: true
+    });
+
+    await quotaClient.executeJob(
+      makeDispatchReq({ job_id: "job-q-redact", exec_id: "exec-q-redact", idempotency_key: "exec-q-redact:1" }),
+      {
+        onStarted: () => {},
+        onHeartbeat: () => {},
+        onQuotaExhausted: (q) => {
+          observedQuota = q;
+        },
+        onPausedSleep: () => {}
+      }
+    );
+    assert.ok(observedQuota !== null);
+    assert.ok((observedQuota as { error_kind: string }).error_kind.length <= 128);
+    assert.equal((observedQuota as { error_kind: string }).error_kind.includes("sk-secret1234567890abcdef"), false);
+  });
 });

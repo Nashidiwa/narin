@@ -519,4 +519,18 @@ describe("07/dashboard-ui FORK-9 static EN/VI micro-UI, root-jailed guides, and 
     assert.equal(html.includes('href="/dashboard"'), true);
     assert.equal(html.includes('href="https://example.com/ok"'), true);
   });
+
+  it("returns HTTP 500 when i18n JSON fails Zod dictionary validation", async () => {
+    const customI18nDir = makeTempDir();
+    fs.writeFileSync(path.join(customI18nDir, "en.json"), JSON.stringify(["not-an-object"]), "utf8");
+    fs.writeFileSync(path.join(customI18nDir, "vi.json"), JSON.stringify({ appTitle: 12345 }), "utf8");
+
+    const { server, socketPath } = setupServer({ i18nDir: customI18nDir });
+    await server.start();
+
+    const enRes = await socketRequest(socketPath, "GET", "/dashboard/i18n/en");
+    assert.equal(enRes.status, 500);
+    const viRes = await socketRequest(socketPath, "GET", "/dashboard/i18n/vi");
+    assert.equal(viRes.status, 500);
+  });
 });

@@ -308,7 +308,7 @@ function isHostAllowlisted(hostname: string, port: number, allowlistedHosts: rea
     return false;
   }
   const normalizedHost = stripHostBracketsAndExtractZone(hostname).host.toLowerCase();
-  const hostWithPort = `${normalizedHost}:${port}`;
+  const hostWithPort = normalizedHost.includes(":") ? `[${normalizedHost}]:${port}` : `${normalizedHost}:${port}`;
   for (const entry of allowlistedHosts) {
     const trimmed = entry.trim().toLowerCase();
     if (trimmed.length === 0) {
@@ -552,10 +552,16 @@ function readBoundedResponseBody(
   return new Promise((resolve, reject) => {
     const buildAbortError = (): Error =>
       isTimedOut()
-        ? new SecurityError(`SSRF egress request timed out after ${timeoutMs}ms`)
+        ? new SecurityError(`SSRF egress request timed out after ${timeoutMs}ms`, {
+            code: "EGRESS_TIMEOUT",
+            details: { pre_first_byte: false }
+          })
         : signal.reason instanceof Error
           ? signal.reason
-          : new SecurityError("SSRF egress request aborted");
+          : new SecurityError("SSRF egress request aborted", {
+              code: "EGRESS_STREAM_ABORTED",
+              details: { pre_first_byte: false }
+            });
 
     if (signal.aborted) {
       res.destroy();
@@ -641,14 +647,25 @@ function readBoundedResponseBody(
         if (!settled) {
           finish(
             isTimedOut()
-              ? new SecurityError(`SSRF egress request timed out after ${timeoutMs}ms`)
-              : new SecurityError("HTTP response aborted prematurely")
+              ? new SecurityError(`SSRF egress request timed out after ${timeoutMs}ms`, {
+                  code: "EGRESS_TIMEOUT",
+                  details: { pre_first_byte: false }
+                })
+              : new SecurityError("HTTP response aborted prematurely", {
+                  code: "EGRESS_STREAM_ABORTED",
+                  details: { pre_first_byte: false }
+                })
           );
         }
       });
       res.on("close", () => {
         if (!settled && !res.complete && !rawTruncated) {
-          finish(new SecurityError("HTTP response closed prematurely"));
+          finish(
+            new SecurityError("HTTP response closed prematurely", {
+              code: "EGRESS_STREAM_ABORTED",
+              details: { pre_first_byte: false }
+            })
+          );
         }
       });
       return;
@@ -736,13 +753,28 @@ function readBoundedResponseBody(
 
     res.on("aborted", () => {
       if (!settled) {
-        finish(new SecurityError("HTTP response aborted prematurely"));
+        finish(
+          isTimedOut()
+            ? new SecurityError(`SSRF egress request timed out after ${timeoutMs}ms`, {
+                code: "EGRESS_TIMEOUT",
+                details: { pre_first_byte: false }
+              })
+            : new SecurityError("HTTP response aborted prematurely", {
+                code: "EGRESS_STREAM_ABORTED",
+                details: { pre_first_byte: false }
+              })
+        );
       }
     });
 
     res.on("close", () => {
       if (!settled && !res.complete && !rawTruncated && !outTruncated) {
-        finish(new SecurityError("HTTP response closed prematurely"));
+        finish(
+          new SecurityError("HTTP response closed prematurely", {
+            code: "EGRESS_STREAM_ABORTED",
+            details: { pre_first_byte: false }
+          })
+        );
       }
     });
   });
@@ -804,9 +836,15 @@ export function createSafeEgressClient(deps: SafeEgressClientDeps = {}): SafeEgr
 
       const controller = new AbortController();
       let timedOut = false;
+      let requestDispatched = false;
       const timer = setTimeout(() => {
         timedOut = true;
-        controller.abort(new SecurityError(`SSRF egress request timed out after ${opts.timeoutMs}ms`));
+        controller.abort(
+          new SecurityError(`SSRF egress request timed out after ${opts.timeoutMs}ms`, {
+            code: "EGRESS_TIMEOUT",
+            details: { pre_first_byte: !requestDispatched }
+          })
+        );
       }, opts.timeoutMs);
 
       const onExternalAbort = (): void => {
@@ -884,12 +922,19 @@ export function createSafeEgressClient(deps: SafeEgressClientDeps = {}): SafeEgr
           };
 
           const response = await new Promise<IncomingMessage>((resolve, reject) => {
+            requestDispatched = true;
             const req = requestFn(parsed.protocol, reqOptions, (res) => {
               resolve(res);
             });
             req.on("error", (err) => {
               if (timedOut) {
-                reject(new SecurityError(`SSRF egress request timed out after ${opts.timeoutMs}ms`, { cause: err }));
+                reject(
+                  new SecurityError(`SSRF egress request timed out after ${opts.timeoutMs}ms`, {
+                    code: "EGRESS_TIMEOUT",
+                    details: { pre_first_byte: false },
+                    cause: err
+                  })
+                );
               } else {
                 reject(err);
               }

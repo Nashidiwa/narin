@@ -333,20 +333,25 @@ async function main(): Promise<void> {
     return;
   }
 
-  let shuttingDown = false;
-  const shutdown = async (signal: string): Promise<void> => {
-    if (shuttingDown) {
-      return;
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (signal: string): Promise<void> => {
+    if (shutdownPromise !== null) {
+      return shutdownPromise;
     }
-    shuttingDown = true;
     logger.info("Shutting down workstation runner", { signal });
-    await handle.stop();
+    shutdownPromise = handle.stop().catch((err) => {
+      logger.error("Failed stopping workstation runner", {
+        error: err instanceof Error ? err.message : String(err)
+      });
+      process.exitCode = 1;
+    });
+    return shutdownPromise;
   };
 
-  process.once("SIGINT", () => {
+  process.on("SIGINT", () => {
     void shutdown("SIGINT");
   });
-  process.once("SIGTERM", () => {
+  process.on("SIGTERM", () => {
     void shutdown("SIGTERM");
   });
 }

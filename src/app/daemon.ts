@@ -830,6 +830,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     });
     const memoryStore = createMemoryStore({
       memoryRoot,
+      evidenceDir: config.evidenceDir,
       session,
       clock,
       logger
@@ -863,11 +864,13 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
         logger
       });
 
-    // Scrub CREDENTIALS_DIRECTORY and token FD env vars once OpsShimClient has cached ops_ipc_token in RAM.
+    // Scrub CREDENTIALS_DIRECTORY and token FD/one-shot env vars once OpsShimClient has cached ops_ipc_token in RAM.
     if (options.env === undefined) {
       delete process.env["CREDENTIALS_DIRECTORY"];
       delete process.env["NARIN_OPS_TOKEN_FD"];
+      delete process.env["NARIN_OPS_TOKEN_ONCE_FILE"];
       delete process.env["NARIN_REQUIRE_NONDUMPABLE"];
+      delete process.env["NARIN_REQUIRE_ONESHOT_OPS_TOKEN"];
     }
 
     // Slice 04: LLM Gateway, ToolRegistry, Router, Council, Auditor, TurnRunner
@@ -1966,6 +1969,11 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       run: () => unregisterSighup()
     });
     teardownSteps.push({
+      label: "unregisterSignalHandlers",
+      phase: "ingress",
+      run: () => shutdownHandler.unregisterSignalHandlers()
+    });
+    teardownSteps.push({
       label: "outboxDrainTimer",
       phase: "ingress",
       run: () => stopOutboxDrainTimer()
@@ -2024,6 +2032,14 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       });
     }
 
+    if (options.registerSignalHandlers !== false) {
+      shutdownHandler.registerSignalHandlers();
+      if (!sighupRegistered) {
+        sighupRegistered = true;
+        process.on("SIGHUP", onSighup);
+      }
+    }
+
     // Start listeners and scheduler strictly AFTER Boot Recovery Gate completes.
     await channelRegistry.startAll();
     cronScheduler.start();
@@ -2051,14 +2067,6 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       activeOutboxDrain = run;
     }, 15_000);
     outboxDrainTimer.unref?.();
-
-    if (options.registerSignalHandlers !== false) {
-      shutdownHandler.registerSignalHandlers();
-      if (!sighupRegistered) {
-        sighupRegistered = true;
-        process.on("SIGHUP", onSighup);
-      }
-    }
 
     const stop = async (signalName?: string): Promise<ShutdownResult> => {
       unregisterSighup();

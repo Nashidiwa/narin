@@ -296,11 +296,16 @@ export function stageExecutionAndOutbox(
         nowMs
       );
 
-      tx.prepare("UPDATE tasks SET status = ?, reconcile_deadline_ms = NULL, updated_at = ? WHERE task_id = ?").run(
-        TaskStatus.RUNNING,
-        nowMs,
-        input.taskId
-      );
+      const taskUpdateRes = tx
+        .prepare(
+          "UPDATE tasks SET status = ?, reconcile_deadline_ms = NULL, updated_at = ? WHERE task_id = ? AND status IN ('QUEUED', 'RUNNING')"
+        )
+        .run(TaskStatus.RUNNING, nowMs, input.taskId);
+      if (Number(taskUpdateRes.changes) !== 1) {
+        throw new ConflictError(
+          `Cannot stage execution/outbox for task ${input.taskId}: task is not QUEUED or RUNNING`
+        );
+      }
 
       return {
         execId,

@@ -652,11 +652,12 @@ describe("04/hybrid-router Stage 0 commands, gatekeepers & loop-breaker gating",
       project_id: "proj-1",
       source_channel: SourceChannel.CLI,
       dedup_fingerprint: "fp-sleep-1",
-      status: TaskStatus.SLEEPING_QUOTA,
+      status: TaskStatus.RUNNING,
       payload_json: "{}",
       now_ms: clock.nowMs()
     });
     repos.daemonMeta.set("quota_sleep_alert_active", "1", clock.nowMs());
+    repos.daemonMeta.set("discord_quota_sleep_alert_sent", "episode:1700000000000", clock.nowMs());
 
     const outbox = createOutboxDispatcher({ session, clock });
     const diffSha = "abcdef1234567890".repeat(4);
@@ -710,6 +711,7 @@ describe("04/hybrid-router Stage 0 commands, gatekeepers & loop-breaker gating",
     });
     assert.equal(cancelRes.kind, "deterministic_cmd");
     assert.equal(repos.daemonMeta.getValue("quota_sleep_alert_active"), "0");
+    assert.equal(repos.daemonMeta.getValue("discord_quota_sleep_alert_sent"), "0");
   });
 
   it("enforces rolling external PR rate limits, mandatory diff_sha256, /approve deploy effect_kind, and cancels RECONCILING/DISPATCHING rows", () => {

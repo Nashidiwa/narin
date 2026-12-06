@@ -825,6 +825,11 @@ export function createHybridRouter(options: HybridRouterOptions): HybridRouter {
                VALUES ('quota_sleep_alert_active', '0', ?)
                ON CONFLICT(meta_key) DO UPDATE SET meta_value = '0', updated_at = excluded.updated_at`
             ).run(nowMs);
+            tx.prepare(
+              `INSERT INTO daemon_meta (meta_key, meta_value, updated_at)
+               VALUES ('discord_quota_sleep_alert_sent', '0', ?)
+               ON CONFLICT(meta_key) DO UPDATE SET meta_value = '0', updated_at = excluded.updated_at`
+            ).run(nowMs);
           }
         }
 

@@ -841,4 +841,136 @@ describe("04/llm-client pre-call reservation, abort reconciliation & structured 
     assert.equal(globalBucket?.actual_tokens ?? 0, 0);
     assert.equal(globalBucket?.reserved_tokens ?? 0, 0);
   });
+
+  it("charges reserved tokens (does not forgive) on EGRESS_TIMEOUT and EGRESS_STREAM_ABORTED SecurityError", async () => {
+    const clock = new TestClock(1_700_000_960_000);
+    const { dir, session } = setupDb(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const budgetBreaker = createBudgetBreaker({
+      session,
+      clock,
+      tierHourlyLimits: { fast: 10_000, medium: 20_000, heavy: 40_000 },
+      globalHourlyLimit: 50_000
+    });
+
+    const postRequestErrors: readonly Error[] = [
+      new SecurityError("SSRF egress request timed out after 60000ms", {
+        code: "EGRESS_TIMEOUT",
+        details: { pre_first_byte: false }
+      }),
+      new SecurityError("HTTP response closed prematurely", {
+        code: "EGRESS_STREAM_ABORTED"
+      })
+    ];
+    let idx = 0;
+
+    const client = createLlmClient({
+      budgetBreaker,
+      clock,
+      transport: {
+        async completeTurn() {
+          throw postRequestErrors[idx++]!;
+        }
+      }
+    });
+
+    for (let i = 0; i < postRequestErrors.length; i += 1) {
+      await assert.rejects(() => client.completeTurn({ request: createBaseRequest() }));
+    }
+
+    const hourEpoch = Math.floor(clock.nowMs() / 3_600_000);
+    const fastBucket = getBucket(session, `fast:${hourEpoch}`);
+    const globalBucket = getBucket(session, `global:${hourEpoch}`);
+    assert.ok((fastBucket?.actual_tokens ?? 0) > 0);
+    assert.equal(fastBucket?.reserved_tokens ?? 0, 0);
+    assert.equal(globalBucket?.actual_tokens, fastBucket?.actual_tokens);
+  });
+
+  it("enforces FORK-10 allowFreeTier opt-in and OpenRouter defaultPrivacyTier=zdr_strict", async () => {
+    const clock = new TestClock(1_700_000_970_000);
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const mockEgress: SafeEgressClient = {
+      async fetchSafe(opts) {
+        seenBodies.push(JSON.parse(opts.body as string) as Record<string, unknown>);
+        const buf = Buffer.from(
+          JSON.stringify({
+            choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 4, completion_tokens: 2 }
+          }),
+          "utf8"
+        );
+        return {
+          status: 200,
+          headers: {},
+          bodyBuffer: buf,
+          bodyBytes: buf.byteLength,
+          finalUrl: opts.url,
+          pinnedIp: "93.184.216.34",
+          redirectsFollowed: 0,
+          truncated: false
+        };
+      }
+    };
+
+    const defaultPolicyTransport = createHttpLlmTransport({
+      config: {
+        tierHourlyTokenLimits: { fast: 1000, medium: 2000, heavy: 5000 },
+        globalHourlyTokenLimit: 10_000,
+        tiers: {
+          fast: { provider: "openrouter", model: "qwen/qwen3-8b:free", secretRef: "OR_KEY" },
+          medium: { provider: "openrouter", model: "anthropic/claude-sonnet-4", secretRef: "OR_KEY" },
+          heavy: { provider: "openai", model: "gpt-4o", secretRef: "OA_KEY" }
+        }
+      },
+      egressClient: mockEgress,
+      env: { OR_KEY: "or-key", OA_KEY: "oa-key" },
+      clock
+    });
+
+    const ac = new AbortController();
+    // Blocked even with public_ok when allowFreeTier is omitted/false.
+    await assert.rejects(
+      () => defaultPolicyTransport.completeTurn(createBaseRequest({ tier: "fast", privacy_tier: "public_ok" }), ac.signal),
+      ConfigError
+    );
+
+    // Direct caller omitting privacy_tier on OpenRouter still gets zdr: true from defaultPrivacyTier.
+    await defaultPolicyTransport.completeTurn(createBaseRequest({ tier: "medium" }), ac.signal);
+    assert.deepEqual(seenBodies.at(-1)?.provider, { data_collection: "deny", zdr: true });
+
+    const optInTransport = createHttpLlmTransport({
+      config: {
+        tierHourlyTokenLimits: { fast: 1000, medium: 2000, heavy: 5000 },
+        globalHourlyTokenLimit: 10_000,
+        privacyPolicy: { allowFreeTier: true, defaultPrivacyTier: "zdr_strict" },
+        tiers: {
+          fast: { provider: "openrouter", model: "qwen/qwen3-8b:free", secretRef: "OR_KEY" },
+          medium: { provider: "openrouter", model: "anthropic/claude-sonnet-4", secretRef: "OR_KEY" },
+          heavy: { provider: "openai", model: "gpt-4o", secretRef: "OA_KEY" }
+        }
+      },
+      egressClient: mockEgress,
+      env: { OR_KEY: "or-key", OA_KEY: "oa-key" },
+      clock
+    });
+
+    // Still blocked unless privacy_tier is explicitly public_ok.
+    await assert.rejects(
+      () => optInTransport.completeTurn(createBaseRequest({ tier: "fast", privacy_tier: "standard" }), ac.signal),
+      ConfigError
+    );
+    await assert.rejects(
+      () => optInTransport.completeTurn(createBaseRequest({ tier: "fast" }), ac.signal),
+      ConfigError
+    );
+
+    // Allowed when allowFreeTier=true, public_ok, fast tier, untainted.
+    await optInTransport.completeTurn(
+      createBaseRequest({ tier: "fast", privacy_tier: "public_ok", tainted_context: false }),
+      ac.signal
+    );
+    assert.deepEqual(seenBodies.at(-1)?.provider, { data_collection: "deny" });
+  });
 });

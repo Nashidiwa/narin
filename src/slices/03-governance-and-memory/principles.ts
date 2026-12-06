@@ -158,12 +158,21 @@ export function createPrecedentGovernance(
           );
         });
       } catch (err) {
-        if (err instanceof ValidationError || err instanceof StorageError) {
+        if (err instanceof ValidationError) {
           throw err;
         }
-        const msg = err instanceof Error ? err.message : String(err);
+        const causeMsg =
+          err instanceof Error && err.cause instanceof Error
+            ? err.cause.message
+            : typeof (err as { cause?: { message?: unknown } })?.cause?.message === "string"
+              ? String((err as { cause: { message: string } }).cause.message)
+              : "";
+        const msg = `${err instanceof Error ? err.message : String(err)} ${causeMsg}`.trim();
         if (msg.includes("FOREIGN KEY constraint failed") || msg.includes("CHECK constraint failed")) {
           throw new ValidationError(`Precedent proposal violates database constraints: ${msg}`, { cause: err });
+        }
+        if (err instanceof StorageError) {
+          throw err;
         }
         throw new StorageError(`Failed to persist precedent proposal: ${msg}`, { cause: err });
       }

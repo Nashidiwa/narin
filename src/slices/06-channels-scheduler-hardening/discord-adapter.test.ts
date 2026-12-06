@@ -688,4 +688,64 @@ describe("06/discord-adapter", () => {
     assert.ok(row?.external_ack_at !== null);
     await adapter.stop();
   });
+
+  it("fires fresh SLEEPING_QUOTA alert on Cycle 2 after recovery and disables role/user mentions", async () => {
+    const clientOpts = buildOceanicClientOptions({ token: "test-token" });
+    assert.deepEqual(clientOpts.allowedMentions, {
+      everyone: false,
+      roles: false,
+      users: false,
+      repliedUser: false
+    });
+
+    const session = setupTempDb();
+    const clock = new TestClock(1_700_000_000_000);
+    const fake = createFakeDiscordClient("bot-1");
+    const adapter = createDiscordAdapter({
+      config: {
+        enabled: true,
+        alertChannelId: "ops-chan",
+        allowedUserIds: ["user-1"]
+      },
+      token: "test-token",
+      session,
+      clock,
+      clientFactory: () => fake.client
+    });
+    await adapter.start();
+
+    // Cycle 1: quota-pool sets quota_sleep_alert_active = 1 before sendNotice runs.
+    session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT INTO daemon_meta (meta_key, meta_value, updated_at)
+         VALUES ('quota_sleep_alert_active', '1', ?)
+         ON CONFLICT(meta_key) DO UPDATE SET meta_value = '1', updated_at = excluded.updated_at`
+      ).run(clock.nowMs());
+    });
+    const cycle1 = await adapter.sendNotice({
+      severity: "INFO",
+      title: "SLEEPING_QUOTA: All accounts in cooldown",
+      body: "Cycle 1",
+      idempotency_key: "quota_sleep:c1"
+    });
+    assert.equal(cycle1.remoteRef, "discord:ops-chan:msg-1");
+    assert.equal(fake.sentMessages.length, 1);
+
+    // Recovery + Cycle 2 sets quota_sleep_alert_active = 1 at a later timestamp before sendNotice.
+    clock.advanceBy(60_000);
+    session.withWriteTx((tx) => {
+      tx.prepare(
+        `UPDATE daemon_meta SET meta_value = '1', updated_at = ? WHERE meta_key = 'quota_sleep_alert_active'`
+      ).run(clock.nowMs());
+    });
+    const cycle2 = await adapter.sendNotice({
+      severity: "INFO",
+      title: "SLEEPING_QUOTA: All accounts in cooldown",
+      body: "Cycle 2",
+      idempotency_key: "quota_sleep:c2"
+    });
+    assert.equal(cycle2.remoteRef, "discord:ops-chan:msg-2");
+    assert.equal(fake.sentMessages.length, 2);
+    await adapter.stop();
+  });
 });

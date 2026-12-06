@@ -1232,14 +1232,17 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       dbExec.status === ExecutionStatus.RECONCILING
     ) {
       const nowMs = clock.nowMs();
+      const resolvedWorkerId = dbExec.worker_id ?? senderWorkerId ?? "unknown";
       session.withWriteTx((wtx) => {
         wtx
           .prepare(
             `UPDATE executions
-             SET status = 'RUNNING', error_code = NULL
+             SET status = 'RUNNING',
+                 error_code = NULL,
+                 worker_id = COALESCE(worker_id, ?)
              WHERE exec_id = ? AND status = 'RECONCILING'`
           )
-          .run(dbExec.exec_id);
+          .run(senderWorkerId ?? dbExec.worker_id, dbExec.exec_id);
 
         const dbTask = repos.tasks.getById(dbExec.task_id, wtx);
         if (dbTask && dbTask.status === TaskStatus.RECONCILING) {
@@ -1262,7 +1265,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
         jobId: frame.job_id,
         idempotencyKey: frame.idempotency_key,
         accountId: dbExec.account_id ?? "unknown",
-        workerId: dbExec.worker_id ?? "unknown",
+        workerId: resolvedWorkerId,
         execStartedTimer: null,
         heartbeatStallTimer: null
       };

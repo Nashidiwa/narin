@@ -31,6 +31,7 @@ import {
   SELF_PROTECTED_UNITS,
   encodeOpsIpcFrame,
   isSelfProtectedUnit,
+  isStrictSemverPatchIncrement,
   normalizeServiceUnitName,
   readOpsIpcFrame,
   type OpsIpcRequest,
@@ -202,10 +203,36 @@ async function defaultExecFile(
   };
 }
 
+const ReleaseVersionSchema = z.object({
+  version: z.string().min(1).max(64)
+});
+
+function readReleaseVersion(dirPath: string, fsOps: OpsFs): string | null {
+  for (const fileName of ["release.json", "package.json"]) {
+    const candidate = path.join(dirPath, fileName);
+    try {
+      if (!fsOps.existsSync(candidate)) {
+        continue;
+      }
+      const stat = fsOps.lstatSync(candidate);
+      if (stat.isSymbolicLink() || stat.isDirectory()) {
+        continue;
+      }
+      const parsedJson = JSON.parse(fsOps.readFileSync(candidate, "utf8"));
+      const parsed = ReleaseVersionSchema.safeParse(parsedJson);
+      if (parsed.success) {
+        return parsed.data.version.trim();
+      }
+    } catch {
+      // Ignore unreadable or malformed optional version metadata.
+    }
+  }
+  return null;
+}
+
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref?.();
+    setTimeout(resolve, ms);
   });
 }
 
@@ -332,26 +359,49 @@ export async function runDeterministicHealthProbe(
   const config = ctx.config;
   if (!config || (!config.url && config.tcpPort === undefined)) {
     if (ctx.execFile && ctx.systemctlBin) {
-      try {
-        const res = await ctx.execFile(ctx.systemctlBin, ["is-active", "--", `${ctx.appId}.service`], {
-          timeout: 5_000,
-          shell: false
-        });
-        const state = res.stdout.trim().toLowerCase();
-        if (
-          state === "inactive" ||
-          state === "failed" ||
-          state === "activating" ||
-          state === "deactivating" ||
-          state === "degraded"
-        ) {
-          return { healthy: false, detail: `systemd is-active returned ${state}` };
+      const deadlineMs = nowFn() + Math.max(1, ctx.probeSeconds) * 1000;
+      let lastResult: HealthProbeResult = { healthy: false, detail: "systemd is-active not started" };
+      let everActive = false;
+
+      while (nowFn() <= deadlineMs) {
+        try {
+          const res = await ctx.execFile(ctx.systemctlBin, ["is-active", "--", `${ctx.appId}.service`], {
+            timeout: 5_000,
+            shell: false
+          });
+          const state = res.stdout.trim().toLowerCase();
+          if (state === "failed" || state === "degraded" || state === "deactivating") {
+            return { healthy: false, detail: `systemd is-active returned ${state}` };
+          }
+          if (state === "inactive") {
+            if (everActive) {
+              return { healthy: false, detail: "systemd is-active transitioned to inactive after active" };
+            }
+            lastResult = { healthy: false, detail: `systemd is-active returned ${state}` };
+          } else if (state === "activating") {
+            lastResult = { healthy: false, detail: `systemd is-active returned ${state}` };
+          } else {
+            everActive = true;
+            lastResult = {
+              healthy: true,
+              detail: state.length > 0 ? `systemd_is_active:${state}` : "systemd_is_active:ok"
+            };
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          lastResult = { healthy: false, detail: `systemd is-active failed: ${msg}` };
+          if (everActive) {
+            return lastResult;
+          }
         }
-        return { healthy: true, detail: state.length > 0 ? `systemd_is_active:${state}` : "systemd_is_active:ok" };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return { healthy: false, detail: `systemd is-active failed: ${msg}` };
+
+        const remainingMs = deadlineMs - nowFn();
+        if (remainingMs <= 0) {
+          break;
+        }
+        await sleepFn(Math.min(probeIntervalMs, remainingMs));
       }
+      return lastResult;
     }
     return { healthy: true, detail: "no_health_probe_configured" };
   }
@@ -445,23 +495,10 @@ export async function promoteReleaseAtomic(
     let rolledBackSha: string | null = null;
     let rollbackNotes = reason;
     let rollbackSucceeded = false;
-    if (priorCurrentReal !== null && priorCurrentReal !== target) {
-      atomicSymlinkSwap(priorCurrentReal, currentLink, fsOps);
-      rolledBackSha = extractShaFromPath(priorCurrentReal);
-      try {
-        await execFileFn(systemctlBin, ["reload-or-restart", "--", `${safeApp}.service`], {
-          timeout: 15_000,
-          shell: false
-        });
-        rollbackSucceeded = true;
-      } catch (reloadErr) {
-        rollbackNotes += `; rollback reload error: ${reloadErr instanceof Error ? reloadErr.message : String(reloadErr)}`;
-      }
-    } else if (fsOps.existsSync(previousLink)) {
-      const prevReal = fsOps.realpathSync(previousLink);
-      if (isPathInsideDir(prevReal, releasesDir) && fsOps.statSync(prevReal).isDirectory()) {
-        atomicSymlinkSwap(prevReal, currentLink, fsOps);
-        rolledBackSha = extractShaFromPath(prevReal);
+    try {
+      if (priorCurrentReal !== null && priorCurrentReal !== target) {
+        atomicSymlinkSwap(priorCurrentReal, currentLink, fsOps);
+        rolledBackSha = extractShaFromPath(priorCurrentReal);
         try {
           await execFileFn(systemctlBin, ["reload-or-restart", "--", `${safeApp}.service`], {
             timeout: 15_000,
@@ -471,7 +508,24 @@ export async function promoteReleaseAtomic(
         } catch (reloadErr) {
           rollbackNotes += `; rollback reload error: ${reloadErr instanceof Error ? reloadErr.message : String(reloadErr)}`;
         }
+      } else if (fsOps.existsSync(previousLink)) {
+        const prevReal = fsOps.realpathSync(previousLink);
+        if (isPathInsideDir(prevReal, releasesDir) && fsOps.statSync(prevReal).isDirectory()) {
+          atomicSymlinkSwap(prevReal, currentLink, fsOps);
+          rolledBackSha = extractShaFromPath(prevReal);
+          try {
+            await execFileFn(systemctlBin, ["reload-or-restart", "--", `${safeApp}.service`], {
+              timeout: 15_000,
+              shell: false
+            });
+            rollbackSucceeded = true;
+          } catch (reloadErr) {
+            rollbackNotes += `; rollback reload error: ${reloadErr instanceof Error ? reloadErr.message : String(reloadErr)}`;
+          }
+        }
       }
+    } catch (rollbackFsErr) {
+      rollbackNotes += `; rollback filesystem error: ${rollbackFsErr instanceof Error ? rollbackFsErr.message : String(rollbackFsErr)}`;
     }
     return {
       exitCode: 1,
@@ -495,14 +549,19 @@ export async function promoteReleaseAtomic(
   }
 
   const probeFn = options.healthProbe ?? ((ctx) => runDeterministicHealthProbe(ctx));
-  const probeResult = await probeFn({
-    appId: safeApp,
-    artifactSha256: sha256,
-    probeSeconds,
-    ...(options.healthConfig ? { config: options.healthConfig } : {}),
-    execFile: execFileFn,
-    systemctlBin
-  });
+  let probeResult: HealthProbeResult;
+  try {
+    probeResult = await probeFn({
+      appId: safeApp,
+      artifactSha256: sha256,
+      probeSeconds,
+      ...(options.healthConfig ? { config: options.healthConfig } : {}),
+      execFile: execFileFn,
+      systemctlBin
+    });
+  } catch (err) {
+    return rollbackToPrior(`Health probe threw error: ${err instanceof Error ? err.message : String(err)}`);
+  }
 
   if (!probeResult.healthy) {
     return rollbackToPrior(`Health probe failed after ${probeSeconds}s: ${probeResult.detail}`);
@@ -639,6 +698,7 @@ export function createNarinOpsDaemon(options: NarinOpsDaemonOptions = {}): Narin
   const managedApps = new Set<string>(allowlist.managedApps);
   const appMutexes = new Map<string, Promise<void>>();
   const activeSockets = new Set<net.Socket>();
+  const activeRequestPromises = new Set<Promise<void>>();
 
   let expectedToken: string | null = null;
   let server: net.Server | null = null;
@@ -793,6 +853,24 @@ export function createNarinOpsDaemon(options: NarinOpsDaemonOptions = {}): Narin
             }
             const appRoot = path.dirname(releasesDir);
             const stagingLink = path.join(appRoot, "staging_current");
+            const currentLink = path.join(appRoot, "current");
+            let activeVersion: string | null = null;
+            if (fsOps.existsSync(currentLink)) {
+              try {
+                const currentReal = fsOps.realpathSync(currentLink);
+                if (isPathInsideDir(currentReal, releasesDir) && fsOps.statSync(currentReal).isDirectory()) {
+                  activeVersion = readReleaseVersion(currentReal, fsOps);
+                }
+              } catch {
+                activeVersion = null;
+              }
+            }
+            const candidateVersion = readReleaseVersion(target, fsOps);
+            const verifiedPatchRelease =
+              activeVersion !== null &&
+              candidateVersion !== null &&
+              isStrictSemverPatchIncrement(activeVersion, candidateVersion);
+
             atomicSymlinkSwap(target, stagingLink, fsOps);
 
             const healthConfig = allowlist.appHealthChecks?.[safeApp];
@@ -853,7 +931,10 @@ export function createNarinOpsDaemon(options: NarinOpsDaemonOptions = {}): Narin
               artifactSha256: req.artifactSha256,
               stagedPath: target,
               smokePassed: true,
-              output: smokeOutput
+              output: smokeOutput,
+              activeVersion,
+              candidateVersion,
+              verifiedPatchRelease
             };
           });
           return { ok: true, result };
@@ -937,6 +1018,10 @@ export function createNarinOpsDaemon(options: NarinOpsDaemonOptions = {}): Narin
     }
 
     const netServer = net.createServer((socket) => {
+      if (stopping) {
+        socket.destroy();
+        return;
+      }
       activeSockets.add(socket);
       socket.on("error", (err) => {
         logger?.warn("narin-ops client socket error", { error: err.message });
@@ -949,7 +1034,7 @@ export function createNarinOpsDaemon(options: NarinOpsDaemonOptions = {}): Narin
       inFlightCount += 1;
       resetIdleTimer();
 
-      void readOpsIpcFrame(socket, 10_000, MAX_OPS_IPC_FRAME_BYTES)
+      const requestPromise = readOpsIpcFrame(socket, 10_000, MAX_OPS_IPC_FRAME_BYTES)
         .then(async (raw) => {
           const parsed = OpsIpcRequestSchema.safeParse(raw);
           if (!parsed.success) {
@@ -1000,9 +1085,11 @@ export function createNarinOpsDaemon(options: NarinOpsDaemonOptions = {}): Narin
           }
         })
         .finally(() => {
+          activeRequestPromises.delete(requestPromise);
           inFlightCount = Math.max(0, inFlightCount - 1);
           resetIdleTimer();
         });
+      activeRequestPromises.add(requestPromise);
     });
 
     server = netServer;
@@ -1045,25 +1132,40 @@ export function createNarinOpsDaemon(options: NarinOpsDaemonOptions = {}): Narin
     resetIdleTimer();
   };
 
-  const stop = async (): Promise<void> => {
+  const stop = async (drainTimeoutMs = 40_000): Promise<void> => {
     stopping = true;
     if (idleTimer !== null) {
       clearTimeout(idleTimer);
       idleTimer = null;
     }
+    const activeServer = server;
+    server = null;
+    listeningFd = null;
+    const serverClosedPromise = activeServer
+      ? new Promise<void>((resolve) => {
+          activeServer.close(() => resolve());
+        })
+      : Promise.resolve();
+
+    if (activeRequestPromises.size > 0) {
+      let drainTimer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        Promise.allSettled([...activeRequestPromises]),
+        new Promise<void>((resolve) => {
+          drainTimer = setTimeout(resolve, Math.max(0, drainTimeoutMs));
+          drainTimer.unref?.();
+        })
+      ]);
+      if (drainTimer !== null) {
+        clearTimeout(drainTimer);
+      }
+    }
+
     for (const sock of activeSockets) {
       sock.destroy();
     }
     activeSockets.clear();
-    const activeServer = server;
-    server = null;
-    listeningFd = null;
-    if (!activeServer) {
-      return;
-    }
-    await new Promise<void>((resolve) => {
-      activeServer.close(() => resolve());
-    });
+    await serverClosedPromise;
   };
 
   return {
@@ -1087,15 +1189,25 @@ async function main(): Promise<void> {
   });
   await daemon.start();
 
-  const shutdown = async (signal: string): Promise<void> => {
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (signal: string): Promise<void> => {
+    if (shutdownPromise !== null) {
+      return shutdownPromise;
+    }
     logger.info("Shutting down narin-ops daemon", { signal });
-    await daemon.stop();
+    shutdownPromise = daemon.stop().catch((err) => {
+      logger.error("Failed draining narin-ops daemon during shutdown", {
+        error: err instanceof Error ? err.message : String(err)
+      });
+      process.exitCode = 1;
+    });
+    return shutdownPromise;
   };
 
-  process.once("SIGINT", () => {
+  process.on("SIGINT", () => {
     void shutdown("SIGINT");
   });
-  process.once("SIGTERM", () => {
+  process.on("SIGTERM", () => {
     void shutdown("SIGTERM");
   });
 }

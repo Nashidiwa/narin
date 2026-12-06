@@ -361,7 +361,6 @@ describe("07/web-pack SearchProviderPort, SSRF, DOM-to-Markdown, and taint isola
 
     const ssrfUrls = [
       "https://169.254.169.254/latest/meta-data/",
-      "http://169.254.169.254/latest/meta-data/",
       "https://[::ffff:a9fe:a9fe]/latest/meta-data/",
       "https://10.0.0.1/admin",
       "https://172.16.0.5/internal",
@@ -383,6 +382,11 @@ describe("07/web-pack SearchProviderPort, SSRF, DOM-to-Markdown, and taint isola
         `Expected SecurityError for SSRF URL ${url}`
       );
     }
+
+    await assert.rejects(
+      () => webFetch.execute(ctx, { url: "http://169.254.169.254/latest/meta-data/" }, ac.signal),
+      ValidationError
+    );
 
     // Redirect targets and SSRF IP literals must never dispatch outbound packets to blocked IPs
     assert.equal(
@@ -622,6 +626,10 @@ describe("07/web-pack SearchProviderPort, SSRF, DOM-to-Markdown, and taint isola
         peakRss = currentRss;
       }
     }
+
+    assert.equal(WebFetchInputSchema.safeParse({ url: "http://example.com/plain" }).success, false);
+    assert.equal(WebFetchInputSchema.safeParse({ url: "https://example.com:8443/alt" }).success, false);
+    assert.equal(WebFetchInputSchema.safeParse({ url: "https://example.com/ok" }).success, true);
 
     const memoryMaxBytes = 256 * 1024 * 1024;
     assert.ok(

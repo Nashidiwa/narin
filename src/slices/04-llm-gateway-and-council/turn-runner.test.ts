@@ -2082,4 +2082,72 @@ describe("04/turn-runner & barrel integration", () => {
     assert.equal(repos.executions.getById(res.execId ?? "")?.status, ExecutionStatus.COMPLETED);
     assert.equal(repos.tasks.getById("task-staged-deploy")?.status, TaskStatus.RUNNING);
   });
+
+  it("completes task normally when only PENDING discord_notice or http_callback outbox rows exist for task_id", async () => {
+    const { dir, clock, session, evidenceStore } = setupTestEnv();
+    tempDirs.push(dir);
+    sessions.push(session);
+    const repos = createStorageRepositories(session);
+
+    repos.tasks.create({
+      task_id: "task-notice-complete",
+      project_id: "proj-1",
+      agent_id: "agent-liaison",
+      source_channel: SourceChannel.DISCORD,
+      dedup_fingerprint: "fp-notice-complete",
+      status: TaskStatus.QUEUED,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+
+    session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT INTO outbox_effects (
+           outbox_id, exec_id, task_id, step, idempotency_key, effect_kind,
+           target_channel, payload_json, status, external_ack_at, created_at, updated_at
+         ) VALUES (?, NULL, ?, 1, ?, 'discord_notice', 'discord:1', '{}', 'PENDING', NULL, ?, ?)`
+      ).run("ob-notice-only-1", "task-notice-complete", "notice-only:1", clock.nowMs(), clock.nowMs());
+      tx.prepare(
+        `INSERT INTO outbox_effects (
+           outbox_id, exec_id, task_id, step, idempotency_key, effect_kind,
+           target_channel, payload_json, status, external_ack_at, created_at, updated_at
+         ) VALUES (?, NULL, ?, 2, ?, 'http_callback', 'https://cb.example', '{}', 'DISPATCHING', NULL, ?, ?)`
+      ).run("ob-notice-only-2", "task-notice-complete", "notice-only:2", clock.nowMs(), clock.nowMs());
+    });
+
+    const budgetBreaker = createBudgetBreaker({
+      session,
+      clock,
+      tierHourlyLimits: { fast: 10_000, medium: 20_000, heavy: 40_000 },
+      globalHourlyLimit: 50_000
+    });
+    const llmClient = createLlmClient({
+      budgetBreaker,
+      clock,
+      transport: {
+        async completeTurn() {
+          return {
+            raw_text: "Completed cleanly despite pending notifications.",
+            parsed_json: null,
+            tool_calls: [],
+            input_tokens: 12,
+            output_tokens: 6,
+            finish_reason: "stop"
+          };
+        }
+      }
+    });
+
+    const runner = createTurnRunner({
+      session,
+      llmClient,
+      toolRegistry: createToolRegistry(),
+      evidenceStore,
+      clock
+    });
+
+    const res = await runner.runTurn({ taskId: "task-notice-complete" });
+    assert.equal(res.status, TaskStatus.COMPLETED);
+    assert.equal(repos.tasks.getById("task-notice-complete")?.status, TaskStatus.COMPLETED);
+  });
 });

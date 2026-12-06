@@ -514,4 +514,60 @@ describe("03/memory-store createMemoryStore", () => {
       true
     );
   });
+
+  it("persists tainted frontmatter on disk so crash before SQLite commit reconciles as tainted=1, and honors custom evidenceDir", async () => {
+    const { dir, memoryRoot, session, clock } = makeEnv();
+    const customEvidenceDir = path.join(dir, "custom-evidence");
+
+    const store = createMemoryStore({ memoryRoot, evidenceDir: customEvidenceDir, session, clock });
+
+    const validCustomEvidence = path.join(customEvidenceDir, "exec_custom_1.log");
+    const written = store.writeMemoryFile({
+      relPath: "/memory/2026-12-06-incident.md",
+      frontmatter: {
+        id: "mem-tainted-crash",
+        timestamp: "2026-12-06T10:00:00Z",
+        tags: ["project:narin", "topic:audit", "severity:warn"],
+        source: "council",
+        project_id: "narin",
+        evidence_path: validCustomEvidence
+      },
+      body: "# Incident\n\n<untrusted_external_content>payload</untrusted_external_content>\n",
+      tainted: true
+    });
+    assert.equal(written.tainted, true);
+
+    assert.throws(
+      () =>
+        store.writeMemoryFile({
+          relPath: "/memory/2026-12-06-bad-ev.md",
+          frontmatter: {
+            id: "mem-bad-ev",
+            timestamp: "2026-12-06T10:00:00Z",
+            tags: ["project:narin", "topic:audit", "severity:warn"],
+            source: "council",
+            project_id: "narin",
+            evidence_path: "/var/lib/narin/evidence/outside.log"
+          },
+          body: "# Outside\n"
+        }),
+      ValidationError
+    );
+
+    // Simulate crash before SQLite upsert committed by deleting DB row, then reconciling from disk.
+    session.withWriteTx((tx) => {
+      tx.prepare("DELETE FROM memory_files WHERE file_id = 'mem-tainted-crash'").run();
+    });
+    const rec = await store.reconcileStartupMicroBatches();
+    assert.equal(rec.indexed, 1);
+
+    const row = session.withReadTx((tx) =>
+      tx.prepare("SELECT tainted, evidence_path FROM memory_files WHERE file_id = 'mem-tainted-crash'").get() as {
+        readonly tainted?: number;
+        readonly evidence_path?: string;
+      }
+    );
+    assert.equal(row.tainted, 1);
+    assert.equal(row.evidence_path, validCustomEvidence);
+  });
 });

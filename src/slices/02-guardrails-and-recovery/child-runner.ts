@@ -263,8 +263,16 @@ export function createExecutionSlotLock(): ExecutionSlotLockPort {
   };
 }
 
+const BLOCKED_CHILD_ENV_KEYS = new Set([
+  "CREDENTIALS_DIRECTORY",
+  "NARIN_OPS_TOKEN_FD",
+  "NARIN_OPS_TOKEN_ONCE_FILE",
+  "NARIN_REQUIRE_NONDUMPABLE",
+  "NARIN_REQUIRE_ONESHOT_OPS_TOKEN"
+]);
+
 function isSecretEnvKey(key: string): boolean {
-  return SECRET_ENV_PATTERNS.some((pattern) => pattern.test(key));
+  return BLOCKED_CHILD_ENV_KEYS.has(key.toUpperCase()) || SECRET_ENV_PATTERNS.some((pattern) => pattern.test(key));
 }
 
 function stripOptimizeForSizeFromNodeOptions(rawValue: string): string {

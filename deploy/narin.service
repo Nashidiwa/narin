@@ -10,12 +10,17 @@ Group=narin
 SupplementaryGroups=narin-ops
 DynamicUser=no
 WorkingDirectory=/opt/narin
+RuntimeDirectory=narin
+RuntimeDirectoryMode=0700
 Environment=NODE_ENV=production
 Environment=NODE_OPTIONS=--max-old-space-size=128
 Environment=LD_PRELOAD=/opt/narin/deploy/libnarin_nondumpable.so
 Environment=NARIN_REQUIRE_NONDUMPABLE=1
-LoadCredential=ops_ipc_token:/etc/narin-ops/ipc.token
+Environment=NARIN_OPS_TOKEN_ONCE_FILE=/run/narin/ops_ipc_token.once
+Environment=NARIN_REQUIRE_ONESHOT_OPS_TOKEN=1
+ExecStartPre=+/usr/bin/install -m 0400 -o narin -g narin /etc/narin-ops/ipc.token /run/narin/ops_ipc_token.once
 ExecStart=/usr/bin/node --max-old-space-size=128 --optimize-for-size /opt/narin/dist/app/daemon.js
+ExecStopPost=+/usr/bin/rm -f /run/narin/ops_ipc_token.once
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=25s

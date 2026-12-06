@@ -1447,4 +1447,91 @@ describe("05/outbound-bridge WorkerBridgePort over /bridge/ws", () => {
     assert.equal(h.bridge.isWorkerConnected("worker-1"), true);
     await w2.close();
   });
+
+  it("stamps senderWorkerId when reconciling a RECONCILING execution with NULL worker_id so subsequent frames succeed", async () => {
+    const h = await setupHarness();
+
+    const nowMs = h.clock.nowMs();
+    h.repos.accounts.upsert({
+      account_id: "acct-1",
+      label: "primary",
+      provider: "antigravity",
+      profile_ref: "prof-1",
+      status: AccountStatus.READY,
+      priority: 1,
+      updated_at: nowMs
+    });
+    h.repos.tasks.create({
+      task_id: "task-null-worker",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-null-worker",
+      status: TaskStatus.RECONCILING,
+      reconcile_deadline_ms: nowMs + 900_000,
+      payload_json: "{}",
+      now_ms: nowMs
+    });
+    h.repos.executions.create({
+      exec_id: "exec-null-worker",
+      task_id: "task-null-worker",
+      account_id: "acct-1",
+      execution_kind: ExecutionKind.REMOTE_ANTIGRAVITY,
+      step: 1,
+      idempotency_key: "exec-null-worker:1",
+      status: ExecutionStatus.RECONCILING,
+      remote_job_id: "job-null-worker",
+      worker_id: null,
+      started_at: nowMs
+    });
+    h.session.withWriteTx((wtx) => {
+      wtx
+        .prepare(
+          `INSERT INTO outbox_effects (
+             outbox_id, exec_id, task_id, step, idempotency_key, effect_kind,
+             target_channel, payload_json, status, external_ack_at, created_at, updated_at
+           ) VALUES ('ob-null-worker', 'exec-null-worker', 'task-null-worker', 1, 'exec-null-worker:1', 'antigravity_dispatch', 'ws:worker-1', '{}', 'ACKED', ?, ?, ?)`
+        )
+        .run(nowMs, nowMs, nowMs);
+    });
+
+    const w = await authenticateWorker(h.wsUrl, "Bearer valid-worker-token", "worker-1", 1, h.clock);
+    const q = await w.nextFrame();
+    assert.equal(q.type, "QUERY_JOB");
+
+    w.sendJson({
+      type: "QUERY_JOB_RESPONSE",
+      request_id: String(q.request_id),
+      idempotency_key: "exec-null-worker:1",
+      job_id: "job-null-worker",
+      state: "RUNNING",
+      responded_at_ms: h.clock.nowMs()
+    });
+    await flushMicrotasks();
+
+    assert.equal(h.repos.executions.getById("exec-null-worker")?.status, ExecutionStatus.RUNNING);
+    assert.equal(h.repos.executions.getById("exec-null-worker")?.worker_id, "worker-1");
+    assert.equal(h.repos.tasks.getById("task-null-worker")?.status, TaskStatus.RUNNING);
+
+    w.sendJson({
+      type: "JOB_RESULT",
+      job_id: "job-null-worker",
+      exec_id: "exec-null-worker",
+      idempotency_key: "exec-null-worker:1",
+      account_id: "acct-1",
+      status: "SUCCEEDED",
+      exit_code: 0,
+      command: "agy -p",
+      summary: "Done after null worker_id reconcile",
+      diff_stat: "1 file changed",
+      evidence_chunk_utf8: "ok",
+      evidence_truncated: false,
+      finished_at_ms: h.clock.nowMs()
+    });
+    await flushMicrotasks();
+
+    assert.equal(h.repos.executions.getById("exec-null-worker")?.status, ExecutionStatus.COMPLETED);
+    assert.equal(h.repos.executions.getById("exec-null-worker")?.worker_id, "worker-1");
+    assert.equal(h.repos.tasks.getById("task-null-worker")?.status, TaskStatus.RUNNING);
+    await w.close();
+  });
 });

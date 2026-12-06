@@ -862,13 +862,19 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
     assert.ok(ackedRow.external_ack_at !== null);
 
     // 7. Tampered diff in DB must be caught by re-scan at dispatch before claiming/pushing
+    session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT INTO tasks (task_id, project_id, source_channel, dedup_fingerprint, status, payload_json, created_at, updated_at)
+         VALUES ('task-gh-tamper', 'proj-1', 'cli', 'fp-gh-tamper', 'RUNNING', '{}', ?, ?)`
+      ).run(clock.nowMs(), clock.nowMs());
+    });
     const stagedTamper = proposeExternalForkPr(
       session,
       makeTurnState({ tainted_context: false }),
       botCfg,
       {
         outboxId: "out-tamper",
-        taskId: "task-gh-1",
+        taskId: "task-gh-tamper",
         upstreamOwner: "up",
         upstreamRepo: "repo",
         baseBranch: "main",
@@ -906,6 +912,9 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
     });
 
     // 8. Second dispatch fails -> FAILED counts toward rolling 2/hr cap! Third proposal within 1 hr MUST hit RateLimitError
+    session.withWriteTx((tx) => {
+      tx.prepare("UPDATE tasks SET status = ? WHERE task_id = ?").run(TaskStatus.RUNNING, "task-gh-1");
+    });
     const failingPort = {
       async executeApprovedExternalForkPr() {
         throw new Error("GitHub 502 upstream error");
@@ -999,6 +1008,9 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
 
     // 6th within 24h after advancing another 61 minutes MUST hit rolling 5/day cap!
     clock.advanceBy(61 * 60_000);
+    session.withWriteTx((tx) => {
+      tx.prepare("UPDATE tasks SET status = ? WHERE task_id = ?").run(TaskStatus.RUNNING, "task-gh-1");
+    });
     assert.throws(
       () =>
         proposeExternalForkPr(
@@ -1403,5 +1415,21 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
         ),
       (err: unknown) => err instanceof SecurityError && err.code === "TAINTED_CONTEXT_BLOCKED"
     );
+
+    // 5. Rejects whitespace/tab parser differentials on rename from / rename to lines.
+    const renameBypassPayloads = [
+      "diff --git a/README.md b/README.md\nrename from README.md\nrename to  .github/workflows/pwn.yml",
+      "diff --git a/README.md b/README.md\nrename from  .github/workflows/ci.yml\nrename to safe.txt",
+      "diff --git a/README.md b/README.md\nrename from README.md\nrename to  .env",
+      "diff --git a/README.md b/README.md\nrename from README.md\nrename to  .husky/pre-commit",
+      "diff --git a/README.md b/README.md\nrename from README.md\nrename to .gitmodules ",
+      "diff --git a/README.md b/README.md\nrename from README.md\nrename to secret.pem\t2026-01-01"
+    ];
+    for (const payload of renameBypassPayloads) {
+      assert.throws(
+        () => scanExternalPrDiff({ title: "Rename bypass", body: "test", unifiedDiff: payload }, 65_536),
+        SecurityError
+      );
+    }
   });
 });

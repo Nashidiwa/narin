@@ -1,3 +1,4 @@
+import path from "node:path";
 import yaml from "yaml";
 import { z } from "zod/v4";
 import { ValidationError } from "../../shared/index.ts";
@@ -5,8 +6,43 @@ import { ValidationError } from "../../shared/index.ts";
 const KEBAB_ID_PATTERN = new RegExp("^[a-z0-9][a-z0-9-]{1,63}$");
 const UTC_ISO_PATTERN = new RegExp("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$");
 const MEMORY_TAG_PATTERN = new RegExp("^(project|topic|severity):[a-z0-9_-]{1,54}$");
-// Runtime validator checks configured NarinConfig.evidenceDir prefix; template regex reflects default path.
-const EVIDENCE_PATH_PATTERN = new RegExp("^/var/lib/narin/evidence/[a-zA-Z0-9._-]+\\.log$");
+const EVIDENCE_BASENAME_PATTERN = new RegExp("^[a-zA-Z0-9._-]+\\.log$");
+const WINDOWS_ABS_EVIDENCE_RE = new RegExp("^[A-Za-z]:[/\\\\].+");
+
+export function isValidEvidencePathFormat(candidate: string): boolean {
+  if (candidate.length === 0 || /[\0\r\n]/.test(candidate)) {
+    return false;
+  }
+  const isPosixAbs = candidate.startsWith("/");
+  const isWinAbs = WINDOWS_ABS_EVIDENCE_RE.test(candidate);
+  if (!isPosixAbs && !isWinAbs) {
+    return false;
+  }
+  const segments = candidate.replaceAll("\\", "/").split("/");
+  if (segments.some((seg) => seg === "." || seg === "..")) {
+    return false;
+  }
+  const base = segments[segments.length - 1] ?? "";
+  return EVIDENCE_BASENAME_PATTERN.test(base);
+}
+
+export function isEvidencePathUnderDir(candidate: string, evidenceDir: string): boolean {
+  if (!isValidEvidencePathFormat(candidate)) {
+    return false;
+  }
+  const isPosix = evidenceDir.startsWith("/") && candidate.startsWith("/");
+  if (isPosix) {
+    const cleanDir = path.posix.normalize(evidenceDir).replace(/\/+$/, "");
+    const cleanCandidate = path.posix.normalize(candidate);
+    return path.posix.dirname(cleanCandidate) === cleanDir;
+  }
+  const cleanDir = path.resolve(evidenceDir);
+  const cleanCandidate = path.resolve(candidate);
+  if (process.platform === "win32") {
+    return path.dirname(cleanCandidate).toLowerCase() === cleanDir.toLowerCase();
+  }
+  return path.dirname(cleanCandidate) === cleanDir;
+}
 const SINGLE_LINE_RULE_PATTERN = new RegExp("^[^#\\r\\n][^\\r\\n]{9,239}$");
 const MEMORY_ID_PATTERN = new RegExp("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$");
 
@@ -58,7 +94,11 @@ export const MemoryFrontmatterSchema = z.object({
   tags: z.array(z.string().regex(MEMORY_TAG_PATTERN)).min(1),
   source: z.enum(["council", "local_script", "mcp_external", "human"]),
   project_id: z.string().min(1).max(64),
-  evidence_path: z.string().regex(EVIDENCE_PATH_PATTERN).optional()
+  evidence_path: z
+    .string()
+    .refine(isValidEvidencePathFormat, "Invalid evidence_path: must be an absolute .log path without traversal")
+    .optional(),
+  tainted: z.boolean().optional()
 }).meta({ id: "MemoryFrontmatter", title: "/memory/**/*.md Frontmatter" });
 
 export const ProposedPrecedentSchema = z.object({

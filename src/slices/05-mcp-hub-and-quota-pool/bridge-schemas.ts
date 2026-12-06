@@ -146,7 +146,7 @@ export const QuotaExhaustedFrameSchema = z
     retry_after_ms: z.int().min(0).nullable(),
     opaque_error: z.boolean(),
     error_code: z.string().min(1).max(128),
-    error_kind: z.string().min(1).optional(),
+    error_kind: z.string().min(1).max(128).optional(),
     occurred_at_ms: SafeEpochMsSchema
   })
   .describe("Workstation-to-VPS relative quota exhaustion event");

@@ -8,14 +8,21 @@ Type=simple
 User=root
 Environment=NODE_ENV=production
 Environment=NODE_OPTIONS=--max-old-space-size=64
+Environment=LD_PRELOAD=/opt/narin/deploy/libnarin_nondumpable.so
 ProtectHome=yes
+PrivateDevices=yes
 PrivateTmp=yes
+ProtectClock=yes
 ProtectKernelLogs=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+LockPersonality=yes
+LimitCORE=0
+SystemCallFilter=~@debug
 ReadOnlyPaths=/opt/narin /etc/narin-ops
 MemoryAccounting=yes
 MemoryMax=64M
+TimeoutStopSec=45s
 LoadCredential=ops_ipc_token:/etc/narin-ops/ipc.token
 ExecStart=/usr/bin/node --max-old-space-size=64 --optimize-for-size /opt/narin/dist/app/narin-ops-daemon.js
 Restart=on-failure

@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify dependency licenses and AGPL-3.0 compliance
+        run: npm run check:licenses
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build production ESM output
+        run: npm run build
+
+      - name: Verify dist excludes test artifacts
+        run: |
+          if [ -n "$(find dist -name '*.test.*' -print -quit)" ]; then
+            echo "Error: test artifacts emitted in dist/" >&2
+            exit 1
+          fi
+
+      - name: Run full test suite under production memory guard
+        run: npm test

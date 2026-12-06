@@ -70,17 +70,17 @@ export type WebSearchOutput = z.infer<typeof WebSearchOutputSchema>;
 export const WebFetchInputSchema = z
   .object({
     url: z
-      .url({ protocol: /^https?$/ })
+      .url({ protocol: /^https$/ })
       .refine((raw) => {
         try {
           const u = new URL(raw);
-          const port = u.port || (u.protocol === "https:" ? "443" : "80");
-          return !u.username && !u.password && (port === "80" || port === "443");
+          const port = u.port || "443";
+          return !u.username && !u.password && port === "443";
         } catch {
           return false;
         }
-      }, "Only ports 80/443 without URL credentials are permitted")
-      .describe("Public https/http URL validated via DNS pre-resolution and IP pinning"),
+      }, "Only HTTPS port 443 without URL credentials is permitted")
+      .describe("Public https URL validated via DNS pre-resolution and IP pinning"),
     max_html_bytes: z
       .int()
       .min(4096)
@@ -822,7 +822,7 @@ export function createWebPack(options: CreateWebPackOptions = {}): ToolPackPort 
                 "accept-encoding": "gzip, deflate, br"
               },
               policy: "public_https",
-              allowedPorts: [80, 443],
+              allowedPorts: [443],
               maxRedirects,
               maxBodyBytes,
               maxDecompressedBytes: effectiveMaxHtmlBytes,

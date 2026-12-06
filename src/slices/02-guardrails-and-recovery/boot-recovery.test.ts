@@ -329,7 +329,7 @@ describe("02/boot-recovery synchronous boot gate & reconcile expiry", () => {
 
     assert.equal(firstBoot.inFlightCount, 1);
     assert.equal(firstBoot.orphanTaskCount, 1);
-    assert.equal(firstBoot.queuedAuditCount, 1);
+    assert.equal(firstBoot.queuedAuditCount, 2);
     assert.equal(firstBoot.oomDetected, true);
 
     const crashedExec = env.repos.executions.getById("exec-local-1");
@@ -348,6 +348,15 @@ describe("02/boot-recovery synchronous boot gate & reconcile expiry", () => {
 
     assert.equal(env.repos.tasks.getById("t-orphan-1")?.status, TaskStatus.CRASHED_UNKNOWN);
     assert.equal(env.repos.tasks.getById("t-orphan-1")?.recovery_attempts, 1);
+
+    const orphanAuditRow = env.session.withReadTx((tx) =>
+      tx
+        .prepare("SELECT task_id, status, parent_task_id FROM tasks WHERE parent_task_id = 't-orphan-1' AND task_kind = 'audit_recovery'")
+        .get() as { readonly task_id?: string; readonly status?: string; readonly parent_task_id?: string } | undefined
+    );
+    assert.ok(orphanAuditRow?.task_id?.startsWith("audit_orphan_t-orphan-1_"));
+    assert.equal(orphanAuditRow?.status, TaskStatus.QUEUED);
+    assert.equal(orphanAuditRow?.parent_task_id, "t-orphan-1");
 
     // Simulate 2nd crash on t-local-1 (recovery_attempts = 1 -> 2) AND a crash of audit_recovery itself.
     env.clock.advanceBy(10_000);
@@ -406,7 +415,7 @@ describe("02/boot-recovery synchronous boot gate & reconcile expiry", () => {
     const allAuditTasks = env.session.withReadTx((tx) =>
       tx.prepare("SELECT task_id FROM tasks WHERE task_kind = 'audit_recovery'").all()
     );
-    assert.equal(allAuditTasks.length, 1);
+    assert.equal(allAuditTasks.length, 2);
   });
 
   it("transitions RUNNING remote_antigravity to RECONCILING (+900_000 ms) and enforces reconcile_deadline_ms expiry unconditionally to QUARANTINED_MANUAL", () => {

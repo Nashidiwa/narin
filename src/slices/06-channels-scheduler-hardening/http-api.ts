@@ -654,7 +654,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
       res,
       200,
       {
-        license: "AGPL-3.0",
+        license: "AGPL-3.0-or-later",
         source_url: sourceUrl,
         version: appVersion,
         commit: gitCommit,

@@ -261,10 +261,19 @@ const PRE_CONNECT_ERRNO_CODES = new Set([
 ]);
 
 function isPreConnectFailure(err: unknown, signal: AbortSignal): boolean {
+  if (err instanceof SecurityError) {
+    if (err.details?.["pre_first_byte"] === false) {
+      return false;
+    }
+    if (err.code === "EGRESS_TIMEOUT" || err.code === "EGRESS_STREAM_ABORTED") {
+      return false;
+    }
+    return true;
+  }
   if (isAbortFailure(err, signal)) {
     return true;
   }
-  if (err instanceof ConfigError || err instanceof SecurityError) {
+  if (err instanceof ConfigError) {
     return true;
   }
   if (err && typeof err === "object") {
@@ -663,16 +672,20 @@ export function createHttpLlmTransport(options: HttpLlmTransportOptions): LlmTra
         );
       }
 
+      const effectivePrivacyTier =
+        request.privacy_tier ?? options.config.privacyPolicy?.defaultPrivacyTier ?? "zdr_strict";
+      const allowFreeTier = options.config.privacyPolicy?.allowFreeTier === true;
       const model = request.model_hint ?? tierBinding.model;
       const isFreeModel = model.trim().toLowerCase().endsWith(":free");
       const freeForbidden =
+        !allowFreeTier ||
         request.tainted_context === true ||
-        request.privacy_tier === "zdr_strict" ||
+        effectivePrivacyTier !== "public_ok" ||
         request.tier !== "fast" ||
         (request.model_hint !== undefined && !tierBinding.model.trim().toLowerCase().endsWith(":free"));
       if (isFreeModel && freeForbidden) {
         throw new ConfigError(
-          `Free-tier model "${model}" is blocked for tier "${request.tier}" or strict ZDR routing`,
+          `Free-tier model "${model}" is blocked for tier "${request.tier}" or non-public_ok / allowFreeTier=false policy`,
           { code: "LLM_FREE_TIER_BLOCKED", details: { tier: request.tier, model, pre_first_byte: true } }
         );
       }
@@ -779,7 +792,7 @@ export function createHttpLlmTransport(options: HttpLlmTransportOptions): LlmTra
             ? {
                 provider: {
                   data_collection: "deny",
-                  ...(request.privacy_tier === "zdr_strict" || request.tainted_context === true ? { zdr: true } : {})
+                  ...(effectivePrivacyTier === "zdr_strict" || request.tainted_context === true ? { zdr: true } : {})
                 }
               }
             : {}),

@@ -328,6 +328,9 @@ export type HostOpsStageResult = {
   readonly stagedPath: string;
   readonly smokePassed: boolean;
   readonly output: string;
+  readonly activeVersion?: string | null;
+  readonly candidateVersion?: string | null;
+  readonly verifiedPatchRelease?: boolean;
 };
 
 export type HostOpsPromoteResult = {

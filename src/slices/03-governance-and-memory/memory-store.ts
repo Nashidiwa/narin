@@ -15,6 +15,8 @@ import {
 import { fsyncDirSafe } from "../01-runtime-and-storage/index.ts";
 import {
   MemoryFrontmatterSchema,
+  isEvidencePathUnderDir,
+  isValidEvidencePathFormat,
   parseMarkdownWithFrontmatter,
   serializeMarkdownWithFrontmatter,
   type MemoryFrontmatter
@@ -29,7 +31,7 @@ const TOPIC_PATTERN = new RegExp("^[a-z0-9_-]{1,54}$");
 const PROJECT_ID_PATTERN = new RegExp("^[a-z0-9_-]{1,54}$");
 const SINGLE_LINE_TITLE_PATTERN = new RegExp("^[^\\r\\n]{1,120}$");
 const MEMORY_TAG_PATTERN = new RegExp("^(project|topic|severity):[a-z0-9_-]{1,54}$");
-const EVIDENCE_PATH_PATTERN = new RegExp("^/var/lib/narin/evidence/[a-zA-Z0-9._-]+\\.log$");
+const DEFAULT_EVIDENCE_DIR = "/var/lib/narin/evidence";
 const MARKDOWN_HEADING_RE = /^#{1,6}\s+(.+)$/m;
 const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
 
@@ -40,7 +42,11 @@ export const AppendLogsInputSchema = z.object({
   severity: z.enum(["info", "warn", "error", "critical"]).describe("Log severity for severity:<level> tag"),
   title: z.string().regex(SINGLE_LINE_TITLE_PATTERN).describe("Concise single-line log title"),
   body: z.string().min(1).max(15360).describe("Markdown body; total file serialization must not exceed 16384 bytes"),
-  evidence_path: z.string().regex(EVIDENCE_PATH_PATTERN).optional().describe("Optional /var/lib/narin/evidence pointer"),
+  evidence_path: z
+    .string()
+    .refine(isValidEvidencePathFormat, "Invalid evidence_path: must be an absolute .log path without traversal")
+    .optional()
+    .describe("Optional evidence log pointer under configured evidenceDir"),
   extra_tags: z.array(z.string().regex(MEMORY_TAG_PATTERN)).max(8).optional().describe("Optional additional structured tags")
 }).meta({ id: "AppendLogsInput", title: "append_logs Input" });
 
@@ -80,6 +86,7 @@ export type ReconcileMemoryResult = {
 
 export type MemoryStoreOptions = {
   readonly memoryRoot: string;
+  readonly evidenceDir?: string;
   readonly session: DbSession;
   readonly clock?: Clock;
   readonly logger?: Logger;
@@ -228,7 +235,7 @@ function resolveMemoryTarget(memoryRoot: string, rawRelPath: string): {
   return { realRoot, absTarget, canonicalRelPath };
 }
 
-function buildFrontmatterRecord(fm: MemoryFrontmatter): Record<string, unknown> {
+function buildFrontmatterRecord(fm: MemoryFrontmatter, tainted?: boolean): Record<string, unknown> {
   const out: Record<string, unknown> = {
     id: fm.id,
     timestamp: fm.timestamp,
@@ -238,6 +245,9 @@ function buildFrontmatterRecord(fm: MemoryFrontmatter): Record<string, unknown> 
   };
   if (fm.evidence_path !== undefined) {
     out.evidence_path = fm.evidence_path;
+  }
+  if (tainted === true || fm.tainted === true) {
+    out.tainted = true;
   }
   return out;
 }
@@ -520,7 +530,13 @@ function* walkMemoryMarkdownFiles(
  * Creates a crash-safe /memory markdown writer and micro-batch FTS5 indexer.
  */
 export function createMemoryStore(options: MemoryStoreOptions): MemoryStore {
-  const { memoryRoot, session, clock = new SystemClock(), logger } = options;
+  const { memoryRoot, evidenceDir = DEFAULT_EVIDENCE_DIR, session, clock = new SystemClock(), logger } = options;
+
+  function assertEvidencePathAllowed(evidencePath: string | undefined): void {
+    if (evidencePath !== undefined && !isEvidencePathUnderDir(evidencePath, evidenceDir)) {
+      throw new ValidationError(`Invalid evidence_path "${evidencePath}": must reside directly under "${evidenceDir}"`);
+    }
+  }
 
   function writeMemoryFile(input: WriteMemoryFileInput): WriteMemoryFileResult {
     if (typeof input.relPath !== "string" || typeof input.body !== "string") {
@@ -542,9 +558,15 @@ export function createMemoryStore(options: MemoryStoreOptions): MemoryStore {
       });
     }
     const fm = fmResult.data;
+    assertEvidencePathAllowed(fm.evidence_path);
 
     const { absTarget, canonicalRelPath } = resolveMemoryTarget(memoryRoot, input.relPath);
-    const serialized = serializeMarkdownWithFrontmatter(buildFrontmatterRecord(fm), input.body);
+    const tainted =
+      fm.source === "mcp_external" ||
+      canonicalRelPath.startsWith("/memory/external/") ||
+      fm.tainted === true ||
+      input.tainted === true;
+    const serialized = serializeMarkdownWithFrontmatter(buildFrontmatterRecord(fm, tainted), input.body);
     const rawBuf = Buffer.from(serialized, "utf8");
     const contentHash = crypto.createHash("sha256").update(rawBuf).digest("hex");
 
@@ -566,10 +588,6 @@ export function createMemoryStore(options: MemoryStoreOptions): MemoryStore {
       input.title !== undefined && input.title.trim().length > 0
         ? input.title.trim()
         : extractTitleFromBody(input.body, fm.id);
-    const tainted =
-      fm.source === "mcp_external" ||
-      canonicalRelPath.startsWith("/memory/external/") ||
-      input.tainted === true;
 
     upsertMemoryBatch(session, [
       {
@@ -633,6 +651,7 @@ export function createMemoryStore(options: MemoryStoreOptions): MemoryStore {
       });
     }
     const fm = fmResult.data;
+    assertEvidencePathAllowed(fm.evidence_path);
 
     const markdownBody = `\n# ${data.title}\n\n${data.body}\n`;
     const serialized = serializeMarkdownWithFrontmatter(buildFrontmatterRecord(fm), markdownBody);
@@ -736,7 +755,10 @@ export function createMemoryStore(options: MemoryStoreOptions): MemoryStore {
         title: extractTitleFromBody(parsedDoc.body, fm.id),
         projectId: fm.project_id,
         source: fm.source,
-        tainted: fm.source === "mcp_external" || fileEntry.relPath.startsWith("/memory/external/"),
+        tainted:
+          fm.source === "mcp_external" ||
+          fileEntry.relPath.startsWith("/memory/external/") ||
+          fm.tainted === true,
         tags: fm.tags,
         body: parsedDoc.body,
         evidencePath: fm.evidence_path ?? null,

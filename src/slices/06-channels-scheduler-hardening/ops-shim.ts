@@ -141,8 +141,32 @@ const HostOpsStageResultSchema = z.object({
   artifactSha256: z.string().regex(SHA256_HEX_RE),
   stagedPath: z.string().min(1),
   smokePassed: z.boolean(),
-  output: z.string()
+  output: z.string(),
+  activeVersion: z.string().nullable().optional(),
+  candidateVersion: z.string().nullable().optional(),
+  verifiedPatchRelease: z.boolean().optional()
 });
+
+const STRICT_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+/**
+ * Verifies that candidateVersion is a strict X.Y.Z semver patch increment over currentVersion
+ * (same major and minor, strictly higher patch, no prerelease or build metadata).
+ */
+export function isStrictSemverPatchIncrement(currentVersion: string, candidateVersion: string): boolean {
+  const curMatch = STRICT_SEMVER_RE.exec(currentVersion.trim());
+  const candMatch = STRICT_SEMVER_RE.exec(candidateVersion.trim());
+  if (!curMatch || !candMatch) {
+    return false;
+  }
+  const curMajor = Number.parseInt(curMatch[1]!, 10);
+  const curMinor = Number.parseInt(curMatch[2]!, 10);
+  const curPatch = Number.parseInt(curMatch[3]!, 10);
+  const candMajor = Number.parseInt(candMatch[1]!, 10);
+  const candMinor = Number.parseInt(candMatch[2]!, 10);
+  const candPatch = Number.parseInt(candMatch[3]!, 10);
+  return candMajor === curMajor && candMinor === curMinor && candPatch > curPatch;
+}
 
 const HostOpsPromoteResultSchema = z.object({
   exitCode: z.int(),
@@ -388,6 +412,44 @@ function resolveOpsIpcToken(options: OpsShimClientOptions): string {
         return fdRead;
       }
     }
+  }
+
+  const onceFileRaw = env.NARIN_OPS_TOKEN_ONCE_FILE?.trim();
+  if (onceFileRaw && onceFileRaw.length > 0) {
+    let onceStat: fs.Stats;
+    try {
+      onceStat = fs.lstatSync(onceFileRaw);
+    } catch (err) {
+      throw new SecurityError(`Failed to inspect one-shot ops_ipc_token file "${onceFileRaw}"`, { cause: err });
+    }
+    if (onceStat.isSymbolicLink() || !onceStat.isFile()) {
+      throw new SecurityError(`One-shot ops_ipc_token path "${onceFileRaw}" must be a regular non-symlink file`);
+    }
+    let onceValue = "";
+    try {
+      onceValue = fs.readFileSync(onceFileRaw, "utf8").trim();
+    } finally {
+      try {
+        fs.unlinkSync(onceFileRaw);
+      } catch (unlinkErr) {
+        if ((unlinkErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw new SecurityError(
+            `Failed to unlink one-shot ops_ipc_token file "${onceFileRaw}"; refusing to leave credential on disk`,
+            { cause: unlinkErr }
+          );
+        }
+      }
+    }
+    if (onceValue.length > 0) {
+      return onceValue;
+    }
+    throw new SecurityError("One-shot ops_ipc_token file was empty");
+  }
+
+  if (env.NARIN_REQUIRE_ONESHOT_OPS_TOKEN === "1") {
+    throw new SecurityError(
+      "NARIN_REQUIRE_ONESHOT_OPS_TOKEN=1 forbids persistent ops_ipc_token file fallback; provide NARIN_OPS_TOKEN_FD or NARIN_OPS_TOKEN_ONCE_FILE"
+    );
   }
 
   const candidateFiles: string[] = [];

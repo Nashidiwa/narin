@@ -377,9 +377,57 @@ describe("06/ops-shim", () => {
       assert.throws(() => fs.fstatSync(fd), /EBADF/);
       await fdClient.status("narin.service");
       assert.equal(fdSeenToken, "fd-secret-token");
+
+      // Verify NARIN_OPS_TOKEN_ONCE_FILE reads and unlinks immediately, rejects symlinks, and enforces NARIN_REQUIRE_ONESHOT_OPS_TOKEN=1.
+      const oncePath = path.join(tmpDir, "ops_ipc_token.once");
+      fs.writeFileSync(oncePath, "once-secret-token\n", { encoding: "utf8", mode: 0o600 });
+      let onceSeenToken = "";
+      const onceClient = createOpsShimClient({
+        env: { NARIN_OPS_TOKEN_ONCE_FILE: oncePath, NARIN_REQUIRE_ONESHOT_OPS_TOKEN: "1" },
+        allowlistedServices: ["narin.service"],
+        async transport(req) {
+          onceSeenToken = req.token;
+          return {
+            ok: true,
+            result: {
+              exitCode: 0,
+              serviceName: "narin.service",
+              activeState: "active",
+              subState: "running",
+              result: "success",
+              mainPid: 44,
+              currentSha256: null,
+              output: "active"
+            }
+          };
+        }
+      });
+      assert.equal(fs.existsSync(oncePath), false);
+      await onceClient.status("narin.service");
+      assert.equal(onceSeenToken, "once-secret-token");
+
+      const badOneShotClient = createOpsShimClient({
+        env: {
+          NARIN_REQUIRE_ONESHOT_OPS_TOKEN: "1",
+          CREDENTIALS_DIRECTORY: tmpDir
+        },
+        allowlistedServices: ["narin.service"]
+      });
+      await assert.rejects(() => badOneShotClient.status("narin.service"), SecurityError);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("verifies strict semver patch increment only (rejecting minor/major/prerelease/metadata)", async () => {
+    const { isStrictSemverPatchIncrement } = await import("./ops-shim.ts");
+    assert.equal(isStrictSemverPatchIncrement("1.2.3", "1.2.4"), true);
+    assert.equal(isStrictSemverPatchIncrement("1.2.3", "1.2.10"), true);
+    assert.equal(isStrictSemverPatchIncrement("1.2.3", "1.2.3"), false);
+    assert.equal(isStrictSemverPatchIncrement("1.2.3", "1.3.0"), false);
+    assert.equal(isStrictSemverPatchIncrement("1.2.3", "2.0.0"), false);
+    assert.equal(isStrictSemverPatchIncrement("1.2.3", "1.2.4-rc.1"), false);
+    assert.equal(isStrictSemverPatchIncrement("1.2.3", "1.2.4+build.1"), false);
   });
 
   it("contains zero sudo -n, shell: true, docker.sock, or Config.Env references in ops-shim.ts", () => {

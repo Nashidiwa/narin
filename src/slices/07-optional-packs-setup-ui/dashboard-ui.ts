@@ -26,6 +26,11 @@ const VALID_LOCALES = new Set(["en", "vi"] as const);
 const ALLOWED_EVENT_TYPES = new Set(["task_state", "quota_pool", "wal_health", "heartbeat"]);
 const SAFE_HREF_RE = /^(?:https?:\/\/|\/(?!\/))[^\s"'<>]+$/;
 
+const I18nDictionarySchema = z.record(
+  z.string(),
+  z.union([z.string(), z.record(z.string(), z.string())])
+);
+
 const StatusCountRowSchema = z.object({
   status: z.string(),
   cnt: z.number().int().nonnegative()
@@ -826,7 +831,12 @@ export function createDashboardUi(options: CreateDashboardUiOptions = {}): Dashb
       sendJson(res, 500, { error: `Malformed i18n JSON for "${locale}"` }, sourceUrl);
       return;
     }
-    sendJson(res, 200, parsedJson, sourceUrl);
+    const validated = I18nDictionarySchema.safeParse(parsedJson);
+    if (!validated.success) {
+      sendJson(res, 500, { error: `Invalid i18n dictionary schema for "${locale}"` }, sourceUrl);
+      return;
+    }
+    sendJson(res, 200, validated.data, sourceUrl);
   };
 
   const handleGetGuide = (_req: IncomingMessage, res: ServerResponse, params: Record<string, string>): void => {

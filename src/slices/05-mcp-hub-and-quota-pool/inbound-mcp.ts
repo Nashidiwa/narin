@@ -342,7 +342,7 @@ export function createInboundMcpHandler(options: InboundMcpHandlerOptions): Inbo
         tools: { listChanged: false },
         experimental: {
           agplSourceOffer: {
-            license: "AGPL-3.0",
+            license: "AGPL-3.0-or-later",
             sourceUrl
           }
         }

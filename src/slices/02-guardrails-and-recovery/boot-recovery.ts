@@ -314,6 +314,24 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
              updated_at = ?
          WHERE task_id = ?`
       ).run(nextStatus, statusReason, nowMs, orphan.task_id);
+
+      if (nextStatus === TaskStatus.CRASHED_UNKNOWN) {
+        const auditTaskId = `audit_orphan_${orphan.task_id}_${nowMs}`;
+        tx.prepare(
+          `INSERT INTO tasks (
+             task_id, project_id, parent_task_id, source_channel, dedup_fingerprint,
+             task_kind, status, priority, requested_tier, tainted_context, payload_json,
+             created_at, updated_at
+           )
+           SELECT
+             ?, project_id, task_id, 'recovery', 'audit_recovery:' || task_id,
+             'audit_recovery', 'QUEUED', 10, 'medium', tainted_context,
+             json_object('orphan_task_id', task_id, 'crashed_task_id', task_id), ?, ?
+           FROM tasks
+           WHERE task_id = ?`
+        ).run(auditTaskId, nowMs, nowMs, orphan.task_id);
+        queuedAuditCount++;
+      }
     }
 
     // 4. Clear leaked pre-call token reservations and prune stale budget_reconciled keys.

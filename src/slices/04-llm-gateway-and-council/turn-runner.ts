@@ -1779,7 +1779,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
               `SELECT 1
                FROM outbox_effects
                WHERE task_id = ?
-                 AND effect_kind != 'notification'
+                 AND effect_kind NOT IN ('discord_notice', 'http_callback')
                  AND status IN ('AWAITING_APPROVAL', 'PENDING', 'DISPATCHING')
                LIMIT 1`
             )

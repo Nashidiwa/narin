@@ -621,7 +621,7 @@ describe("app/daemon full E2E smoke suite", () => {
       readonly source_url: string;
       readonly corresponding_source_offer: string;
     };
-    assert.equal(sourceBody.license, "AGPL-3.0");
+    assert.equal(sourceBody.license, "AGPL-3.0-or-later");
     assert.equal(sourceBody.source_url, SOURCE_URL);
     assert.match(sourceBody.corresponding_source_offer, /AGPL-3\.0/);
     assert.ok(daemon.discordAdapter.getAboutText().includes(SOURCE_URL));

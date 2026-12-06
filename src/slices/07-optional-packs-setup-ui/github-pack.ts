@@ -545,21 +545,39 @@ export function scanExternalPrDiff(
       if (line.includes("\"") || line.includes("\\")) {
         throw new SecurityError("SecurityError: quoted or escaped paths are forbidden in external PR diffs");
       }
-      const tokens = isRenameCopy
-        ? [line.replace(/^(?:rename|copy) (?:from|to) /, "")]
-        : line.trim().split(/\s+/).slice(1);
-
-      for (const rawTok of tokens) {
-        if (rawTok === "/dev/null" || rawTok === "--git" || rawTok.length === 0) {
-          continue;
+      if (isRenameCopy) {
+        const rawTarget = line.replace(/^(?:rename|copy) (?:from|to) /, "");
+        if (rawTarget.length === 0 || rawTarget.includes("\t") || rawTarget !== rawTarget.trim()) {
+          throw new SecurityError(`SecurityError: forbidden or obfuscated rename/copy diff path "${rawTarget}"`);
         }
-        const stripped = rawTok.replace(/^[ab]\//, "");
-        if (stripped.split("/").some((seg) => seg === ".." || seg === ".")) {
-          throw new SecurityError(`SecurityError: forbidden or traversing diff path "${rawTok}"`);
+        const strippedRename = rawTarget.replace(/^[ab]\//, "");
+        if (strippedRename.split("/").some((seg) => seg.length === 0 || seg === "." || seg === "..")) {
+          throw new SecurityError(`SecurityError: forbidden or traversing diff path "${rawTarget}"`);
         }
-        const norm = path.posix.normalize(stripped);
-        if (norm.startsWith("/") || norm.startsWith("..") || norm.includes("/../") || FORBIDDEN_DIFF_PATH_RE.test(norm)) {
-          throw new SecurityError(`SecurityError: forbidden or traversing diff path "${rawTok}"`);
+        const normRename = path.posix.normalize(strippedRename);
+        if (
+          normRename.startsWith("/") ||
+          normRename === "." ||
+          normRename === ".." ||
+          normRename.startsWith("../") ||
+          FORBIDDEN_DIFF_PATH_RE.test(normRename)
+        ) {
+          throw new SecurityError(`SecurityError: forbidden or traversing diff path "${rawTarget}"`);
+        }
+      } else {
+        const tokens = line.trim().split(/\s+/).slice(1);
+        for (const rawTok of tokens) {
+          if (rawTok === "/dev/null" || rawTok === "--git" || rawTok.length === 0) {
+            continue;
+          }
+          const stripped = rawTok.replace(/^[ab]\//, "");
+          if (stripped.split("/").some((seg) => seg === ".." || seg === ".")) {
+            throw new SecurityError(`SecurityError: forbidden or traversing diff path "${rawTok}"`);
+          }
+          const norm = path.posix.normalize(stripped);
+          if (norm.startsWith("/") || norm.startsWith("..") || norm.includes("/../") || FORBIDDEN_DIFF_PATH_RE.test(norm)) {
+            throw new SecurityError(`SecurityError: forbidden or traversing diff path "${rawTok}"`);
+          }
         }
       }
     }
@@ -580,6 +598,14 @@ export function scanExternalPrDiff(
   const patches = parseUnifiedDiff(input.unifiedDiff);
   if (patches.length === 0) {
     throw new ValidationError("ValidationError: external PR diff contains no valid file patches");
+  }
+  for (const patch of patches) {
+    if (
+      FORBIDDEN_DIFF_PATH_RE.test(patch.filePath) ||
+      (patch.renameFrom !== null && patch.renameFrom !== undefined && FORBIDDEN_DIFF_PATH_RE.test(patch.renameFrom))
+    ) {
+      throw new SecurityError(`SecurityError: forbidden diff path "${patch.renameFrom ?? patch.filePath}"`);
+    }
   }
   return { passed: true, diffBytes, diffSha256 };
 }
@@ -910,6 +936,9 @@ function normalizeUnifiedDiffPath(rawTarget: string): string {
   const filePath = path.posix.normalize(strippedTarget);
   if (filePath.startsWith("/") || filePath === "." || filePath === ".." || filePath.startsWith("../")) {
     throw new ValidationError(`Invalid or traversing diff path "${rawTarget}"`);
+  }
+  if (FORBIDDEN_DIFF_PATH_RE.test(filePath)) {
+    throw new SecurityError(`SecurityError: forbidden diff path "${rawTarget}"`);
   }
   return filePath;
 }
