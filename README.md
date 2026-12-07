@@ -1,23 +1,78 @@
 # narin — Sentinel Control Plane & Dual-Role MCP Hub
 
-> **License:** GNU Affero General Public License v3.0 ([AGPL-3.0](./LICENSE)) | **Phase:** `v1.0.0` Complete
+> **License:** GNU Affero General Public License v3.0 ([AGPL-3.0](./LICENSE)) | **Release:** `v1.0.0` Complete
 
-`narin` is a 24/7 lightweight AI Control Plane and Dual-Role MCP Hub built for resource-constrained bare-metal VPS hosts (`< 1 GB RAM`, `systemd` `MemoryHigh=200M`, `MemoryMax=256M`), offloading heavy coding and browser execution to an authenticated workstation `runner-client` over an outbound TLS WebSocket bridge (`/bridge/ws`).
-
----
-
-## 1. Core `v1.0.0` Architecture & AGPL-3.0 §13 Compliance
-
-- **Runtime & Storage:** Single-process **Node.js 24 LTS** (`>= 24.0.0`, native TypeScript ESM, `--max-old-space-size=128 --optimize-for-size`), built-in **`node:sqlite`** (`DatabaseSync`, `WAL`, `synchronous=FULL`, `14` canonical tables, zero FTS5 SQL triggers), **`Zod v4`** (`zod/v4`, `.safeParse()`, `z.toJSONSchema()`), and built-in **`node:test`**. Steady-state RSS targets `~45–65 MB` (core) / `~65–105 MB` (with Discord + inbound `/mcp` + bridge).
-- **Acyclic Vertical-Slice DAG:** Seven strictly ordered slices (`src/shared/` <- `01` <- `02` <- `03` <- `04` <- `05` <- `06` <- `07`, with `9` modules in `src/shared/` including `ssrf.ts`) wired through thin entrypoints (`src/app/{daemon,cli,runner}.ts`).
-- **Core vs. Optional `ToolPackPort`:** Persistent `stdio` MCP sidecars are banned on the VPS. Optional capabilities (`packs.web`, `packs.github`, `packs.ops_deploy`, `ui.dashboard`) lazy-load in-process via `await import(...)` (`0 MB` idle RSS when disabled).
-- **Companion Setup & Micro-UI:** Ephemeral `@clack/prompts` CLI wizard (`narin init` / `narin setup`, `0 MB` daemon RSS) plus optional `<= 150 KB` static vanilla HTML/CSS/JS read-only SSE micro-UI bound strictly to `127.0.0.1` / Tailscale Serve, with EN/VI guides isolated under `guides/{en,vi}/` and `assets/*/i18n/{en,vi}.json`.
-- **Security & Blast-Radius Controls:** 3-tier OS privilege separation (`narin`, 6-command `narin-ops.socket` daemon, `app-<name>`), OCI IMDSv2-only + `nftables` egress SSRF blocking + `src/shared/ssrf.ts` IP pinning, monotonic `tasks.tainted_context` quarantine, `operator_admin` auth separation, and human `/approve` gates for `Rolling Precedents`, production deployment promotion, and external GitHub PRs.
-- **GNU AGPL-3.0 §13 Remote Network Compliance:** Remote users receive Corresponding Source links via `GET /source` (`Link: <url>; rel="source"` on `/api/*` and `/mcp`), MCP `sourceUrl`, and `/about` in Discord/CLI adapters. CI enforces an explicit dependency license allowlist (`MIT`, `ISC`, `0BSD`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MPL-2.0` excluding Exhibit B, `GPL-3.0-only`/`GPL-3.0-or-later`, `AGPL-3.0-only`/`AGPL-3.0-or-later`, Public Domain).
+`narin` is a 24/7 lightweight AI Control Plane and Dual-Role MCP Hub built for resource-constrained bare-metal Linux VPS hosts (`< 1 GB RAM`, `systemd` `MemoryHigh=200M`, `MemoryMax=256M`), offloading heavy coding and browser execution to an authenticated workstation `runner-client` over an outbound TLS WebSocket bridge (`/bridge/ws`).
 
 ---
 
-## 2. Live Specifications vs. Frozen Historical Archives
+## 1. Quick Deploy from GitHub Release (Bare-Metal Linux VPS)
+
+**Prerequisites:** Linux host with `systemd` (cgroup v2), `Node.js >= 24.0.0`, `gcc`, `nftables`, `curl`, `tar`, and `sha256sum`.
+
+1. **Download and verify the release tarball:**
+   ```bash
+   VER=v1.0.0
+   curl -fsSLO "https://github.com/Nashidiwa/Narin/releases/download/${VER}/narin-${VER}.tar.gz"
+   curl -fsSLO "https://github.com/Nashidiwa/Narin/releases/download/${VER}/SHA256SUMS.txt"
+   sha256sum -c SHA256SUMS.txt
+   ```
+2. **Unpack into `/opt/narin` and install production dependencies** (respects `.npmrc` `omit=optional`):
+   ```bash
+   sudo install -d -m 0755 /opt/narin
+   sudo tar -xzf "narin-${VER}.tar.gz" -C /opt/narin
+   cd /opt/narin && sudo npm ci --omit=dev
+   ```
+3. **Compile the `PR_SET_DUMPABLE=0` preload shared object** (required by `narin.service` & `narin-ops.service`):
+   ```bash
+   sudo gcc -shared -fPIC -O2 -Wall -Wextra \
+     -o /opt/narin/deploy/libnarin_nondumpable.so \
+     /opt/narin/deploy/narin_nondumpable.c
+   ```
+4. **Run the ephemeral setup wizard** (`--lang en` or `--lang vi`) to generate `/etc/narin/narin.yaml` (`0640`), `/etc/narin/.env` (`0600`), `/etc/narin-ops/ipc.token` (`0600`), and `/etc/narin/deploy/*`:
+   ```bash
+   sudo node /opt/narin/dist/app/cli.js setup --lang en
+   ```
+   *(Review `/etc/narin/deploy/narin-ops-allowlist.json` and `/etc/narin/narin.yaml` before enabling services; see [`deploy/narin-ops-allowlist.example.json`](./deploy/narin-ops-allowlist.example.json).)*
+5. **Install `systemd` units, permissions, and `nftables` egress rules:**
+   ```bash
+   sudo sh /etc/narin/deploy/install-systemd.sh
+   # Verify HOST_RESOLVERS_V4 & STAGING_PROBE_PORTS inside /opt/narin/deploy/nftables.conf first:
+   sudo install -d -m 0755 /etc/nftables.d
+   sudo install -m 0644 /opt/narin/deploy/nftables.conf /etc/nftables.d/narin.conf
+   sudo nft -f /etc/nftables.d/narin.conf
+   ```
+6. **Verify live services, AGPL-3.0 §13 endpoints, and cgroup RSS:**
+   ```bash
+   systemctl status narin-ops.socket narin.service
+   systemctl show -p MemoryCurrent,MemoryPeak narin.service
+   curl -fsS http://127.0.0.1:8443/health
+   curl -fsS http://127.0.0.1:8443/source
+   curl -fsS http://127.0.0.1:8443/license
+   ```
+   Open the read-only companion dashboard safely via SSH tunnel: `ssh -L 8443:127.0.0.1:8443 <user>@<vps>` -> `http://127.0.0.1:8443/dashboard`.
+   Full operator guides: [Quickstart (EN)](./guides/en/quickstart.md) | [Vi](./guides/vi/quickstart.md) · [Operations (EN)](./guides/en/operations.md) | [Vi](./guides/vi/operations.md) · [Security (EN)](./guides/en/security-and-taint.md) | [Vi](./guides/vi/security-and-taint.md)
+
+---
+
+## 2. Build from Source, Workstation Runner & Cutting a Release
+
+- **Local Build & Exit Checks:** Run `npm ci && npm run check:licenses && npm run typecheck && npm run build && npm test`. Production artifacts emit to `dist/` without `*.test.*` files.
+- **Workstation Runner & Zero-DB CLI:** Run `node dist/app/runner.js` on your workstation to serve outbound `/bridge/ws` jobs, or operate remotely via `node dist/app/cli.js --help`.
+- **Cutting a GitHub Release:** Ensure `package.json` `version` matches `X.Y.Z`, push a matching annotated tag (`git tag -a vX.Y.Z -m "Release vX.Y.Z" && git push origin vX.Y.Z`), and [`.github/workflows/release.yml`](./.github/workflows/release.yml) runs `check:licenses`, `typecheck`, `build`, `npm test`, and publishes `narin-vX.Y.Z.tar.gz` + `SHA256SUMS.txt`.
+
+---
+
+## 3. Core `v1.0.0` Architecture & AGPL-3.0 §13 Compliance
+
+- **Runtime & Storage:** Single-process **Node.js 24 LTS** (`>= 24.0.0`, ESM, `--max-old-space-size=128 --optimize-for-size`), built-in **`node:sqlite`** (`DatabaseSync`, `WAL`, `synchronous=FULL`, `14` canonical tables, zero FTS5 SQL triggers), **`Zod v4`** (`zod/v4`, `.safeParse()`, `z.toJSONSchema()`), and **`node:test`**. Steady-state RSS targets `~45–65 MB` (core) / `~65–105 MB` (full listeners).
+- **Acyclic Vertical-Slice DAG:** Seven strictly ordered slices (`src/shared/` <- `01` <- `02` <- `03` <- `04` <- `05` <- `06` <- `07`) wired via `src/app/{daemon,cli,runner,narin-ops-daemon}.ts`. Optional `ToolPackPort` modules (`packs.web`, `packs.github`, `packs.ops_deploy`, `ui.dashboard`) lazy-load via `await import(...)` (`0 MB` idle RSS when disabled).
+- **Security & Privilege Separation:** 3-tier OS isolation (`narin`, 6-command `narin-ops.socket` `MemoryMax=64M` w/ `30s` idle-exit, `app-<name>`), `LoadCredential=ops_ipc_token` / one-shot FD handoff, `nftables` egress + `src/shared/ssrf.ts` IP pinning, monotonic `tasks.tainted_context` quarantine, `Host`/`Sec-Fetch-Site`/`CSP` loopback dashboard guards, and human `/approve` gates.
+- **GNU AGPL-3.0 §13 Compliance:** Remote callers receive Corresponding Source links via `GET /source`, `GET /license`, `Link: <url>; rel="source"` headers on `/api/*` and `/mcp`, MCP `sourceUrl`, and `/about`. CI enforces `MIT`, `ISC`, `0BSD`, `Apache-2.0` (`NOTICE` bundled), `BSD-2-Clause`, `BSD-3-Clause`, `MPL-2.0`, `GPL-3.0-only`/`or-later`, `AGPL-3.0-only`/`or-later`, `CC0-1.0`/`Unlicense` (`discord.js` banned).
+
+---
+
+## 4. Documentation Index & Dev-Time Skill Precedence
 
 | Document / Hub | Status | Purpose & Mutability Rule |
 |---|---|---|
@@ -36,24 +91,4 @@
 | [`./docs/blueprints/README.md`](./docs/blueprints/README.md) | `FROZEN v1.0.0` | `v1.0.0/` audited contracts, reserved `v1.1.0/`, and `DRAFT` contract-intent `v1.2.0/` |
 | [`./docs/research/rounds/r1-r2/README.md`](./docs/research/rounds/r1-r2/README.md) | `FROZEN ARCHIVE` | Historical Round 1–2 & [`r5`](./docs/research/rounds/r5/README.md) research & Red-Team dossiers — read-only provenance |
 
----
-
-## 3. Reading Paths by Intent
-
-1. **System Overview (5 min):** [`./README.md`](./README.md) -> [`./ARCHITECTURE.md`](./ARCHITECTURE.md) -> [`./docs/adr/README.md`](./docs/adr/README.md)
-2. **Implementing `v1.0.0` Slice-by-Slice:** [`./TASK_BOARD.md`](./TASK_BOARD.md) -> [`./CONVENTIONS.md`](./CONVENTIONS.md) -> [`./docs/roadmap/v1.0.0/README.md`](./docs/roadmap/v1.0.0/README.md) -> [`./docs/blueprints/README.md`](./docs/blueprints/README.md) *(use §2 Reading Matrix to load only `2–4` compact blueprints per slice)*
-3. **Opening a `v1.2+` or `v2` Proposal:** [`./docs/rfcs/README.md`](./docs/rfcs/README.md) -> [`./docs/research/README.md`](./docs/research/README.md) -> [`./docs/research/PLAYBOOK.md`](./docs/research/PLAYBOOK.md) -> [`./docs/research/DECISION_FORKS.md`](./docs/research/DECISION_FORKS.md)
-
----
-
-## 4. Dev-Time Agent Skills vs. Project Precedence
-
-Six upstream workstation skills are vendored unmodified under `.agents/skills/` strictly as **dev-time coding and verification aids** (never deployed to the VPS runtime or `dist/`):
-- **`anthropics/skills` (`Apache-2.0`):** `frontend-design`, `mcp-builder`, `skill-creator`
-- **`obra/superpowers`:** `systematic-debugging`, `test-driven-development`, `verification-before-completion`
-
-**Strict Precedence Rule:** All architectural invariants and technology standards in [`./CONVENTIONS.md`](./CONVENTIONS.md) and [`./ARCHITECTURE.md`](./ARCHITECTURE.md) **ALWAYS override** conflicting defaults inside `.agents/skills/`:
-- **Runtime & Transport:** Node.js 24 LTS + `node:http` + `node:sqlite` + zero-sidecar `ToolPackPort` override Python/FastMCP, `express`, `tsx`, and `stdio` sidecars in `mcp-builder`.
-- **TypeScript & Validation:** `es2024`, `nodenext`, `erasableSyntaxOnly`, `rewriteRelativeImportExtensions`, and `zod/v4` `.safeParse()` override `ES2022`, `Node16`, and `.parse()`.
-- **Companion UI:** Static `<= 150 KB` vanilla HTML/CSS/JS + read-only SSE on `127.0.0.1` + `i18n/{en,vi}.json` override React, Tailwind, Vite, or external CDNs in `frontend-design`.
-- **Testing:** Built-in `node:test` + `node:assert/strict` + `src/shared/ports.ts` DI override Jest/Vitest `expect`, `vi.mock`, and `npm test` in `test-driven-development` and `systematic-debugging`.
+Six dev-time skills live under `.agents/skills/` (`frontend-design`, `mcp-builder`, `skill-creator`, `systematic-debugging`, `test-driven-development`, `verification-before-completion`) and are never deployed to `dist/`. [`./CONVENTIONS.md`](./CONVENTIONS.md) and [`./ARCHITECTURE.md`](./ARCHITECTURE.md) always override conflicting skill defaults (Node 24 + `node:sqlite`/`node:http`/`node:test`, `zod/v4` `.safeParse()`, static `<= 150 KB` micro-UI, zero sidecars).

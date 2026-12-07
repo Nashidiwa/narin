@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Verify tag matches package.json version
+        run: |
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: tag '${GITHUB_REF_NAME}' is not valid vX.Y.Z semver" >&2
+            exit 1
+          fi
+          tag_version="${GITHUB_REF_NAME#v}"
+          pkg_version="$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version)")"
+          if [ "$tag_version" != "$pkg_version" ]; then
+            echo "Error: tag '$GITHUB_REF_NAME' does not match package.json version '$pkg_version'" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify dependency licenses and AGPL-3.0 compliance
+        run: npm run check:licenses
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build production ESM output
+        run: npm run build
+
+      - name: Verify dist excludes test artifacts
+        run: |
+          if [ -n "$(find dist -name '*.test.*' -print -quit)" ]; then
+            echo "Error: test artifacts emitted in dist/" >&2
+            exit 1
+          fi
+
+      - name: Run full test suite under production memory guard
+        run: npm test
+
+      - name: Package runtime release tarball and SHA-256 checksums
+        run: |
+          mkdir -p release/stage
+          cp -a dist assets guides package.json package-lock.json .npmrc LICENSE README.md release/stage/
+          cp -a deploy release/stage/
+          find release/stage/deploy -name '*.so' -delete
+          if [ -f NOTICE ]; then
+            cp -a NOTICE release/stage/
+          fi
+          for req in dist/app/daemon.js dist/app/cli.js dist/app/narin-ops-daemon.js dist/app/runner.js deploy/narin_nondumpable.c LICENSE; do
+            if [ ! -f "release/stage/${req}" ]; then
+              echo "Error: missing required release artifact ${req}" >&2
+              exit 1
+            fi
+          done
+          tar -czf "release/narin-${GITHUB_REF_NAME}.tar.gz" -C release/stage .
+          rm -rf release/stage
+          (cd release && sha256sum "narin-${GITHUB_REF_NAME}.tar.gz" > SHA256SUMS.txt)
+          cat release/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          flags=(--verify-tag --title "narin ${GITHUB_REF_NAME}" --generate-notes)
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            "release/narin-${GITHUB_REF_NAME}.tar.gz" \
+            "release/SHA256SUMS.txt" \
+            "${flags[@]}"
