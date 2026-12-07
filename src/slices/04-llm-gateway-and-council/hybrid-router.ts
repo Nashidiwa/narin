@@ -10,6 +10,7 @@ import {
   OutboxStatus,
   ProjectStatus,
   RateLimitError,
+  SecurityError,
   SourceChannel,
   SourceChannelSchema,
   StorageError,
@@ -48,6 +49,7 @@ import { AgentStatusSchema } from "../03-governance-and-memory/index.ts";
 const HOUR_MS = 3_600_000;
 const DEFAULT_APP_VERSION = "1.0.0";
 const DEFAULT_PROVIDER = "antigravity";
+const HUMAN_COMMAND_CHANNELS = new Set<string>([SourceChannel.CLI, SourceChannel.DISCORD, SourceChannel.HTTP]);
 
 export const DETERMINISTIC_COMMAND_NAMES = [
   "status",
@@ -386,6 +388,19 @@ function approveOutboxRowInTx(
 
   const row = parseOrThrow(OutboxApprovalRowSchema, rawRow, "Invalid outbox_effects row");
 
+  if (
+    row.effect_kind !== OutboxEffectKind.NARIN_OPS_ACTION &&
+    row.effect_kind !== OutboxEffectKind.GITHUB_EXTERNAL_PR
+  ) {
+    throw new ApprovalError(
+      `Outbox effect "${outboxId}" has non-approvable effect_kind "${row.effect_kind}"`,
+      {
+        code: "OUTBOX_EFFECT_KIND_MISMATCH",
+        details: { outboxId, effectKind: row.effect_kind }
+      }
+    );
+  }
+
   if (row.effect_kind === OutboxEffectKind.GITHUB_EXTERNAL_PR && !options.allowExternalPr) {
     throw new ApprovalError(
       `Outbox effect "${outboxId}" is github_external_pr; use /approve github_external_pr <id> <sha_prefix>`,
@@ -488,7 +503,10 @@ function approveOutboxRowInTx(
     .prepare(
       `UPDATE outbox_effects
        SET status = 'PENDING', payload_json = ?, updated_at = ?
-       WHERE outbox_id = ? AND status = 'AWAITING_APPROVAL' AND external_ack_at IS NULL`
+       WHERE outbox_id = ?
+         AND status = 'AWAITING_APPROVAL'
+         AND external_ack_at IS NULL
+         AND effect_kind IN ('narin_ops_action', 'github_external_pr')`
     )
     .run(updatedPayloadJson, nowMs, outboxId);
 
@@ -567,11 +585,25 @@ export function createHybridRouter(options: HybridRouterOptions): HybridRouter {
     input: {
       readonly projectId: string;
       readonly senderId: string;
+      readonly sourceChannel: string;
       readonly nowMs: number;
     }
   ): DeterministicCommandResult => {
     const { command, args } = parsedCmd;
-    const { projectId, senderId, nowMs } = input;
+    const { projectId, senderId, sourceChannel, nowMs } = input;
+
+    if (
+      (command === "approve" || command === "resume" || command === "cancel") &&
+      !HUMAN_COMMAND_CHANNELS.has(sourceChannel)
+    ) {
+      throw new SecurityError(
+        `Command "/${command}" requires an authenticated human channel (cli, discord, http); rejected channel "${sourceChannel}"`,
+        {
+          code: "HUMAN_CHANNEL_REQUIRED",
+          details: { command, sourceChannel }
+        }
+      );
+    }
 
     if (command === "status") {
       const filterId = args[0] ?? null;
@@ -964,7 +996,10 @@ export function createHybridRouter(options: HybridRouterOptions): HybridRouter {
     );
     if (outboxExists !== undefined) {
       const data = session.withWriteTx((tx) =>
-        approveOutboxRowInTx(tx, targetId, senderId, nowMs, { allowExternalPr: false })
+        approveOutboxRowInTx(tx, targetId, senderId, nowMs, {
+          allowExternalPr: false,
+          requiredEffectKind: OutboxEffectKind.NARIN_OPS_ACTION
+        })
       );
       return {
         kind: "deterministic_cmd",
@@ -997,6 +1032,7 @@ export function createHybridRouter(options: HybridRouterOptions): HybridRouter {
         return handleDeterministicCommand(parsedCmd, {
           projectId: input.projectId,
           senderId: input.senderId,
+          sourceChannel: input.sourceChannel,
           nowMs
         });
       }

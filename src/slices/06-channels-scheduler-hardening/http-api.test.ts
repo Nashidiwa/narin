@@ -765,4 +765,25 @@ describe("06/http-api server, auth, AGPL-3.0 Section 13, /mcp, /bridge/ws, and /
     assert.equal(err400.status, 400);
     assert.equal(err400.body.includes("sk-live-secret-token-1234567890"), false);
   });
+
+  it("rejects http.tls.requireClientCert: true when http.tls.caPath is missing", () => {
+    assert.throws(
+      () =>
+        createHttpApiServer({
+          http: {
+            host: "0.0.0.0",
+            port: 8443,
+            tls: {
+              enabled: true,
+              certPath: "/tmp/cert.pem",
+              keyPath: "/tmp/key.pem",
+              requireClientCert: true
+            }
+          },
+          tokens: [{ id: "admin", tokenSha256: hashBearerTokenSha256(TOK_ADMIN), scopes: ["operator_admin"] }],
+          sourceUrl: "https://github.com/example/narin"
+        }),
+      (err: unknown) => err instanceof ValidationError && err.code === "TLS_CA_MISSING"
+    );
+  });
 });

@@ -637,4 +637,28 @@ describe("07/web-pack SearchProviderPort, SSRF, DOM-to-Markdown, and taint isola
       `Expected peak RSS < 256 MiB (${memoryMaxBytes}), observed ${(peakRss / (1024 * 1024)).toFixed(2)} MiB`
     );
   });
+
+  it("rejects deeply nested 3000-div HTML fast via DOM complexity cap without freezing event loop", async () => {
+    const deepHtml = `<!doctype html><html><body>${"<div>".repeat(3000)}hello${"</div>".repeat(3000)}</body></html>`;
+    const transport = createMockTransport(() => ({
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+      body: deepHtml
+    }));
+    const egressClient = createSafeEgressClient({
+      lookup: PUBLIC_DNS_LOOKUP,
+      request: transport.request
+    });
+    const pack = createWebPack({ egressClient });
+    const webFetch = pack.tools().find((t) => t.name === "web_fetch")!;
+    const ctx = makeExecutionContext(createExecutionSlotLock());
+
+    const startMs = Date.now();
+    await assert.rejects(
+      () => webFetch.execute(ctx, { url: "https://example.com/deep" }, new AbortController().signal),
+      (err: unknown) => err instanceof ValidationError && err.code === "WEB_FETCH_DOM_TOO_COMPLEX"
+    );
+    const elapsedMs = Date.now() - startMs;
+    assert.ok(elapsedMs < 1_000, `expected fast rejection < 1000ms, took ${elapsedMs}ms`);
+  });
 });

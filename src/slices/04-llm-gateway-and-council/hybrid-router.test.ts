@@ -14,6 +14,7 @@ import {
   OutboxStatus,
   ProjectStatus,
   RateLimitError,
+  SecurityError,
   SourceChannel,
   StorageError,
   TaskKind,
@@ -896,5 +897,30 @@ describe("04/hybrid-router Stage 0 commands, gatekeepers & loop-breaker gating",
       (err: unknown) => err instanceof ConflictError && err.code === "TASK_CANNOT_RESUME"
     );
     assert.equal(repos.tasks.getById("task-rec-no-resume")?.status, TaskStatus.RECONCILING);
+
+    // 7. Non-human channels (mcp, cron, recovery) cannot invoke /approve, /resume, or /cancel,
+    // and shorthand /approve <id> rejects non-approvable outbox effect kinds.
+    for (const badChannel of [SourceChannel.MCP, SourceChannel.CRON, SourceChannel.RECOVERY]) {
+      for (const cmd of ["/approve ob-deploy-cross", "/resume task-rec-no-resume", "/cancel task-rec-no-resume"]) {
+        assert.throws(
+          () =>
+            router.routeIngress({
+              rawText: cmd,
+              projectId: "proj-1",
+              sourceChannel: badChannel
+            }),
+          (err: unknown) => err instanceof SecurityError && err.code === "HUMAN_CHANNEL_REQUIRED"
+        );
+      }
+    }
+    assert.throws(
+      () =>
+        router.routeIngress({
+          rawText: "/approve ob-notice-only",
+          projectId: "proj-1",
+          sourceChannel: SourceChannel.CLI
+        }),
+      (err: unknown) => err instanceof ApprovalError && err.code === "OUTBOX_EFFECT_KIND_MISMATCH"
+    );
   });
 });

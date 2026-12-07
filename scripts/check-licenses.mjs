@@ -202,11 +202,28 @@ function collectInstalledPackages(nodeModulesDir) {
   return found;
 }
 
-function scanPackageLicenseAndNoticeFiles(pkgDir, depth = 0) {
+function readHeadUtf8(filePath, maxBytes = 4096) {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function normalizeNoticeText(text) {
+  return text.replace(/\r\n/g, "\n").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function scanPackageLicenseAndNoticeFiles(pkgDir, depth = 0, state = { sourceHeaderCount: 0 }) {
   const licenseFiles = [];
   const noticeFiles = [];
-  if (depth > 4) {
-    return { licenseFiles, noticeFiles };
+  const readmeFiles = [];
+  const sourceHeaderFiles = [];
+  if (depth > 6) {
+    return { licenseFiles, noticeFiles, readmeFiles, sourceHeaderFiles };
   }
   const entries = fs.readdirSync(pkgDir, { withFileTypes: true });
   for (const entry of entries) {
@@ -215,21 +232,28 @@ function scanPackageLicenseAndNoticeFiles(pkgDir, depth = 0) {
     }
     const fullPath = path.join(pkgDir, entry.name);
     if (entry.isDirectory()) {
-      const nested = scanPackageLicenseAndNoticeFiles(fullPath, depth + 1);
+      const nested = scanPackageLicenseAndNoticeFiles(fullPath, depth + 1, state);
       licenseFiles.push(...nested.licenseFiles);
       noticeFiles.push(...nested.noticeFiles);
+      readmeFiles.push(...nested.readmeFiles);
+      sourceHeaderFiles.push(...nested.sourceHeaderFiles);
       continue;
     }
     if (!entry.isFile()) {
       continue;
     }
-    if (/^license(?:\.|$)/i.test(entry.name)) {
+    if (/^(?:license|licence|copying)(?:[._-].*)?$/i.test(entry.name)) {
       licenseFiles.push(fullPath);
-    } else if (/^notices?(?:\.[a-z0-9]+)?$/i.test(entry.name) || /thirdpartynotice/i.test(entry.name)) {
+    } else if (/^notices?(?:[._-].*)?$/i.test(entry.name) || /thirdpartynotice/i.test(entry.name)) {
       noticeFiles.push(fullPath);
+    } else if (/^readme(?:[._-].*)?$/i.test(entry.name)) {
+      readmeFiles.push(fullPath);
+    } else if (/\.(?:[cm]?js|[cm]?ts|d\.ts)$/i.test(entry.name) && state.sourceHeaderCount < 200) {
+      state.sourceHeaderCount += 1;
+      sourceHeaderFiles.push(fullPath);
     }
   }
-  return { licenseFiles, noticeFiles };
+  return { licenseFiles, noticeFiles, readmeFiles, sourceHeaderFiles };
 }
 
 function checkApacheNoticePreservation(pkgDir, pkgName, rootDir = process.cwd()) {
@@ -243,6 +267,7 @@ function checkApacheNoticePreservation(pkgDir, pkgName, rootDir = process.cwd())
   }
 
   const preservedNotices = [];
+  const preservedNoticeEntries = [];
   for (const noticePath of noticeFiles) {
     const noticeName = path.relative(pkgDir, noticePath);
     try {
@@ -253,7 +278,9 @@ function checkApacheNoticePreservation(pkgDir, pkgName, rootDir = process.cwd())
           error: `Apache-2.0 NOTICE file "${noticeName}" in "${pkgName}" is empty`
         };
       }
-      preservedNotices.push(path.relative(rootDir, noticePath));
+      const relPath = path.relative(rootDir, noticePath).replace(/\\/g, "/");
+      preservedNotices.push(relPath);
+      preservedNoticeEntries.push({ relPath, content });
     } catch (err) {
       return {
         ok: false,
@@ -262,7 +289,7 @@ function checkApacheNoticePreservation(pkgDir, pkgName, rootDir = process.cwd())
     }
   }
 
-  return { ok: true, preservedNotices };
+  return { ok: true, preservedNotices, preservedNoticeEntries };
 }
 
 export function auditLicenses(rootDir = process.cwd()) {
@@ -294,12 +321,26 @@ export function auditLicenses(rootDir = process.cwd()) {
     }
   }
 
+  const hasAnyDeclaredDeps =
+    Object.keys(rootPkg.dependencies ?? {}).length +
+      Object.keys(rootPkg.devDependencies ?? {}).length +
+      Object.keys(rootPkg.optionalDependencies ?? {}).length >
+    0;
+
   const devPackagePaths = new Set();
   const runtimeApacheNoticePackages = new Set();
   const runtimeApacheNotices = [];
+  const runtimeApacheNoticeEntries = [];
   const lockPath = path.join(rootDir, "package-lock.json");
-  if (fs.existsSync(lockPath)) {
+  if (!fs.existsSync(lockPath)) {
+    if (hasAnyDeclaredDeps) {
+      violations.push("package-lock.json is missing while package.json declares dependencies");
+    }
+  } else {
     const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    if (typeof lock.lockfileVersion !== "number" || lock.lockfileVersion < 2) {
+      violations.push(`package-lock.json must use lockfileVersion >= 2 (got ${String(lock.lockfileVersion)})`);
+    }
     const packages = lock.packages ?? {};
     for (const [pkgPath, meta] of Object.entries(packages)) {
       if (!pkgPath) {
@@ -321,6 +362,9 @@ export function auditLicenses(rootDir = process.cwd()) {
         violations.push(`package-lock.json (${pkgPath}): ${check.reason}`);
       }
     }
+    if (hasAnyDeclaredDeps && auditedLockPackages === 0) {
+      violations.push("package-lock.json has no audited packages while package.json declares dependencies");
+    }
   }
 
   const nodeModulesDir = path.join(rootDir, "node_modules");
@@ -337,13 +381,28 @@ export function auditLicenses(rootDir = process.cwd()) {
       violations.push(`node_modules (${pkgName}): ${check.reason}`);
     } else {
       if (/\bMPL-2\.0\b/.test(check.expr)) {
-        const { licenseFiles, noticeFiles } = scanPackageLicenseAndNoticeFiles(item.dir, 0);
-        for (const filePath of [...licenseFiles, ...noticeFiles]) {
+        const { licenseFiles, noticeFiles, readmeFiles, sourceHeaderFiles } = scanPackageLicenseAndNoticeFiles(
+          item.dir,
+          0
+        );
+        for (const filePath of [...licenseFiles, ...noticeFiles, ...readmeFiles]) {
           try {
             const text = fs.readFileSync(filePath, "utf8");
             if (hasActiveMplExhibitB(text)) {
               violations.push(
                 `node_modules (${pkgName}): MPL-2.0 Exhibit B ("Incompatible With Secondary Licenses") detected in ${path.relative(rootDir, filePath)}`
+              );
+            }
+          } catch {
+            // Ignore unreadable file if already non-regular
+          }
+        }
+        for (const srcPath of sourceHeaderFiles) {
+          try {
+            const headerText = readHeadUtf8(srcPath, 4096);
+            if (hasActiveMplExhibitB(headerText)) {
+              violations.push(
+                `node_modules (${pkgName}): MPL-2.0 Exhibit B ("Incompatible With Secondary Licenses") detected in header of ${path.relative(rootDir, srcPath)}`
               );
             }
           } catch {
@@ -360,6 +419,7 @@ export function auditLicenses(rootDir = process.cwd()) {
           const relPosixPath = path.relative(rootDir, item.dir).replace(/\\/g, "/");
           if (!devPackagePaths.has(relPosixPath)) {
             runtimeApacheNotices.push(...noticeResult.preservedNotices);
+            runtimeApacheNoticeEntries.push(...noticeResult.preservedNoticeEntries);
             runtimeApacheNoticePackages.add(pkgName.toLowerCase());
           }
         }
@@ -382,10 +442,19 @@ export function auditLicenses(rootDir = process.cwd()) {
       );
     } else {
       const lowerNotice = rootNoticeText.toLowerCase();
+      const normalizedRootNotice = normalizeNoticeText(rootNoticeText);
       for (const pkgName of runtimeApacheNoticePackages) {
         if (!lowerNotice.includes(pkgName)) {
           violations.push(
             `Root NOTICE file must reference runtime Apache-2.0 package attribution for "${pkgName}"`
+          );
+        }
+      }
+      for (const entry of runtimeApacheNoticeEntries) {
+        const normalizedEntry = normalizeNoticeText(entry.content);
+        if (normalizedEntry.length > 0 && !normalizedRootNotice.includes(normalizedEntry)) {
+          violations.push(
+            `Root NOTICE file must preserve full text from runtime Apache-2.0 NOTICE file "${entry.relPath}"`
           );
         }
       }

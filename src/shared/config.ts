@@ -139,7 +139,11 @@ export const NarinConfigSchema = z.object({
   }).prefault({}),
   hostOps: z.object({
     transport: z.literal("unix_socket").default("unix_socket"),
-    socketPath: z.string().default("/run/narin-ops/ops.sock"),
+    socketPath: z
+      .string()
+      .min(1)
+      .regex(/^[^\r\n\0\s]+$/, "hostOps.socketPath must not contain whitespace or control characters")
+      .default("/run/narin-ops/ops.sock"),
     allowlistedServices: z.array(z.string().regex(SERVICE_NAME_PATTERN)).default(["narin.service"]),
     managedApps: z.array(z.string().regex(SERVICE_NAME_PATTERN)).default([])
   }).prefault({}),
@@ -208,6 +212,13 @@ export const NarinConfigSchema = z.object({
       code: "custom",
       path: ["http", "tls"],
       message: "http.tls.enabled requires both certPath and keyPath"
+    });
+  }
+  if (cfg.http.tls.enabled && cfg.http.tls.requireClientCert && !cfg.http.tls.caPath) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["http", "tls", "caPath"],
+      message: "http.tls.requireClientCert requires http.tls.caPath"
     });
   }
   if ((cfg.mcp.inbound.enabled || cfg.bridge.enabled || cfg.channels.http.enabled) && cfg.mcp.tokens.length === 0) {

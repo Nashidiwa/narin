@@ -133,6 +133,7 @@ describe("05/inbound-mcp Streamable HTTP /mcp router", () => {
     readonly enabled?: boolean;
     readonly appendLogsRpm?: number;
     readonly maxMcpSessions?: number;
+    readonly maxSessionsPerToken?: number;
     readonly sessionIdleTtlMs?: number;
   } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-test-"));
@@ -212,6 +213,9 @@ describe("05/inbound-mcp Streamable HTTP /mcp router", () => {
       memoryStore,
       appendLogsRpm: overrides.appendLogsRpm ?? 30,
       maxMcpSessions: overrides.maxMcpSessions ?? 32,
+      ...(overrides.maxSessionsPerToken !== undefined
+        ? { maxSessionsPerToken: overrides.maxSessionsPerToken }
+        : {}),
       sessionIdleTtlMs: overrides.sessionIdleTtlMs ?? 1_800_000,
       clock,
       httpBind: { host: "127.0.0.1", tls: { enabled: false } }
@@ -812,5 +816,30 @@ describe("05/inbound-mcp Streamable HTTP /mcp router", () => {
 
     const statuses = [resA.status, resB.status].sort((a, b) => a - b);
     assert.deepEqual(statuses, [200, 503]);
+  });
+
+  it("enforces maxSessionsPerToken so one token cannot exhaust the global MCP session pool", async () => {
+    const { mcpUrl, socketFetch } = await setupEnv({
+      maxMcpSessions: 4,
+      maxSessionsPerToken: 1
+    });
+
+    const first = await initSession(mcpUrl, socketFetch, TOK_APPEND_1);
+    assert.ok(first.sessionId.length > 0);
+
+    const secondSameToken = await rawMcpPost(mcpUrl, socketFetch, TOK_APPEND_1, {
+      jsonrpc: "2.0",
+      id: 401,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "second-append", version: "1.0.0" }
+      }
+    });
+    assert.equal(secondSameToken.status, 503);
+
+    const otherToken = await initSession(mcpUrl, socketFetch, TOK_READ_1);
+    assert.ok(otherToken.sessionId.length > 0);
   });
 });

@@ -833,9 +833,10 @@ export async function dispatchApprovedExternalForkPr(
   rateLimits: { readonly maxPerHour: number; readonly maxPerDay: number } = {
     maxPerHour: DEFAULT_MAX_EXTERNAL_PRS_PER_HOUR,
     maxPerDay: DEFAULT_MAX_EXTERNAL_PRS_PER_DAY
-  }
+  },
+  maxDiffBytes: number = DEFAULT_MAX_DIFF_BYTES
 ): Promise<{ readonly htmlUrl: string; readonly outboxId: string }> {
-  const row = runWrite(db, (tx) => {
+  const claimOutcome = runWrite(db, (tx) => {
     const rawRow = tx
       .prepare(
         "SELECT outbox_id, exec_id, task_id, idempotency_key, payload_json, status, external_ack_at, effect_kind FROM outbox_effects WHERE outbox_id = ?"
@@ -854,13 +855,52 @@ export async function dispatchApprovedExternalForkPr(
       throw new ApprovalError(`ApprovalError: outbox ${outboxId} is not an approved pending github_external_pr`);
     }
 
-    const payload = parseJsonWithSchema(candidate.payload_json, ExternalPrPayloadSchema, "ExternalPrPayload");
-    const rescan = scanExternalPrDiff(
-      { title: payload.title, body: payload.body, unifiedDiff: payload.unified_diff },
-      DEFAULT_MAX_DIFF_BYTES
-    );
+    const markTamperedRowFailed = (reason: string): void => {
+      tx.prepare(
+        "UPDATE outbox_effects SET status = 'FAILED', remote_ref = ?, updated_at = ? WHERE outbox_id = ? AND external_ack_at IS NULL"
+      ).run(reason, nowMs, outboxId);
+      if (candidate.exec_id) {
+        tx.prepare(
+          "UPDATE executions SET status = 'FAILED', error_code = ?, finished_at = COALESCE(finished_at, ?) WHERE exec_id = ?"
+        ).run(reason, nowMs, candidate.exec_id);
+      }
+      if (candidate.task_id) {
+        tx.prepare(
+          "UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = ?, updated_at = ? WHERE task_id = ? AND status NOT IN ('COMPLETED', 'FAILED')"
+        ).run(reason, nowMs, candidate.task_id);
+      }
+    };
+
+    let payload: z.infer<typeof ExternalPrPayloadSchema>;
+    try {
+      payload = parseJsonWithSchema(candidate.payload_json, ExternalPrPayloadSchema, "ExternalPrPayload");
+    } catch (parseErr) {
+      markTamperedRowFailed("GITHUB_EXTERNAL_PR_INTEGRITY_FAILED");
+      return { ok: false as const, error: parseErr };
+    }
+    if (typeof payload.approved_by !== "string" || payload.approved_by.trim().length === 0) {
+      markTamperedRowFailed("GITHUB_EXTERNAL_PR_UNAPPROVED");
+      return {
+        ok: false as const,
+        error: new ApprovalError(`ApprovalError: external PR "${outboxId}" lacks human approved_by provenance`)
+      };
+    }
+    let rescan: { readonly passed: true; readonly diffBytes: number; readonly diffSha256: string };
+    try {
+      rescan = scanExternalPrDiff(
+        { title: payload.title, body: payload.body, unifiedDiff: payload.unified_diff },
+        maxDiffBytes
+      );
+    } catch (scanErr) {
+      markTamperedRowFailed("GITHUB_EXTERNAL_PR_INTEGRITY_FAILED");
+      return { ok: false as const, error: scanErr };
+    }
     if (rescan.diffBytes !== payload.diff_bytes || rescan.diffSha256 !== payload.diff_sha256) {
-      throw new SecurityError("SecurityError: outbox diff_sha256 integrity mismatch at dispatch");
+      markTamperedRowFailed("GITHUB_EXTERNAL_PR_INTEGRITY_FAILED");
+      return {
+        ok: false as const,
+        error: new SecurityError("SecurityError: outbox diff_sha256 integrity mismatch at dispatch")
+      };
     }
 
     const counts = tx
@@ -882,8 +922,13 @@ export async function dispatchApprovedExternalForkPr(
     if (!claimPendingOutbox(tx, outboxId, "github_external_pr", nowMs)) {
       throw new IdempotencyError(`IdempotencyError: outbox ${outboxId} already claimed or dispatched`);
     }
-    return candidate;
+    return { ok: true as const, candidate };
   });
+
+  if (!claimOutcome.ok) {
+    throw claimOutcome.error;
+  }
+  const row = claimOutcome.candidate;
 
   let result: { readonly forkFullName: string; readonly prNumber: number; readonly htmlUrl: string };
   try {
@@ -1295,7 +1340,10 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
       try {
         const minted = await mintInstallationToken(owner, repo);
         return minted.token;
-      } catch {
+      } catch (err) {
+        if (err instanceof SecurityError) {
+          throw err;
+        }
         // Third-party repos may not have the owned App installed; fall back to PAT/public read
       }
     }
@@ -1487,7 +1535,14 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
         data: z.looseObject({
           repository: z.looseObject({
             pullRequest: z.looseObject({
-              id: z.string().min(1)
+              id: z.string().min(1),
+              isCrossRepository: z.boolean(),
+              headRepository: z.looseObject({ nameWithOwner: z.string().min(1) }).nullable(),
+              baseRepository: z.looseObject({ nameWithOwner: z.string().min(1) }).nullable(),
+              files: z.looseObject({
+                pageInfo: z.looseObject({ hasNextPage: z.boolean() }),
+                nodes: z.array(z.looseObject({ path: z.string().min(1) }))
+              })
             })
           })
         })
@@ -1506,19 +1561,49 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
       const prLookup = await apiRequest("POST", "/graphql", {
         authToken,
         body: {
-          query: "query($owner:String!,$repo:String!,$num:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$num){id}}}",
+          query:
+            "query($owner:String!,$repo:String!,$num:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$num){id isCrossRepository headRepository{nameWithOwner} baseRepository{nameWithOwner} files(first:100){pageInfo{hasNextPage} nodes{path}}}}}",
           variables: { owner: req.owner, repo: req.repo, num: req.prNumber }
         },
         schema: PrIdQuerySchema,
         label: "GitHubLookupPrNodeId"
       });
 
+      const prInfo = prLookup.data.repository.pullRequest;
+      const expectedRepoSlug = `${req.owner}/${req.repo}`.toLowerCase();
+      if (
+        prInfo.isCrossRepository !== false ||
+        !prInfo.headRepository ||
+        !prInfo.baseRepository ||
+        prInfo.headRepository.nameWithOwner.toLowerCase() !== expectedRepoSlug ||
+        prInfo.baseRepository.nameWithOwner.toLowerCase() !== expectedRepoSlug
+      ) {
+        throw new SecurityError(
+          `SecurityError: github_merge_pr refuses cross-repository or fork PR #${req.prNumber}`,
+          { code: "CROSS_REPO_MERGE_FORBIDDEN" }
+        );
+      }
+      if (prInfo.files.pageInfo.hasNextPage) {
+        throw new SecurityError(
+          `SecurityError: github_merge_pr refuses PR #${req.prNumber} with >100 modified files (unverified path tail)`,
+          { code: "PR_FILE_LIST_TRUNCATED" }
+        );
+      }
+      for (const fileNode of prInfo.files.nodes) {
+        if (normalizeOwnedPrFilePath(fileNode.path) === null) {
+          throw new SecurityError(
+            `SecurityError: github_merge_pr refuses PR #${req.prNumber} touching forbidden path "${fileNode.path}"`,
+            { code: "FORBIDDEN_PR_PATH" }
+          );
+        }
+      }
+
       const mergeRes = await apiRequest("POST", "/graphql", {
         authToken,
         body: {
           query:
             "mutation($id:ID!,$method:PullRequestMergeMethod!){mergePullRequest(input:{pullRequestId:$id,mergeMethod:$method}){pullRequest{merged mergeCommit{oid}}}}",
-          variables: { id: prLookup.data.repository.pullRequest.id, method: mergeMethodEnum }
+          variables: { id: prInfo.id, method: mergeMethodEnum }
         },
         schema: MergeMutationSchema,
         label: "GitHubMergePullRequest"
@@ -1797,7 +1882,7 @@ export function createGitHubPack(options: CreateGitHubPackOptions = {}): ToolPac
   const hasOwnedRepoAuth = Boolean(
     options.githubPort ||
       cfg.patFallbackEnvVar ||
-      (cfg.app?.appId && cfg.app?.installationId && cfg.app?.privateKeyPath)
+      (cfg.app?.appId && cfg.app?.installationId && (cfg.app?.privateKeyPath || cfg.app?.privateKeyPem))
   );
 
   return {

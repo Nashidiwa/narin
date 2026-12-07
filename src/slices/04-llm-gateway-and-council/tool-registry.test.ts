@@ -600,4 +600,39 @@ describe("04/tool-registry Zod v4 schema compilation, fast Capability Lock & tai
     await registry.dispose();
     assert.equal(disposed, true);
   });
+
+  it("fails closed on mutating tools when ctx.taintedContext is undefined", async () => {
+    let mutatingRan = false;
+    const registry = createToolRegistry();
+    registry.registerBuiltin({
+      name: "write_memory",
+      description: "Mutating write",
+      inputSchema: z.object({}),
+      mutating: true,
+      allowedWhenTainted: false,
+      async execute() {
+        mutatingRan = true;
+        return { ok: true };
+      }
+    });
+
+    const untaintedTurn = makeTurnState({ tier: AgentTier.MEDIUM, tainted_context: false });
+    const ctxWithoutTaintField = {
+      ...makeExecCtx(false),
+      taintedContext: undefined as unknown as boolean
+    };
+
+    await assert.rejects(
+      () =>
+        registry.executeTool(
+          "write_memory",
+          {},
+          ctxWithoutTaintField,
+          untaintedTurn,
+          new AbortController().signal
+        ),
+      (err: unknown) => err instanceof SecurityError && err.code === "TAINTED_CONTEXT_BLOCKED"
+    );
+    assert.equal(mutatingRan, false);
+  });
 });

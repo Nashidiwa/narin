@@ -510,7 +510,7 @@ export function createAntigravityDispatchTool(options: {
           details: { taskId: ctx.taskId }
         });
       }
-      if (ctx.taintedContext === true || Boolean(task.tainted_context)) {
+      if (ctx.taintedContext !== false || Boolean(task.tainted_context)) {
         throw new SecurityError("dispatch_antigravity is blocked while task context is tainted", {
           code: "TAINTED_CONTEXT_BLOCKED",
           details: { taskId: ctx.taskId }

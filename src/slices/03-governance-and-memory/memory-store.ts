@@ -346,7 +346,9 @@ function upsertMemoryBatch(session: DbSession, items: readonly MemoryIndexBatchI
 
   session.withWriteTx((tx) => {
     const findRowid = tx.prepare("SELECT fts_rowid FROM memory_files WHERE path = ?");
-    const findStaleByFileId = tx.prepare("SELECT fts_rowid, tainted FROM memory_files WHERE file_id = ? AND path != ?");
+    const findStaleByFileId = tx.prepare(
+      "SELECT fts_rowid, path, source, tainted FROM memory_files WHERE file_id = ? AND path != ?"
+    );
     const deleteDuplicateFileId = tx.prepare("DELETE FROM memory_files WHERE file_id = ? AND path != ?");
     const upsertMeta = tx.prepare(
       "INSERT INTO memory_files (file_id, path, title, project_id, source, tainted, tags_json, evidence_path, verdict_severity, fts_indexed_hash, byte_size, created_at, updated_at) " +
@@ -368,18 +370,22 @@ function upsertMemoryBatch(session: DbSession, items: readonly MemoryIndexBatchI
     const insFts = tx.prepare("INSERT INTO memory_fts (rowid, path, title, tags, body) VALUES (?, ?, ?, ?, ?)");
 
     for (const item of items) {
-      let taintedFlag =
-        item.source === "mcp_external" ||
-        item.relPath.startsWith("/memory/external/") ||
-        item.tainted
-          ? 1
-          : 0;
+      const isIncomingExternal =
+        item.source === "mcp_external" || item.relPath.startsWith("/memory/external/");
+      let taintedFlag = isIncomingExternal || item.tainted ? 1 : 0;
 
       const stale = findStaleByFileId.get(item.fileId, item.relPath) as
-        | { readonly fts_rowid: number; readonly tainted: number }
+        | { readonly fts_rowid: number; readonly path: string; readonly source: string; readonly tainted: number }
         | undefined;
       if (stale) {
-        if (Number(stale.tainted) === 1) {
+        const isStaleExternal =
+          stale.source === "mcp_external" || stale.path.startsWith("/memory/external/");
+        if (isIncomingExternal && !isStaleExternal) {
+          throw new ConflictError(
+            `External memory entry "${item.relPath}" conflicts with existing file_id "${item.fileId}"`
+          );
+        }
+        if (isIncomingExternal === isStaleExternal && Number(stale.tainted) === 1) {
           taintedFlag = 1;
         }
         delFts.run(Number(stale.fts_rowid));
@@ -662,6 +668,15 @@ export function createMemoryStore(options: MemoryStoreOptions): MemoryStore {
       );
     }
 
+    const existingCollision = session.withReadTx((rtx) =>
+      rtx.prepare("SELECT path FROM memory_files WHERE file_id = ?").get(fm.id) as
+        | { readonly path?: string }
+        | undefined
+    );
+    if (existingCollision) {
+      throw new ConflictError(`External memory entry id "${fm.id}" already exists at "${existingCollision.path}"`);
+    }
+
     const { absTarget, canonicalRelPath } = resolveMemoryTarget(memoryRoot, `/memory/external/${id}.md`);
     const contentHash = crypto.createHash("sha256").update(rawBuf).digest("hex");
     const tmpPath = writeTempFileAndFsync(absTarget, rawBuf);
@@ -739,6 +754,7 @@ export function createMemoryStore(options: MemoryStoreOptions): MemoryStore {
       let parsedDoc: { readonly frontmatter: MemoryFrontmatter; readonly body: string };
       try {
         parsedDoc = parseMarkdownWithFrontmatter(rawBuf.toString("utf8"), MemoryFrontmatterSchema);
+        assertEvidencePathAllowed(parsedDoc.frontmatter.evidence_path);
       } catch (err) {
         skippedInvalid += 1;
         logger?.warn("Skipping invalid memory markdown file during startup reconciliation", {

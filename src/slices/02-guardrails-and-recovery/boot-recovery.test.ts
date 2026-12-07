@@ -916,4 +916,55 @@ describe("02/boot-recovery synchronous boot gate & reconcile expiry", () => {
     assert.equal(env.repos.tasks.getById("t-audit-orphan")?.status, TaskStatus.QUARANTINED_MANUAL);
     assert.equal(env.repos.tasks.getById("t-audit-orphan")?.status_reason, "AUDIT_RECOVERY_CRASH_QUARANTINE");
   });
+
+  it("reconciles pre-claim PENDING antigravity_dispatch rows on crash before claimPendingOutbox so SLEEPING_QUOTA wakeup never deadlocks", () => {
+    const env = setupEnv();
+    const now = env.clock.nowMs();
+    env.repos.accounts.upsert({
+      account_id: "acct-1",
+      label: "primary",
+      profile_ref: "/profiles/1",
+      updated_at: now
+    });
+
+    const tPreClaim = env.repos.tasks.create({
+      task_id: "t-remote-pre-claim",
+      project_id: "proj-1",
+      source_channel: SourceChannel.DISCORD,
+      dedup_fingerprint: "fp-pre-claim",
+      status: TaskStatus.QUEUED,
+      status_reason: "QUOTA_SINGLE_SLOT_WAKEUP",
+      payload_json: "{}",
+      now_ms: now
+    });
+    env.outbox.stageEffect({
+      execId: "exec-pre-claim",
+      outboxId: "ob-pre-claim",
+      taskId: tPreClaim.task_id,
+      accountId: "acct-1",
+      executionKind: ExecutionKind.REMOTE_ANTIGRAVITY,
+      step: 1,
+      effectKind: OutboxEffectKind.ANTIGRAVITY_DISPATCH,
+      targetChannel: "workstation",
+      payload: { job_id: "job-pre-claim" }
+    });
+    // Simulate crash right after stageEffect() (PENDING) and before claimPendingOutbox() (DISPATCHING).
+    assert.equal(env.outbox.getById("ob-pre-claim")?.status, OutboxStatus.PENDING);
+
+    const boot = runBootRecoveryGate({
+      session: env.session,
+      cgroupTelemetry: env.cgroupTelemetry,
+      outbox: env.outbox,
+      stateDir: env.stateDir,
+      clock: env.clock,
+      reconcileWindowMs: 900_000,
+      logger: env.logger
+    });
+
+    assert.equal(boot.midDispatchCount, 1);
+    assert.equal(boot.reconcilingCount, 1);
+    assert.equal(env.repos.executions.getById("exec-pre-claim")?.status, ExecutionStatus.RECONCILING);
+    assert.equal(env.repos.tasks.getById("t-remote-pre-claim")?.status, TaskStatus.RECONCILING);
+    assert.equal(env.repos.tasks.getById("t-remote-pre-claim")?.reconcile_deadline_ms, now + 900_000);
+  });
 });

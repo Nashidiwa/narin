@@ -735,6 +735,10 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
         throw new ValidationError("Discord sendNotice requires notice.channel_id or channels.discord.alertChannelId");
       }
 
+      if (!client) {
+        throw new ConfigError("Discord client is not started; cannot send notice");
+      }
+
       if (outbox && notice.idempotency_key) {
         const existing = outbox.getByIdempotencyKey(notice.idempotency_key);
         if (existing?.status === "ACKED" && existing.remote_ref) {
@@ -764,10 +768,6 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
             };
           }
         }
-      }
-
-      if (!client) {
-        throw new ConfigError("Discord client is not started; cannot send notice");
       }
 
       const sent = await client.rest.channels.createMessage(targetChannelId, {

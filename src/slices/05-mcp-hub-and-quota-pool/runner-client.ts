@@ -3,6 +3,7 @@ import { randomInt, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { StringDecoder } from "node:string_decoder";
 import WebSocket, { type ClientOptions } from "ws";
 import { z } from "zod/v4";
 import {
@@ -1813,30 +1814,34 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
       }
     };
 
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+
     const createStreamChunkHandler =
-      (getRemainder: () => string, setRemainder: (next: string) => void) =>
+      (decoder: StringDecoder, getRemainder: () => string, setRemainder: (next: string) => void) =>
       (chunk: Buffer | string): void => {
         const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
         const nowMono = this.#monotonicNowMs();
         lastActivityMonoMs = nowMono;
 
-        const text = buf.toString("utf8");
+        const text = decoder.write(buf);
         const combined = getRemainder() + text;
         const lines = combined.split(/\r?\n/);
         let remainder = lines.pop() ?? "";
+        for (const line of lines) {
+          processLine(line);
+        }
         if (remainder.length > MAX_LINE_BUFFER_BYTES) {
           processLine(remainder.slice(0, MAX_LINE_BUFFER_BYTES));
           remainder = "";
         }
         setRemainder(remainder);
-        for (const line of lines) {
-          processLine(line);
-        }
       };
 
     child.stdout?.on(
       "data",
       createStreamChunkHandler(
+        stdoutDecoder,
         () => stdoutRemainder,
         (next) => {
           stdoutRemainder = next;
@@ -1846,6 +1851,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
     child.stderr?.on(
       "data",
       createStreamChunkHandler(
+        stderrDecoder,
         () => stderrRemainder,
         (next) => {
           stderrRemainder = next;
@@ -1924,6 +1930,8 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
         settled = true;
         cleanupTimers();
 
+        stdoutRemainder += stdoutDecoder.end();
+        stderrRemainder += stderrDecoder.end();
         if (stdoutRemainder.length > 0) {
           processLine(stdoutRemainder);
           stdoutRemainder = "";
@@ -2284,32 +2292,48 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
     }
     const maxSerializedBytes = 2_400_000;
     let serialized = JSON.stringify(frame);
-    if (
-      Buffer.byteLength(serialized, "utf8") > maxSerializedBytes &&
-      "evidence_chunk_utf8" in frame &&
-      typeof frame.evidence_chunk_utf8 === "string"
-    ) {
-      let chunkBuf = Buffer.from(frame.evidence_chunk_utf8, "utf8");
-      while (chunkBuf.length > 0 && Buffer.byteLength(serialized, "utf8") > maxSerializedBytes) {
-        const currentSerializedLen = Buffer.byteLength(serialized, "utf8");
-        const targetBytes = Math.min(
-          chunkBuf.length - 1,
-          Math.max(0, Math.floor((chunkBuf.length * (maxSerializedBytes - 32_768)) / currentSerializedLen))
-        );
-        chunkBuf = Buffer.from(truncateUtf8WithoutSplitting(chunkBuf, targetBytes).text, "utf8");
-        const boundedFrame = {
+    if (Buffer.byteLength(serialized, "utf8") > maxSerializedBytes) {
+      const shrinkEvidence = (
+        rawChunk: string,
+        rebuildFrame: (boundedChunk: string) => BridgeFrame
+      ): string => {
+        let chunkBuf = Buffer.from(rawChunk, "utf8");
+        let nextSerialized = serialized;
+        while (chunkBuf.length > 0 && Buffer.byteLength(nextSerialized, "utf8") > maxSerializedBytes) {
+          const currentSerializedLen = Buffer.byteLength(nextSerialized, "utf8");
+          const targetBytes = Math.min(
+            chunkBuf.length - 1,
+            Math.max(0, Math.floor((chunkBuf.length * (maxSerializedBytes - 32_768)) / currentSerializedLen))
+          );
+          chunkBuf = Buffer.from(truncateUtf8WithoutSplitting(chunkBuf, targetBytes).text, "utf8");
+          nextSerialized = JSON.stringify(rebuildFrame(chunkBuf.toString("utf8")));
+        }
+        if (Buffer.byteLength(nextSerialized, "utf8") > maxSerializedBytes) {
+          nextSerialized = JSON.stringify(rebuildFrame(""));
+        }
+        return nextSerialized;
+      };
+
+      if ("evidence_chunk_utf8" in frame && typeof frame.evidence_chunk_utf8 === "string") {
+        serialized = shrinkEvidence(frame.evidence_chunk_utf8, (boundedChunk) => ({
           ...frame,
-          evidence_chunk_utf8: chunkBuf.toString("utf8"),
+          evidence_chunk_utf8: boundedChunk,
           evidence_truncated: true
-        };
-        serialized = JSON.stringify(boundedFrame);
-      }
-      if (Buffer.byteLength(serialized, "utf8") > maxSerializedBytes) {
-        serialized = JSON.stringify({
+        }));
+      } else if (
+        frame.type === "QUERY_JOB_RESPONSE" &&
+        frame.result !== undefined &&
+        typeof frame.result.evidence_chunk_utf8 === "string"
+      ) {
+        const originalResult = frame.result;
+        serialized = shrinkEvidence(originalResult.evidence_chunk_utf8, (boundedChunk) => ({
           ...frame,
-          evidence_chunk_utf8: "",
-          evidence_truncated: true
-        });
+          result: {
+            ...originalResult,
+            evidence_chunk_utf8: boundedChunk,
+            evidence_truncated: true
+          }
+        }));
       }
     }
     socket.send(serialized);

@@ -450,4 +450,34 @@ describe("02/budget-breaker pre-call token reservation & idempotent reconciliati
       [`budget_reconciled:${rNew.reservationId}`]
     );
   });
+
+  it("fails closed to reservedTokens when provider returns only partial token usage", () => {
+    const clock = new TestClock(1_700_000_400_000);
+    const { dir, session } = setupDb(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const breaker = createBudgetBreaker({
+      session,
+      clock,
+      tierHourlyLimits: { fast: 10_000, medium: 10_000, heavy: 10_000 },
+      globalHourlyLimit: 10_000
+    });
+
+    const r1 = breaker.reserveTokens({
+      tier: AgentTier.FAST,
+      estimatedPromptTokens: 100,
+      maxTokens: 4_096
+    });
+    const rec = breaker.reconcileTokens({
+      reservationId: r1.reservationId,
+      tier: r1.tier,
+      hourEpoch: r1.hourEpoch,
+      reservedTokens: r1.reservedTokens,
+      actualInputTokens: 100,
+      actualOutputTokens: null,
+      outcome: "completed"
+    });
+    assert.deepEqual(rec, { reconciled: true, chargedTokens: 4_196 });
+  });
 });

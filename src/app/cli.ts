@@ -8,6 +8,7 @@ import {
   SecurityError,
   ValidationError,
   isNarinError,
+  redactSecrets,
   type Clock,
   type Logger
 } from "../shared/index.ts";
@@ -420,7 +421,7 @@ if (isDirectExecution()) {
     })
     .catch((err) => {
       const msg = isNarinError(err) ? `[${err.code}] ${err.message}` : err instanceof Error ? err.message : String(err);
-      process.stderr.write(`${msg}\n`);
+      process.stderr.write(`${redactSecrets(msg)}\n`);
       process.exitCode = 1;
     });
 }

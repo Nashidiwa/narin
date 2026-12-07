@@ -1078,4 +1078,158 @@ describe("shared/ssrf", () => {
         err.details?.["pre_first_byte"] === false
     );
   });
+
+  it("retains no-op error handlers on destroyed streams after truncation or redirect to prevent uncaughtException", async () => {
+    const destroyedResponses: IncomingMessage[] = [];
+    const client = createSafeEgressClient({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: (_protocol, options, callback) => {
+        const req = new EventEmitter() as unknown as ClientRequest;
+        req.write = () => true;
+        req.end = () => {
+          queueMicrotask(() => {
+            const isRedirect = options.path === "/redirect";
+            const res = new EventEmitter() as unknown as IncomingMessage;
+            res.statusCode = isRedirect ? 302 : 200;
+            res.headers = isRedirect ? { location: "https://other.example/final" } : {};
+            res.complete = false;
+            res.resume = () => res;
+            res.pause = () => res;
+            res.destroy = () => {
+              destroyedResponses.push(res);
+              queueMicrotask(() => {
+                res.emit("error", new Error("ECONNRESET after destroy"));
+              });
+              return res;
+            };
+            callback(res);
+            if (!isRedirect) {
+              setTimeout(() => {
+                if (options.path === "/big") {
+                  res.emit("data", Buffer.alloc(1024, 0x61));
+                } else {
+                  res.emit("data", Buffer.from("final-ok"));
+                  res.complete = true;
+                  res.emit("end");
+                }
+              }, 0);
+            }
+          });
+          return req;
+        };
+        req.destroy = () => req;
+        return req;
+      }
+    });
+
+    const truncated = await client.fetchSafe({
+      url: "https://example.com/big",
+      method: "GET",
+      maxRedirects: 0,
+      maxBodyBytes: 128,
+      maxDecompressedBytes: 128,
+      timeoutMs: 5000
+    });
+    assert.equal(truncated.truncated, true);
+
+    const redirected = await client.fetchSafe({
+      url: "https://example.com/redirect",
+      method: "GET",
+      maxRedirects: 1,
+      maxBodyBytes: 4096,
+      maxDecompressedBytes: 4096,
+      timeoutMs: 5000
+    });
+    assert.equal(redirected.finalUrl, "https://other.example/final");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(destroyedResponses.length >= 2, true);
+  });
+
+  it("strips host/auth headers on cross-origin redirects and content headers on POST-to-GET 302", async () => {
+    const capturedRequests: Array<{ method?: string; headers?: Record<string, string> }> = [];
+    let hop = 0;
+    const client = createSafeEgressClient({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      request: (_protocol, options, callback) => {
+        capturedRequests.push({
+          method: options.method,
+          headers: (options.headers ?? {}) as Record<string, string>
+        });
+        const req = new EventEmitter() as unknown as ClientRequest;
+        req.write = () => true;
+        req.end = () => {
+          queueMicrotask(() => {
+            hop += 1;
+            if (hop === 1) {
+              callback(
+                makeMockResponse({
+                  statusCode: 302,
+                  headers: { location: "https://other.example/target" },
+                  body: Buffer.alloc(0)
+                })
+              );
+            } else {
+              callback(
+                makeMockResponse({
+                  statusCode: 200,
+                  body: Buffer.from("ok")
+                })
+              );
+            }
+          });
+          return req;
+        };
+        req.destroy = () => req;
+        return req;
+      }
+    });
+
+    const res = await client.fetchSafe({
+      url: "https://example.com/post",
+      method: "POST",
+      headers: {
+        Host: "example.com",
+        Authorization: "Bearer secret",
+        "X-Subscription-Token": "brave-secret",
+        "X-Auth-Token": "auth-secret",
+        "Api-Key": "key-secret",
+        "Content-Type": "application/json",
+        "Content-Length": "11",
+        Accept: "application/json"
+      },
+      body: '{"a":"bbb"}',
+      maxRedirects: 1,
+      maxBodyBytes: 4096,
+      maxDecompressedBytes: 4096,
+      timeoutMs: 5000
+    });
+    assert.equal(res.status, 200);
+    assert.equal(capturedRequests.length, 2);
+    assert.equal(capturedRequests[1]?.method, "GET");
+    assert.deepEqual(capturedRequests[1]?.headers, { Accept: "application/json" });
+  });
+
+  it("rejects newline/whitespace hostOps.socketPath and tls.requireClientCert without caPath", () => {
+    const withNewlineSocket = structuredClone(buildValidRawConfig());
+    withNewlineSocket.hostOps = { socketPath: "/run/narin-ops/ops.sock\nExecStartPre=/bin/sh" };
+    assert.throws(
+      () => parseNarinConfig(withNewlineSocket),
+      (err: unknown) => err instanceof ConfigError && /socketPath/i.test(err.message)
+    );
+
+    const missingCa = structuredClone(buildValidRawConfig());
+    missingCa.http = {
+      host: "0.0.0.0",
+      tls: {
+        enabled: true,
+        certPath: "/etc/narin/cert.pem",
+        keyPath: "/etc/narin/key.pem",
+        requireClientCert: true
+      }
+    };
+    assert.throws(
+      () => parseNarinConfig(missingCa),
+      (err: unknown) => err instanceof ConfigError && /caPath/i.test(err.message)
+    );
+  });
 });

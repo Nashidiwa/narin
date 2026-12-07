@@ -237,11 +237,13 @@ export function reconcileBudgetTokens(
   }
 
   const finalCharge =
-    input.actualInputTokens !== null || input.actualOutputTokens !== null
-      ? (input.actualInputTokens ?? 0) + (input.actualOutputTokens ?? 0)
-      : input.outcome === "aborted_pre_response"
+    input.actualInputTokens !== null && input.actualOutputTokens !== null
+      ? input.actualInputTokens + input.actualOutputTokens
+      : input.outcome === "aborted_pre_response" &&
+          input.actualInputTokens === null &&
+          input.actualOutputTokens === null
         ? 0
-        : input.reservedTokens;
+        : Math.max(input.reservedTokens, (input.actualInputTokens ?? 0) + (input.actualOutputTokens ?? 0));
 
   return withWrite(sessionOrTx, options.tx, (wtx): ReconcileTokensResult => {
     const metaKey = `budget_reconciled:${input.reservationId}`;

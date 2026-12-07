@@ -1179,6 +1179,8 @@ export function createNarinOpsDaemon(options: NarinOpsDaemonOptions = {}): Narin
   };
 }
 
+let activeOpsDaemonStop: (() => Promise<void>) | null = null;
+
 async function main(): Promise<void> {
   const logger = createRedactingLogger({ component: "narin-ops-daemon" });
   const daemon = createNarinOpsDaemon({
@@ -1203,6 +1205,7 @@ async function main(): Promise<void> {
     });
     return shutdownPromise;
   };
+  activeOpsDaemonStop = () => shutdown("UNHANDLED_REJECTION");
 
   process.on("SIGINT", () => {
     void shutdown("SIGINT");
@@ -1225,10 +1228,25 @@ function isDirectEntrypoint(argv1: string | undefined, moduleUrl: string): boole
 }
 
 if (isDirectEntrypoint(process.argv[1], import.meta.url)) {
+  let unhandledExitScheduled = false;
   process.on("unhandledRejection", (reason) => {
     const message = reason instanceof Error ? reason.message : String(reason);
     process.stderr.write(`Fatal unhandledRejection in narin-ops: ${redactSecrets(message)}\n`);
     process.exitCode = 1;
+    if (!unhandledExitScheduled) {
+      unhandledExitScheduled = true;
+      const forceExit = setTimeout(() => process.exit(1), 5_000);
+      forceExit.unref?.();
+      if (activeOpsDaemonStop) {
+        void activeOpsDaemonStop()
+          .catch(() => {})
+          .finally(() => {
+            process.exit(1);
+          });
+      } else {
+        process.exit(1);
+      }
+    }
   });
   process.on("uncaughtException", (err) => {
     process.stderr.write(`Fatal uncaughtException in narin-ops: ${redactSecrets(err.message)}\n`);

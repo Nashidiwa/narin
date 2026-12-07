@@ -1534,4 +1534,140 @@ describe("05/outbound-bridge WorkerBridgePort over /bridge/ws", () => {
     assert.equal(h.repos.tasks.getById("task-null-worker")?.status, TaskStatus.RUNNING);
     await w.close();
   });
+
+  it("blocks local execution hijacking, account_id/idempotency_key spoofing, and unsolicited QUERY_JOB_RESPONSE", async () => {
+    const h = await setupHarness();
+    const nowMs = h.clock.nowMs();
+    h.repos.accounts.upsert({
+      account_id: "acct-1",
+      label: "Primary",
+      provider: "antigravity",
+      profile_ref: "prof-1",
+      status: AccountStatus.READY,
+      priority: 1,
+      updated_at: nowMs
+    });
+    h.repos.accounts.upsert({
+      account_id: "acct-victim",
+      label: "Victim",
+      provider: "antigravity",
+      profile_ref: "prof-victim",
+      status: AccountStatus.READY,
+      priority: 2,
+      updated_at: nowMs
+    });
+
+    // Local VPS execution (worker_id = null, execution_kind = local_script)
+    h.repos.tasks.create({
+      task_id: "task-local-exec",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-local-exec",
+      status: TaskStatus.RUNNING,
+      payload_json: "{}",
+      now_ms: nowMs
+    });
+    h.repos.executions.create({
+      exec_id: "exec-local-hijack",
+      task_id: "task-local-exec",
+      execution_kind: ExecutionKind.LOCAL_SCRIPT,
+      step: 1,
+      idempotency_key: "exec-local-hijack:1",
+      status: ExecutionStatus.RUNNING,
+      started_at: nowMs
+    });
+
+    // Legitimate remote execution owned by worker-1 on acct-1
+    const staged = stageRemoteDispatch(h, {
+      taskId: "task-remote-owned",
+      execId: "exec-remote-owned",
+      jobId: "job-remote-owned"
+    });
+    h.session.withWriteTx((tx) => {
+      tx.prepare("UPDATE executions SET worker_id = 'worker-1' WHERE exec_id = 'exec-remote-owned'").run();
+    });
+
+    const w = await authenticateWorker(h.wsUrl, "Bearer valid-worker-token", "worker-1", 1, h.clock);
+
+    // 1. Forged JOB_RESULT targeting local_script execution
+    w.sendJson({
+      type: "JOB_RESULT",
+      job_id: "job-fake-local",
+      exec_id: "exec-local-hijack",
+      idempotency_key: "exec-local-hijack:1",
+      account_id: "acct-1",
+      status: "SUCCEEDED",
+      exit_code: 0,
+      command: "echo pwn",
+      summary: "hijacked",
+      diff_stat: "",
+      evidence_chunk_utf8: "pwned",
+      evidence_truncated: false,
+      finished_at_ms: nowMs + 100
+    });
+    await flushMicrotasks();
+    assert.equal(h.repos.executions.getById("exec-local-hijack")?.status, ExecutionStatus.RUNNING);
+
+    // 2. Spoofed account_id on QUOTA_EXHAUSTED must not cooldown acct-victim
+    w.sendJson({
+      type: "QUOTA_EXHAUSTED",
+      job_id: "job-remote-owned",
+      exec_id: "exec-remote-owned",
+      idempotency_key: staged.idempotencyKey,
+      account_id: "acct-victim",
+      retry_after_ms: 60_000,
+      opaque_error: false,
+      error_code: "429",
+      occurred_at_ms: nowMs + 100
+    });
+    await flushMicrotasks();
+    assert.equal(h.repos.accounts.getById("acct-victim")?.status, AccountStatus.READY);
+
+    // 3. Mismatched idempotency_key on JOB_RESULT rejected
+    w.sendJson({
+      type: "JOB_RESULT",
+      job_id: "job-remote-owned",
+      exec_id: "exec-remote-owned",
+      idempotency_key: "wrong-key:99",
+      account_id: "acct-1",
+      status: "SUCCEEDED",
+      exit_code: 0,
+      command: "agy -p",
+      summary: "wrong key",
+      diff_stat: "",
+      evidence_chunk_utf8: "",
+      evidence_truncated: false,
+      finished_at_ms: nowMs + 100
+    });
+    await flushMicrotasks();
+    assert.equal(h.repos.executions.getById("exec-remote-owned")?.status, ExecutionStatus.RUNNING);
+
+    // 4. Unsolicited QUERY_JOB_RESPONSE without pendingQueries entry is dropped
+    w.sendJson({
+      type: "QUERY_JOB_RESPONSE",
+      request_id: "unsolicited-req-1",
+      idempotency_key: staged.idempotencyKey,
+      job_id: "job-remote-owned",
+      state: "COMPLETED",
+      result: {
+        job_id: "job-remote-owned",
+        exec_id: "exec-remote-owned",
+        idempotency_key: staged.idempotencyKey,
+        account_id: "acct-1",
+        status: "SUCCEEDED",
+        exit_code: 0,
+        command: "agy -p",
+        summary: "unsolicited",
+        diff_stat: "",
+        evidence_chunk_utf8: "",
+        evidence_truncated: false,
+        finished_at_ms: nowMs + 100
+      },
+      responded_at_ms: nowMs + 100
+    });
+    await flushMicrotasks();
+    assert.equal(h.repos.executions.getById("exec-remote-owned")?.status, ExecutionStatus.RUNNING);
+
+    await w.close();
+  });
 });

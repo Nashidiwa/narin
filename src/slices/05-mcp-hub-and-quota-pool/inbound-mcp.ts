@@ -37,6 +37,7 @@ import {
 
 export const MAX_INBOUND_BODY_BYTES = 65_536;
 export const MAX_MCP_SESSIONS_CAP = 32;
+export const DEFAULT_MAX_SESSIONS_PER_TOKEN = 8;
 export const DEFAULT_SESSION_IDLE_TTL_MS = 1_800_000;
 export const APPEND_LOGS_MAX_SERIALIZED_BYTES = 16_384;
 
@@ -78,6 +79,7 @@ export type InboundMcpHandlerOptions = {
   readonly memoryStore: MemoryStore;
   readonly appendLogsRpm?: number;
   readonly maxMcpSessions?: number;
+  readonly maxSessionsPerToken?: number;
   readonly sessionIdleTtlMs?: number;
   readonly enableJsonResponse?: boolean;
   readonly clock?: Clock;
@@ -286,6 +288,12 @@ export function createInboundMcpHandler(options: InboundMcpHandlerOptions): Inbo
       `maxMcpSessions must be an integer in 1..${MAX_MCP_SESSIONS_CAP}, got: ${String(maxMcpSessions)}`
     );
   }
+  const maxSessionsPerToken = options.maxSessionsPerToken ?? Math.min(DEFAULT_MAX_SESSIONS_PER_TOKEN, maxMcpSessions);
+  if (!Number.isInteger(maxSessionsPerToken) || maxSessionsPerToken < 1 || maxSessionsPerToken > maxMcpSessions) {
+    throw new ValidationError(
+      `maxSessionsPerToken must be an integer in 1..${maxMcpSessions}, got: ${String(maxSessionsPerToken)}`
+    );
+  }
 
   const sessionIdleTtlMs = options.sessionIdleTtlMs ?? DEFAULT_SESSION_IDLE_TTL_MS;
   if (!Number.isInteger(sessionIdleTtlMs) || sessionIdleTtlMs < 1000) {
@@ -304,7 +312,16 @@ export function createInboundMcpHandler(options: InboundMcpHandlerOptions): Inbo
   });
 
   const sessions = new Map<string, McpSessionRecord>();
+  const pendingCreationsByToken = new Map<string, number>();
   let pendingSessionCreations = 0;
+
+  const evictionIntervalMs = Math.min(60_000, Math.max(1_000, Math.floor(sessionIdleTtlMs / 2)));
+  const evictionTimer = setInterval(() => {
+    void evictExpiredSessions().catch(() => {
+      // Best-effort background session expiry sweep
+    });
+  }, evictionIntervalMs);
+  evictionTimer.unref?.();
 
   async function closeSessionRecord(record: McpSessionRecord): Promise<void> {
     sessions.delete(record.sessionId);
@@ -659,6 +676,23 @@ export function createInboundMcpHandler(options: InboundMcpHandlerOptions): Inbo
     }
 
     if (isInit) {
+      let activeForToken = 0;
+      for (const rec of sessions.values()) {
+        if (rec.tokenId === token.id) {
+          activeForToken += 1;
+        }
+      }
+      const pendingForToken = pendingCreationsByToken.get(token.id) ?? 0;
+      if (activeForToken + pendingForToken >= maxSessionsPerToken) {
+        writeJsonRpcHttpError(
+          res,
+          503,
+          -32000,
+          `Maximum active MCP sessions (${maxSessionsPerToken}) reached for token "${token.id}"`,
+          linkHeader
+        );
+        return;
+      }
       if (sessions.size + pendingSessionCreations >= maxMcpSessions) {
         writeJsonRpcHttpError(
           res,
@@ -671,6 +705,7 @@ export function createInboundMcpHandler(options: InboundMcpHandlerOptions): Inbo
       }
 
       pendingSessionCreations += 1;
+      pendingCreationsByToken.set(token.id, pendingForToken + 1);
       const server = createSessionServer(token);
       let createdRecord: McpSessionRecord | undefined;
       try {
@@ -699,6 +734,12 @@ export function createInboundMcpHandler(options: InboundMcpHandlerOptions): Inbo
         await dispatchThroughTransport(authedReq, res, transport, parsedBody);
       } finally {
         pendingSessionCreations = Math.max(0, pendingSessionCreations - 1);
+        const remainingForToken = (pendingCreationsByToken.get(token.id) ?? 1) - 1;
+        if (remainingForToken > 0) {
+          pendingCreationsByToken.set(token.id, remainingForToken);
+        } else {
+          pendingCreationsByToken.delete(token.id);
+        }
         if (!createdRecord) {
           try {
             await server.close();
@@ -738,6 +779,7 @@ export function createInboundMcpHandler(options: InboundMcpHandlerOptions): Inbo
   }
 
   async function close(): Promise<void> {
+    clearInterval(evictionTimer);
     const active = Array.from(sessions.values());
     for (const record of active) {
       await closeSessionRecord(record);

@@ -1481,4 +1481,113 @@ describe("05/runner-client workstation adapter and bridge client", () => {
     assert.ok((observedQuota as { error_kind: string }).error_kind.length <= 128);
     assert.equal((observedQuota as { error_kind: string }).error_kind.includes("sk-secret1234567890abcdef"), false);
   });
+
+  it("shrinks oversized QUERY_JOB_RESPONSE ANSI evidence and decodes split multi-byte UTF-8 without replacement chars", async () => {
+    const dir = createTempDir();
+    const clock = new TestClock(1_700_000_000_000);
+    const ledger = new AtomicWorkstationLedger(path.join(dir, "ledger-split-utf8.json"), clock);
+    const denseAnsi = "\u001b\u001b\u001bA".repeat(200_000); // raw < 768 KiB, JSON > 3.7 MB
+    ledger.upsertJob({
+      job_id: "job-q-ansi",
+      exec_id: "exec-q-ansi",
+      idempotency_key: "exec-q-ansi:1",
+      account_id: "acct-1",
+      state: "COMPLETED",
+      received_at_ms: clock.nowMs(),
+      updated_at_ms: clock.nowMs(),
+      worktree_path: path.join(dir, "wt"),
+      result: {
+        job_id: "job-q-ansi",
+        exec_id: "exec-q-ansi",
+        idempotency_key: "exec-q-ansi:1",
+        account_id: "acct-1",
+        status: "SUCCEEDED",
+        exit_code: 0,
+        command: "agy -p",
+        summary: "ok",
+        diff_stat: "",
+        evidence_chunk_utf8: denseAnsi.slice(0, 780_000),
+        evidence_truncated: false,
+        finished_at_ms: clock.nowMs()
+      }
+    });
+
+    const sentFrames: string[] = [];
+    const qClient = new WorkstationRunnerClient({
+      workerId: "w-q-ansi",
+      bridgeUrl: "wss://bridge.example.test/bridge/ws",
+      authToken: "tok",
+      ledgerPath: path.join(dir, "ledger-split-utf8.json"),
+      repoDir: dir,
+      worktreesDir: path.join(dir, "wt-q-ansi"),
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(),
+      childSpawner: () => {
+        const child = new FakeChildProcess(false);
+        const multiByteJson = Buffer.from(
+          `${JSON.stringify({ type: "result", result: "h\u00e9llo-\uD83D\uDE80-world" })}\n`,
+          "utf8"
+        );
+        // Split right inside the 4-byte emoji sequence
+        const emojiPos = multiByteJson.indexOf(Buffer.from("\uD83D\uDE80", "utf8"));
+        queueMicrotask(() => {
+          child.stdout.write(multiByteJson.subarray(0, emojiPos + 2));
+          queueMicrotask(() => {
+            child.stdout.write(multiByteJson.subarray(emojiPos + 2));
+            child.stdout.end();
+            child.stderr.end();
+            child.emit("close", 0, null);
+          });
+        });
+        return child;
+      },
+      createWebSocket: (url, wsOpts) => {
+        const ws = new FakeWebSocket(url, wsOpts);
+        ws.on("client_send", (raw: string) => {
+          sentFrames.push(raw);
+          const parsed = JSON.parse(raw) as { type?: string };
+          if (parsed.type === "WORKER_HELLO") {
+            queueMicrotask(() => {
+              ws.emit(
+                "message",
+                JSON.stringify({
+                  type: "QUERY_JOB",
+                  request_id: "req-ansi-1",
+                  idempotency_key: "exec-q-ansi:1",
+                  job_id: "job-q-ansi",
+                  sent_at_ms: clock.nowMs()
+                })
+              );
+            });
+          }
+        });
+        queueMicrotask(() => ws.openNow());
+        return ws;
+      },
+      clock,
+      allowFastTimersForTest: true
+    });
+
+    await qClient.start();
+    await new Promise((r) => setTimeout(r, 60));
+
+    const qRespRaw = sentFrames.find((raw) => raw.includes('"type":"QUERY_JOB_RESPONSE"'));
+    assert.ok(qRespRaw);
+    assert.ok(Buffer.byteLength(qRespRaw, "utf8") <= 2_400_000);
+    const parsedResp = JSON.parse(qRespRaw) as { result: { evidence_truncated: boolean } };
+    assert.equal(parsedResp.result.evidence_truncated, true);
+
+    const execOutcome = await qClient.executeJob(
+      makeDispatchReq({ job_id: "job-utf8-split", exec_id: "exec-utf8-split", idempotency_key: "exec-utf8-split:1" }),
+      {
+        onStarted: () => {},
+        onHeartbeat: () => {},
+        onQuotaExhausted: () => {},
+        onPausedSleep: () => {}
+      }
+    );
+    await qClient.stop();
+    assert.equal(execOutcome.summary, "h\u00e9llo-\uD83D\uDE80-world");
+    assert.equal(execOutcome.evidence_chunk_utf8.includes("\uFFFD"), false);
+  });
 });

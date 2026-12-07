@@ -1273,6 +1273,12 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
     writeJson(res, 404, { error: `Not Found: ${pathname}` });
   }
 
+  if (options.http.tls.enabled && options.http.tls.requireClientCert && !options.http.tls.caPath) {
+    throw new ValidationError("http.tls.requireClientCert requires http.tls.caPath", {
+      code: "TLS_CA_MISSING"
+    });
+  }
+
   const server = options.http.tls.enabled
     ? https.createServer(
         {

@@ -278,7 +278,7 @@ function isSecretEnvKey(key: string): boolean {
 function stripOptimizeForSizeFromNodeOptions(rawValue: string): string {
   return rawValue
     .split(/\s+/)
-    .filter((token) => token.length > 0 && token !== "--optimize-for-size")
+    .filter((token) => token.length > 0 && !/^--optimize[-_]for[-_]size(?:=.*)?$/i.test(token))
     .join(" ");
 }
 
@@ -335,7 +335,7 @@ export function buildSanitizedChildEnv(
       if (rawKey.toUpperCase() === "HOME") {
         continue;
       }
-      if (rawKey === "NODE_OPTIONS") {
+      if (rawKey.toUpperCase() === "NODE_OPTIONS") {
         const cleaned = stripOptimizeForSizeFromNodeOptions(rawValue);
         if (cleaned.length > 0) {
           sanitized[rawKey] = cleaned;
@@ -616,7 +616,9 @@ export function createLocalChildRunner(options: LocalChildRunnerOptions): LocalC
             signalChildProcess("SIGTERM");
 
             killTimer = setTimeout(() => {
-              signalChildProcess("SIGKILL");
+              if (child.exitCode === null && child.signalCode === null) {
+                signalChildProcess("SIGKILL");
+              }
               child.stdout?.destroy();
               child.stderr?.destroy();
             }, killGraceMs);
@@ -685,6 +687,8 @@ export function createLocalChildRunner(options: LocalChildRunnerOptions): LocalC
             if (!ok) {
               child.stdout?.pause();
               child.stderr?.pause();
+              child.stdout?.destroy();
+              child.stderr?.destroy();
               logger?.warn("LocalChildRunner exceeded 2 MiB evidence cap; terminating child", {
                 execId: input.execId,
                 command: input.command,

@@ -42,7 +42,16 @@ type IpClassification =
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 const IPV4_OCTET_RE = /^(0|[1-9]\d{0,2})$/;
 const HEX_HEXTET_RE = /^[0-9a-fA-F]{1,4}$/;
-const SENSITIVE_REDIRECT_HEADERS = new Set(["authorization", "proxy-authorization", "cookie", "x-api-key"]);
+const SENSITIVE_REDIRECT_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "x-api-key",
+  "host",
+  "x-subscription-token",
+  "x-auth-token",
+  "api-key"
+]);
 
 type CidrV4 = readonly [network: number, prefix: number];
 type CidrV6 = readonly [network: bigint, prefix: number];
@@ -564,6 +573,7 @@ function readBoundedResponseBody(
             });
 
     if (signal.aborted) {
+      res.on("error", () => {});
       res.destroy();
       reject(buildAbortError());
       return;
@@ -573,6 +583,7 @@ function readBoundedResponseBody(
     try {
       decompressor = buildDecompressor(res.headers["content-encoding"], maxDecompressedBytes).stream;
     } catch (err) {
+      res.on("error", () => {});
       res.destroy();
       reject(err);
       return;
@@ -590,6 +601,11 @@ function readBoundedResponseBody(
     };
     signal.addEventListener("abort", onSignalAbort, { once: true });
 
+    const attachNoopErrorHandlers = (): void => {
+      res.on("error", () => {});
+      decompressor?.on("error", () => {});
+    };
+
     const finish = (err?: unknown): void => {
       if (settled) {
         return;
@@ -600,6 +616,7 @@ function readBoundedResponseBody(
       if (decompressor) {
         decompressor.removeAllListeners();
       }
+      attachNoopErrorHandlers();
       if (err !== undefined) {
         res.destroy();
         decompressor?.destroy();
@@ -626,8 +643,8 @@ function readBoundedResponseBody(
             rawBytes += remaining;
           }
           rawTruncated = true;
-          res.destroy();
           finish();
+          res.destroy();
           return;
         }
         outChunks.push(buf);
@@ -683,9 +700,9 @@ function readBoundedResponseBody(
           outBytes += remaining;
         }
         outTruncated = true;
+        finish();
         res.destroy();
         decoder.destroy();
-        finish();
         return;
       }
       outChunks.push(chunk);
@@ -701,9 +718,9 @@ function readBoundedResponseBody(
         outTruncated = true;
       }
       if (rawTruncated || outTruncated) {
+        finish();
         res.destroy();
         decoder.destroy();
-        finish();
       } else {
         finish(new SecurityError(`Failed to decompress HTTP response: ${err.message}`, { cause: err }));
       }
@@ -950,6 +967,7 @@ export function createSafeEgressClient(deps: SafeEgressClientDeps = {}): SafeEgr
           const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader;
 
           if (REDIRECT_STATUS_CODES.has(status) && location !== undefined) {
+            response.on("error", () => {});
             response.destroy();
             if (redirectsUsed >= opts.maxRedirects) {
               throw new SecurityError(`SSRF blocked: exceeded maxRedirects (${opts.maxRedirects})`);
@@ -968,6 +986,16 @@ export function createSafeEgressClient(deps: SafeEgressClientDeps = {}): SafeEgr
             if ((status === 301 || status === 302 || status === 303) && currentMethod === "POST") {
               currentMethod = "GET";
               currentBody = undefined;
+              if (currentHeaders) {
+                const cleaned: Record<string, string> = {};
+                for (const [k, v] of Object.entries(currentHeaders)) {
+                  const lower = k.toLowerCase();
+                  if (lower !== "content-length" && lower !== "content-type") {
+                    cleaned[k] = v;
+                  }
+                }
+                currentHeaders = cleaned;
+              }
             }
             currentUrlRaw = nextUrl.toString();
             continue;

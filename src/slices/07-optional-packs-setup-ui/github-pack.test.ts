@@ -1432,4 +1432,180 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
       );
     }
   });
+
+  it("blocks cross-repo and forbidden-path PRs in mergeOwnedPr, propagates SecurityError in resolveReadAuthToken, quarantines tampered PENDING PRs, and honors privateKeyPem", async () => {
+    const { privateKey } = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      publicKeyEncoding: { type: "spki", format: "pem" }
+    });
+
+    // 1. privateKeyPem exposes owned-repo tools (github_create_pr, github_merge_pr)
+    const pemPack = createGitHubPack({
+      config: {
+        enabled: true,
+        app: { appId: "12345", installationId: "67890", privateKeyPem: privateKey }
+      }
+    });
+    assert.equal(pemPack.tools().some((t) => t.name === "github_merge_pr"), true);
+
+    // 2. mergeOwnedPr rejects cross-repo fork PR and forbidden workflow path PR before mergePullRequest
+    let mergeMutationCalled = false;
+    let gqlScenario: "cross_repo" | "forbidden_path" | "clean" = "cross_repo";
+    const mergeTransport = createMockGitHubTransport((req) => {
+      if (req.path === "/graphql") {
+        const body = JSON.parse(req.body) as { query: string };
+        if (body.query.includes("mutation(")) {
+          mergeMutationCalled = true;
+          return {
+            status: 200,
+            body: JSON.stringify({
+              data: {
+                mergePullRequest: { pullRequest: { merged: true, mergeCommit: { oid: "b".repeat(40) } } }
+              }
+            })
+          };
+        }
+        if (gqlScenario === "cross_repo") {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              data: {
+                repository: {
+                  pullRequest: {
+                    id: "PR_1",
+                    isCrossRepository: true,
+                    headRepository: { nameWithOwner: "attacker/repo" },
+                    baseRepository: { nameWithOwner: "org/repo" },
+                    files: { pageInfo: { hasNextPage: false }, nodes: [{ path: "README.md" }] }
+                  }
+                }
+              }
+            })
+          };
+        }
+        if (gqlScenario === "forbidden_path") {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              data: {
+                repository: {
+                  pullRequest: {
+                    id: "PR_2",
+                    isCrossRepository: false,
+                    headRepository: { nameWithOwner: "org/repo" },
+                    baseRepository: { nameWithOwner: "org/repo" },
+                    files: { pageInfo: { hasNextPage: false }, nodes: [{ path: ".github/workflows/ci.yml" }] }
+                  }
+                }
+              }
+            })
+          };
+        }
+        return {
+          status: 200,
+          body: JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  id: "PR_3",
+                  isCrossRepository: false,
+                  headRepository: { nameWithOwner: "org/repo" },
+                  baseRepository: { nameWithOwner: "org/repo" },
+                  files: { pageInfo: { hasNextPage: false }, nodes: [{ path: "src/index.ts" }] }
+                }
+              }
+            }
+          })
+        };
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.path}`);
+    });
+    const mergePort = createGitHubPort({
+      config: { enabled: true, patFallbackEnvVar: "GITHUB_OWNED_PAT" },
+      env: { GITHUB_OWNED_PAT: "owned-pat" },
+      egressClient: createSafeEgressClient({ lookup: GITHUB_DNS_LOOKUP, request: mergeTransport.request })
+    });
+
+    await assert.rejects(
+      () => mergePort.mergeOwnedPr({ owner: "org", repo: "repo", prNumber: 1, mergeMethod: "squash" }),
+      (err: unknown) => err instanceof SecurityError && err.code === "CROSS_REPO_MERGE_FORBIDDEN"
+    );
+    gqlScenario = "forbidden_path";
+    await assert.rejects(
+      () => mergePort.mergeOwnedPr({ owner: "org", repo: "repo", prNumber: 2, mergeMethod: "squash" }),
+      (err: unknown) => err instanceof SecurityError && err.code === "FORBIDDEN_PR_PATH"
+    );
+    assert.equal(mergeMutationCalled, false);
+
+    gqlScenario = "clean";
+    const mergedClean = await mergePort.mergeOwnedPr({ owner: "org", repo: "repo", prNumber: 3, mergeMethod: "squash" });
+    assert.equal(mergedClean.merged, true);
+    assert.equal(mergeMutationCalled, true);
+
+    // 3. resolveReadAuthToken does not swallow SecurityError (DENIED_GITHUB_SCOPE_GRANTED)
+    const deniedScopeTransport = createMockGitHubTransport(() => ({
+      status: 201,
+      body: JSON.stringify({
+        token: "ghs_overprivileged",
+        expires_at: "2026-12-03T11:00:00Z",
+        permissions: { contents: "write", workflows: "write" }
+      })
+    }));
+    const readPort = createGitHubPort({
+      config: {
+        enabled: true,
+        app: { appId: "12345", installationId: "67890", privateKeyPem: privateKey },
+        patFallbackEnvVar: "GITHUB_OWNED_PAT"
+      },
+      env: { GITHUB_OWNED_PAT: "fallback-pat" },
+      egressClient: createSafeEgressClient({ lookup: GITHUB_DNS_LOOKUP, request: deniedScopeTransport.request })
+    });
+    await assert.rejects(
+      () => readPort.readIssueOrPr("org", "repo", 7, new AbortController().signal),
+      (err: unknown) => err instanceof SecurityError && err.code === "DENIED_GITHUB_SCOPE_GRANTED"
+    );
+
+    // 4. Tampered PENDING github_external_pr transitions to FAILED + QUARANTINED_MANUAL instead of spinning
+    const { session, clock } = setupDb();
+    session.withWriteTx((tx) => {
+      tx.prepare(
+        "INSERT INTO outbox_effects (outbox_id, exec_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, created_at, updated_at) " +
+          "VALUES ('ob-tampered-1', NULL, 'task-gh-1', 1, 'ob-tampered-1:1', 'github_external_pr', 'github', ?, 'PENDING', ?, ?)"
+      ).run(
+        JSON.stringify({
+          upstream_owner: "up",
+          upstream_repo: "repo",
+          base_branch: "main",
+          head_branch: "fix/tamper",
+          title: "T",
+          body: "B",
+          unified_diff: CLEAN_UNIFIED_DIFF,
+          diff_bytes: Buffer.byteLength(CLEAN_UNIFIED_DIFF, "utf8"),
+          diff_sha256: "f".repeat(64),
+          staged_while_tainted: false,
+          approved_by: "op-1",
+          approved_at_ms: clock.nowMs()
+        }),
+        clock.nowMs(),
+        clock.nowMs()
+      );
+    });
+    await assert.rejects(
+      () => dispatchApprovedExternalForkPr(session, mergePort as never, "ob-tampered-1", clock.nowMs()),
+      SecurityError
+    );
+    const outboxRow = session.withReadTx((tx) =>
+      tx.prepare("SELECT status FROM outbox_effects WHERE outbox_id = 'ob-tampered-1'").get() as { status: string }
+    );
+    const taskRow = session.withReadTx((tx) =>
+      tx.prepare("SELECT status, status_reason FROM tasks WHERE task_id = 'task-gh-1'").get() as {
+        status: string;
+        status_reason: string;
+      }
+    );
+    assert.equal(outboxRow.status, "FAILED");
+    assert.equal(taskRow.status, "QUARANTINED_MANUAL");
+    assert.equal(taskRow.status_reason, "GITHUB_EXTERNAL_PR_INTEGRITY_FAILED");
+  });
 });

@@ -260,7 +260,7 @@ export function checkAndRecordLoopBreaker(
         trippedItem.w.scope === "task" ? "LOOP_BREAKER_TASK" : "LOOP_BREAKER_FINGERPRINT";
       wtx
         .prepare(
-          "UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = ?, updated_at = ? WHERE task_id = ?"
+          "UPDATE tasks SET status = 'QUARANTINED_MANUAL', status_reason = ?, updated_at = ? WHERE task_id = ? AND status NOT IN ('COMPLETED', 'FAILED')"
         )
         .run(reason, nowMs, input.taskId);
     }

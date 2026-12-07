@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { Client, Intents, InteractionTypes, MessageFlags } from "oceanic.js";
 import {
+  ConfigError,
   ConflictError,
   TestClock,
   ValidationError,
@@ -747,5 +748,34 @@ describe("06/discord-adapter", () => {
     assert.equal(cycle2.remoteRef, "discord:ops-chan:msg-2");
     assert.equal(fake.sentMessages.length, 2);
     await adapter.stop();
+  });
+
+  it("does not stage or claim outbox notices when sendNotice is called while Discord client is not started", async () => {
+    const session = setupTempDb();
+    const clock = new TestClock(1_700_000_000_000);
+    const outbox = createOutboxDispatcher({ session, clock });
+    const adapter = createDiscordAdapter({
+      config: {
+        enabled: true,
+        alertChannelId: "ops-chan",
+        allowedUserIds: ["user-1"]
+      },
+      token: "test-token",
+      session,
+      outbox,
+      clock
+    });
+
+    await assert.rejects(
+      () =>
+        adapter.sendNotice({
+          severity: "INFO",
+          title: "Not started",
+          body: "Should not claim",
+          idempotency_key: "notice:before-start:1"
+        }),
+      ConfigError
+    );
+    assert.equal(outbox.getByIdempotencyKey("notice:before-start:1"), undefined);
   });
 });

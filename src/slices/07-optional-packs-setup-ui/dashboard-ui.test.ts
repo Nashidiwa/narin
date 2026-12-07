@@ -533,4 +533,24 @@ describe("07/dashboard-ui FORK-9 static EN/VI micro-UI, root-jailed guides, and 
     const viRes = await socketRequest(socketPath, "GET", "/dashboard/i18n/vi");
     assert.equal(viRes.status, 500);
   });
+
+  it("includes AGPL-3.0 Section 5(d) Appropriate Legal Notices (copyright, NO WARRANTY, conveyance permission) on /dashboard and guides", () => {
+    const html = renderSanitizedGuideHtml("# Test Guide", {
+      title: "Test Guide",
+      locale: "en",
+      sourceUrl: SOURCE_URL,
+      appVersion: "1.0.0",
+      gitCommit: "abc123"
+    });
+    assert.ok(html.includes("Copyright (C) 2026 Nashidiwa"));
+    assert.ok(html.includes("NO WARRANTY"));
+    assert.ok(html.includes("GNU AGPL-3.0-or-later"));
+
+    const enDict = JSON.parse(
+      fs.readFileSync(path.resolve(import.meta.dirname, "../../../assets/dashboard/i18n/en.json"), "utf8")
+    ) as { footerLicense: string };
+    assert.ok(enDict.footerLicense.includes("Copyright (C) 2026 Nashidiwa"));
+    assert.ok(enDict.footerLicense.includes("NO WARRANTY"));
+    assert.ok(enDict.footerLicense.includes("GNU AGPL-3.0-or-later"));
+  });
 });

@@ -124,12 +124,16 @@ export function runBootRecoveryGate(options: BootRecoveryOptions): BootRecoveryR
     telemetry = cgroupTelemetry.inspect({ nowMs, tx, persist: true });
     const oomDetected = telemetry.oomDetected;
 
-    // 1. Reconcile mid-dispatch outbox rows BEFORE scanning in-flight executions.
+    // 1. Reconcile mid-dispatch (and pre-claim PENDING antigravity_dispatch) outbox rows BEFORE scanning in-flight executions.
     const midDispatchRows = tx
       .prepare(
         `SELECT outbox_id, exec_id, task_id, effect_kind
          FROM outbox_effects
-         WHERE status = 'DISPATCHING' AND external_ack_at IS NULL
+         WHERE external_ack_at IS NULL
+           AND (
+             status = 'DISPATCHING'
+             OR (status = 'PENDING' AND effect_kind = 'antigravity_dispatch')
+           )
          ORDER BY created_at ASC`
       )
       .all()

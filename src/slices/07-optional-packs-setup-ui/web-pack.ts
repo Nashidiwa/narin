@@ -28,6 +28,8 @@ export const DEFAULT_WEB_FETCH_TIMEOUT_MS = 10_000;
 export const DEFAULT_WEB_FETCH_MAX_REDIRECTS = 3;
 export const DEFAULT_SEARCH_TIMEOUT_MS = 10_000;
 export const DEFAULT_SEARCH_MAX_BODY_BYTES = 524_288;
+export const DEFAULT_MAX_DOM_NODES = 65_536;
+export const DEFAULT_MAX_DOM_DEPTH = 128;
 
 const DEFAULT_PROVIDER_API_KEY_ENV: Readonly<Record<Exclude<SearchProviderId, "remote_searxng">, string>> = {
   tavily: "TAVILY_API_KEY",
@@ -464,10 +466,57 @@ function sanitizeMarkdownUrl(rawUrl: string | null): string | null {
   return trimmed.replaceAll(")", "%29");
 }
 
-function serializeChildren(node: DomNodeLike, ctx: { readonly inPre: boolean; readonly listDepth: number }): string {
+type SerializeDomContext = {
+  readonly inPre: boolean;
+  readonly listDepth: number;
+  readonly domDepth: number;
+};
+
+/**
+ * Iteratively verifies that a parsed DOM tree stays within node-count and nesting-depth bounds
+ * before synchronous Readability or Markdown serialization runs on the single-threaded event loop.
+ */
+export function assertBoundedDomTree(
+  root: DomNodeLike,
+  maxNodes: number = DEFAULT_MAX_DOM_NODES,
+  maxDepth: number = DEFAULT_MAX_DOM_DEPTH
+): void {
+  const stack: Array<{ readonly node: DomNodeLike; readonly depth: number }> = [{ node: root, depth: 0 }];
+  let visited = 0;
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current.depth > maxDepth) {
+      throw new ValidationError(`HTML DOM nesting depth exceeded limit (${maxDepth})`, {
+        code: "WEB_FETCH_DOM_TOO_COMPLEX",
+        details: { maxDepth }
+      });
+    }
+    visited += 1;
+    if (visited > maxNodes) {
+      throw new ValidationError(`HTML DOM node count exceeded limit (${maxNodes})`, {
+        code: "WEB_FETCH_DOM_TOO_COMPLEX",
+        details: { maxNodes }
+      });
+    }
+    const nextDepth = current.depth + 1;
+    for (const child of current.node.childNodes) {
+      stack.push({ node: child, depth: nextDepth });
+    }
+  }
+}
+
+function serializeChildren(node: DomNodeLike, ctx: SerializeDomContext): string {
+  if (ctx.domDepth >= DEFAULT_MAX_DOM_DEPTH) {
+    return "";
+  }
+  const childCtx: SerializeDomContext = {
+    inPre: ctx.inPre,
+    listDepth: ctx.listDepth,
+    domDepth: ctx.domDepth + 1
+  };
   let out = "";
   for (const child of node.childNodes) {
-    out += serializeNode(child, ctx);
+    out += serializeNode(child, childCtx);
   }
   return out;
 }
@@ -475,8 +524,12 @@ function serializeChildren(node: DomNodeLike, ctx: { readonly inPre: boolean; re
 function serializeList(
   node: DomNodeLike,
   ordered: boolean,
-  listDepth: number
+  listDepth: number,
+  domDepth: number
 ): string {
+  if (domDepth >= DEFAULT_MAX_DOM_DEPTH) {
+    return "";
+  }
   const indent = "  ".repeat(listDepth);
   const lines: string[] = [];
   let itemIndex = 1;
@@ -486,7 +539,7 @@ function serializeList(
     }
     const marker = ordered ? `${itemIndex}. ` : "- ";
     itemIndex += 1;
-    const rawItem = serializeChildren(child, { inPre: false, listDepth: listDepth + 1 }).trim();
+    const rawItem = serializeChildren(child, { inPre: false, listDepth: listDepth + 1, domDepth: domDepth + 1 }).trim();
     if (rawItem.length === 0) {
       continue;
     }
@@ -498,9 +551,12 @@ function serializeList(
   return lines.length > 0 ? `\n${lines.join("\n")}\n` : "";
 }
 
-function serializeTable(node: DomNodeLike): string {
+function serializeTable(node: DomNodeLike, domDepth: number): string {
   const rows: string[][] = [];
-  const collectRows = (cur: DomNodeLike): void => {
+  const collectRows = (cur: DomNodeLike, depth: number): void => {
+    if (depth > DEFAULT_MAX_DOM_DEPTH) {
+      return;
+    }
     for (const child of cur.childNodes) {
       if (child.nodeType !== 1) {
         continue;
@@ -514,7 +570,7 @@ function serializeTable(node: DomNodeLike): string {
           }
           const cellTag = cell.nodeName.toUpperCase();
           if (cellTag === "TH" || cellTag === "TD") {
-            const text = serializeChildren(cell, { inPre: false, listDepth: 0 })
+            const text = serializeChildren(cell, { inPre: false, listDepth: 0, domDepth: depth + 1 })
               .replace(/\s+/g, " ")
               .trim()
               .replaceAll("|", "\\|");
@@ -525,11 +581,11 @@ function serializeTable(node: DomNodeLike): string {
           rows.push(cells);
         }
       } else if (tag === "THEAD" || tag === "TBODY" || tag === "TFOOT") {
-        collectRows(child);
+        collectRows(child, depth + 1);
       }
     }
   };
-  collectRows(node);
+  collectRows(node, domDepth);
   if (rows.length === 0) {
     return "";
   }
@@ -549,8 +605,11 @@ function serializeTable(node: DomNodeLike): string {
 
 function serializeNode(
   node: DomNodeLike,
-  ctx: { readonly inPre: boolean; readonly listDepth: number }
+  ctx: SerializeDomContext
 ): string {
+  if (ctx.domDepth > DEFAULT_MAX_DOM_DEPTH) {
+    return "";
+  }
   if (node.nodeType === 3) {
     const raw = node.textContent ?? "";
     if (ctx.inPre) {
@@ -577,7 +636,7 @@ function serializeNode(
 
   if (/^H([1-6])$/.test(tag)) {
     const level = Number(tag.slice(1));
-    const inner = serializeChildren(node, { inPre: false, listDepth: ctx.listDepth }).trim();
+    const inner = serializeChildren(node, { inPre: false, listDepth: ctx.listDepth, domDepth: ctx.domDepth }).trim();
     return inner.length > 0 ? `\n\n${"#".repeat(level)} ${inner}\n\n` : "";
   }
 
@@ -636,13 +695,13 @@ function serializeNode(
   }
 
   if (tag === "UL") {
-    return serializeList(node, false, ctx.listDepth);
+    return serializeList(node, false, ctx.listDepth, ctx.domDepth);
   }
   if (tag === "OL") {
-    return serializeList(node, true, ctx.listDepth);
+    return serializeList(node, true, ctx.listDepth, ctx.domDepth);
   }
   if (tag === "TABLE") {
-    return serializeTable(node);
+    return serializeTable(node, ctx.domDepth);
   }
 
   const inner = serializeChildren(node, ctx);
@@ -669,7 +728,7 @@ export function htmlToMarkdown(input: string | DomNodeLike): string {
     root = input;
   }
 
-  const raw = serializeNode(root, { inPre: false, listDepth: 0 });
+  const raw = serializeNode(root, { inPre: false, listDepth: 0, domDepth: 0 });
   return raw
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
@@ -864,7 +923,10 @@ export function createWebPack(options: CreateWebPackOptions = {}): ToolPackPort 
               try {
                 // Short-lived non-cached linkedom scope so parsed DOM nodes are reclaimed immediately after extraction.
                 const { document } = parseHTML(rawText);
-                const article = new Readability(document as never).parse();
+                assertBoundedDomTree(document as unknown as DomNodeLike);
+                const article = new Readability(document as never, {
+                  maxElemsToParse: DEFAULT_MAX_DOM_NODES
+                }).parse();
                 const title = article?.title?.trim() ?? "";
                 const bodyMarkdown =
                   article?.content && article.content.trim().length > 0

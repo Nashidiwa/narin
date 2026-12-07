@@ -680,4 +680,40 @@ describe("02/child-runner", () => {
     assert.equal(slotLock.isLocked(), false);
     assert.equal(grandchildRunner.activeCount(), 0);
   });
+
+  it("strips underscore --optimize_for_size and lowercase node_options and closes truncated runs before killGraceMs", async () => {
+    const cleanedEnv = buildSanitizedChildEnv({
+      node_options: "--max-old-space-size=128 --optimize_for_size --optimize-for-size=true",
+      SAFE_FLAG: "1"
+    });
+    assert.equal(cleanedEnv["node_options"], "--max-old-space-size=128");
+    assert.equal(cleanedEnv["SAFE_FLAG"], "1");
+
+    const dir = makeTempDir();
+    const clock = new TestClock(1_700_000_000_000);
+    const evidenceStore = createEvidenceStore({ evidenceDir: dir, clock });
+    const slotLock = createExecutionSlotLock();
+    const runner = createLocalChildRunner({
+      allowlist: [{ command: process.execPath, argPatterns: ["^-e$", ".*"], maxArgs: 2 }],
+      evidenceStore,
+      slotLock,
+      clock,
+      timeoutMs: 10_000,
+      killGraceMs: 4_000,
+      logger: createSilentLogger()
+    });
+
+    const startMs = Date.now();
+    const res = await runner.run({
+      execId: "exec-fast-trunc",
+      command: process.execPath,
+      args: [
+        "-e",
+        "process.on('SIGTERM',()=>process.exit(0));const b=Buffer.alloc(65536,0x61);for(let i=0;i<64;i++)process.stdout.write(b);"
+      ]
+    });
+    const elapsedMs = Date.now() - startMs;
+    assert.equal(res.truncated, true);
+    assert.ok(elapsedMs < 2_500, `expected truncated child exit well under 4000ms killGraceMs, took ${elapsedMs}ms`);
+  });
 });

@@ -437,4 +437,36 @@ describe("06/ops-shim", () => {
     assert.equal(/docker\.sock/.test(source), false);
     assert.equal(/Config\.Env/.test(source), false);
   });
+
+  it("throws synchronously from createOpsShimClient when NARIN_OPS_TOKEN_ONCE_FILE fails and assembles chunked IPC frames in one pass", async () => {
+    assert.throws(
+      () =>
+        createOpsShimClient({
+          env: {
+            NARIN_OPS_TOKEN_ONCE_FILE: path.join(os.tmpdir(), `nonexistent-once-${crypto.randomUUID()}`),
+            NARIN_REQUIRE_ONESHOT_OPS_TOKEN: "1"
+          },
+          allowlistedServices: ["narin.service"]
+        }),
+      SecurityError
+    );
+
+    const { EventEmitter } = await import("node:events");
+    const fakeSock = new EventEmitter() as unknown as net.Socket;
+    (fakeSock as unknown as { destroyed: boolean; destroy: () => void }).destroyed = false;
+    (fakeSock as unknown as { destroy: () => void }).destroy = () => {
+      (fakeSock as unknown as { destroyed: boolean }).destroyed = true;
+    };
+
+    const framePromise = readOpsIpcFrame(fakeSock, 2_000, 1024);
+    const fullFrame = encodeOpsIpcFrame({ ok: true, value: "chunked" }, 1024);
+    // Split across header (2 bytes + 2 bytes) and tiny 3-byte payload chunks
+    fakeSock.emit("data", fullFrame.subarray(0, 2));
+    fakeSock.emit("data", fullFrame.subarray(2, 4));
+    for (let pos = 4; pos < fullFrame.length; pos += 3) {
+      fakeSock.emit("data", fullFrame.subarray(pos, Math.min(fullFrame.length, pos + 3)));
+    }
+    const decoded = await framePromise;
+    assert.deepEqual(decoded, { ok: true, value: "chunked" });
+  });
 });

@@ -252,7 +252,11 @@ export const BootstrapConfigSchema = z.object({
   hostOps: z
     .object({
       transport: z.literal("unix_socket").optional(),
-      socketPath: z.string().min(1).optional(),
+      socketPath: z
+        .string()
+        .min(1)
+        .regex(/^[^\r\n\0\s]+$/, "hostOps.socketPath must not contain whitespace or control characters")
+        .optional(),
       allowlistedServices: z.array(z.string().regex(SERVICE_NAME_RE)).optional(),
       managedApps: z.array(z.string().regex(SERVICE_NAME_RE)).optional()
     })
@@ -940,6 +944,25 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
     allowlistObj.appHealthChecks = checks;
   }
 
+  const assertNoControlLinebreaks = (value: string, label: string): string => {
+    if (/[\r\n\0]/.test(value)) {
+      throw new ValidationError(`${label} contains forbidden newline or NUL byte`);
+    }
+    return value;
+  };
+  const posixShellSingleQuote = (value: string, label: string): string => {
+    assertNoControlLinebreaks(value, label);
+    return `'${value.replaceAll("'", "'\\''")}'`;
+  };
+
+  const safeSocketPath = assertNoControlLinebreaks(config.hostOps.socketPath, "hostOps.socketPath");
+  const safeStateDir = assertNoControlLinebreaks(config.stateDir, "stateDir");
+  const safeRepoDir = assertNoControlLinebreaks(config.repoDir, "repoDir");
+  const safeEvidenceDir = assertNoControlLinebreaks(config.evidenceDir, "evidenceDir");
+  const safeConfigOut = assertNoControlLinebreaks(paths.configOut, "configOut");
+  const safeEnvOut = assertNoControlLinebreaks(paths.envOut, "envOut");
+  const safeIpcTokenOut = assertNoControlLinebreaks(paths.ipcTokenOut, "ipcTokenOut");
+
   const narinService = [
     "[Unit]",
     "Description=narin Sentinel Control Plane and Dual-Role MCP Hub",
@@ -961,9 +984,9 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
     "Environment=NARIN_REQUIRE_NONDUMPABLE=1",
     "Environment=NARIN_OPS_TOKEN_ONCE_FILE=/run/narin/ops_ipc_token.once",
     "Environment=NARIN_REQUIRE_ONESHOT_OPS_TOKEN=1",
-    `Environment=NARIN_CONFIG=${paths.configOut}`,
-    `EnvironmentFile=${paths.envOut}`,
-    `ExecStartPre=+/usr/bin/install -m 0400 -o narin -g narin ${paths.ipcTokenOut} /run/narin/ops_ipc_token.once`,
+    `Environment=NARIN_CONFIG=${safeConfigOut}`,
+    `EnvironmentFile=${safeEnvOut}`,
+    `ExecStartPre=+/usr/bin/install -m 0400 -o narin -g narin ${safeIpcTokenOut} /run/narin/ops_ipc_token.once`,
     "ExecStart=/usr/bin/node --max-old-space-size=128 --optimize-for-size /opt/narin/dist/app/daemon.js",
     "ExecStopPost=+/usr/bin/rm -f /run/narin/ops_ipc_token.once",
     "Restart=on-failure",
@@ -989,7 +1012,7 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
     "ProcSubset=pid",
     "SystemCallFilter=~@debug",
     "StateDirectory=narin",
-    `ReadWritePaths=${config.stateDir} -${config.hostOps.socketPath}`,
+    `ReadWritePaths=${safeStateDir} -${safeSocketPath}`,
     "",
     "# Cgroup v2 Memory Ceiling (< 1 GB VPS Protection)",
     "MemoryAccounting=yes",
@@ -1027,7 +1050,7 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
     "MemoryAccounting=yes",
     "MemoryMax=64M",
     "TimeoutStopSec=45s",
-    `LoadCredential=ops_ipc_token:${paths.ipcTokenOut}`,
+    `LoadCredential=ops_ipc_token:${safeIpcTokenOut}`,
     "ExecStart=/usr/bin/node --max-old-space-size=64 --optimize-for-size /opt/narin/dist/app/narin-ops-daemon.js",
     "Restart=on-failure",
     "RestartSec=2s",
@@ -1039,7 +1062,7 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
     "Description=narin-ops Host Control Socket",
     "",
     "[Socket]",
-    `ListenStream=${config.hostOps.socketPath}`,
+    `ListenStream=${safeSocketPath}`,
     "DirectoryMode=0750",
     "SocketUser=root",
     "SocketGroup=narin-ops",
@@ -1050,22 +1073,8 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
     ""
   ].join("\n");
 
-  const assertNoControlLinebreaks = (value: string, label: string): string => {
-    if (/[\r\n\0]/.test(value)) {
-      throw new ValidationError(`${label} contains forbidden newline or NUL byte`);
-    }
-    return value;
-  };
-  const posixShellSingleQuote = (value: string, label: string): string => {
-    assertNoControlLinebreaks(value, label);
-    return `'${value.replaceAll("'", "'\\''")}'`;
-  };
-
-  const configDir = assertNoControlLinebreaks(path.posix.dirname(paths.configOut.replace(/\\/g, "/")), "configOut");
-  const ipcDir = assertNoControlLinebreaks(path.posix.dirname(paths.ipcTokenOut.replace(/\\/g, "/")), "ipcTokenOut");
-  const safeStateDir = assertNoControlLinebreaks(config.stateDir, "stateDir");
-  const safeRepoDir = assertNoControlLinebreaks(config.repoDir, "repoDir");
-  const safeEvidenceDir = assertNoControlLinebreaks(config.evidenceDir, "evidenceDir");
+  const configDir = assertNoControlLinebreaks(path.posix.dirname(safeConfigOut.replace(/\\/g, "/")), "configOut");
+  const ipcDir = assertNoControlLinebreaks(path.posix.dirname(safeIpcTokenOut.replace(/\\/g, "/")), "ipcTokenOut");
   const tmpfilesConf = [
     "# systemd-tmpfiles configuration for narin mutable state and config directories",
     `d ${safeStateDir} 0750 narin narin -`,

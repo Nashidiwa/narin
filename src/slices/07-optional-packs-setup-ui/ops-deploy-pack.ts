@@ -238,6 +238,7 @@ const OutboxPayloadRecordSchema = z.looseObject({
 });
 
 const PromotePayloadSchema = OutboxPayloadRecordSchema.extend({
+  action: z.literal("promote-prod").optional(),
   app_id: z.string().min(1),
   artifact_sha256: z.string().min(1)
 });

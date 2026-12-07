@@ -570,4 +570,59 @@ describe("03/memory-store createMemoryStore", () => {
     assert.equal(row.tainted, 1);
     assert.equal(row.evidence_path, validCustomEvidence);
   });
+
+  it("blocks appendExternalLog file_id collisions against trusted entries, blocks external taint propagation, and validates evidence_path on reconcile", async () => {
+    const { dir, memoryRoot, session, clock } = makeEnv();
+    const customEvidenceDir = path.join(dir, "evidence-root");
+    const store = createMemoryStore({ memoryRoot, evidenceDir: customEvidenceDir, session, clock });
+
+    store.writeMemoryFile({
+      relPath: "/memory/2026-12-06-trusted.md",
+      frontmatter: {
+        id: "mem-trusted-1",
+        timestamp: "2026-12-06T10:00:00Z",
+        tags: ["project:narin", "topic:audit", "severity:info"],
+        source: "council",
+        project_id: "narin"
+      },
+      body: "# Trusted Entry\n\ntrusted_clean_token\n",
+      tainted: false
+    });
+
+    assert.throws(
+      () =>
+        store.appendExternalLog({
+          id: "mem-trusted-1",
+          project_id: "narin",
+          topic: "audit",
+          severity: "warn",
+          title: "Collision Attempt",
+          body: "malicious override"
+        }),
+      ConflictError
+    );
+
+    const search = createMemorySearch({ session });
+    const hits = search.search({ query: "trusted_clean_token" });
+    assert.equal(hits.total_returned, 1);
+    assert.equal(hits.results[0]?.tainted, false);
+
+    // Seed an on-disk markdown file with an out-of-root evidence_path; reconcile must skip it.
+    const badEvMd = serializeMarkdownWithFrontmatter(
+      {
+        id: "mem-bad-reconcile-ev",
+        timestamp: "2026-12-06T11:00:00Z",
+        tags: ["project:narin", "topic:audit", "severity:warn"],
+        source: "local_script",
+        project_id: "narin",
+        evidence_path: "/etc/passwd.log"
+      },
+      "\n# Bad Evidence Path\n\nbad_reconcile_ev_token\n"
+    );
+    fs.writeFileSync(path.join(memoryRoot, "bad-ev.md"), badEvMd, "utf8");
+
+    const rec = await store.reconcileStartupMicroBatches();
+    assert.equal(rec.skippedInvalid, 1);
+    assert.equal(search.search({ query: "bad_reconcile_ev_token" }).total_returned, 0);
+  });
 });

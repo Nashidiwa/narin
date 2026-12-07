@@ -9,6 +9,7 @@ import {
   SystemClock,
   ValidationError,
   createRedactingLogger,
+  redactSecrets,
   type Clock,
   type Logger
 } from "../shared/index.ts";
@@ -325,6 +326,8 @@ export async function runWorkstationCli(
   };
 }
 
+let activeRunnerStop: (() => Promise<void>) | null = null;
+
 async function main(): Promise<void> {
   const clock = new SystemClock();
   const logger = createRedactingLogger({ component: "runner-cli", clock });
@@ -347,6 +350,7 @@ async function main(): Promise<void> {
     });
     return shutdownPromise;
   };
+  activeRunnerStop = () => shutdown("UNHANDLED_REJECTION");
 
   process.on("SIGINT", () => {
     void shutdown("SIGINT");
@@ -369,17 +373,33 @@ function isDirectEntrypoint(argv1: string | undefined, moduleUrl: string): boole
 }
 
 if (isDirectEntrypoint(process.argv[1], import.meta.url)) {
+  let unhandledExitScheduled = false;
   process.on("unhandledRejection", (reason) => {
     const message = reason instanceof Error ? reason.message : String(reason);
-    process.stderr.write(`Fatal unhandledRejection in runner: ${message}\n`);
+    process.stderr.write(`Fatal unhandledRejection in runner: ${redactSecrets(message)}\n`);
     process.exitCode = 1;
+    if (!unhandledExitScheduled) {
+      unhandledExitScheduled = true;
+      const forceExit = setTimeout(() => process.exit(1), 5_000);
+      forceExit.unref?.();
+      if (activeRunnerStop) {
+        void activeRunnerStop()
+          .catch(() => {})
+          .finally(() => {
+            process.exit(1);
+          });
+      } else {
+        process.exit(1);
+      }
+    }
   });
   process.on("uncaughtException", (err) => {
-    process.stderr.write(`Fatal uncaughtException in runner: ${err.message}\n`);
+    process.stderr.write(`Fatal uncaughtException in runner: ${redactSecrets(err.message)}\n`);
     process.exit(1);
   });
   main().catch((err) => {
-    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`${redactSecrets(message)}\n`);
     process.exitCode = 1;
   });
 }

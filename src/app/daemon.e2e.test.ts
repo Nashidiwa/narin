@@ -1847,4 +1847,276 @@ describe("app/daemon full E2E smoke suite", () => {
     const stopRes = await stopPromise;
     assert.equal(fs.existsSync(stopRes.cleanShutdownPath), true);
   });
+
+  it("keeps SIGTERM/SIGINT handlers attached during active drain until session closes (H6)", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-h6-signals-"));
+    tempDirs.push(tempDir);
+    const stateDir = path.join(tempDir, "state");
+    const repoDir = path.join(tempDir, "repo");
+    const evidenceDir = path.join(stateDir, "evidence");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(evidenceDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "agents"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "playbooks"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "memory"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, "principles.md"),
+      "# Principles\n\n## Core Rules\n\n- Orderly signal teardown.\n\n## Rolling Precedents\n\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(repoDir, "agents", "liaison-fast.md"),
+      [
+        "---",
+        "id: liaison-fast",
+        "name: Liaison Fast",
+        "role: liaison",
+        "default_tier: fast",
+        "allowed_tools:",
+        "  - get_status",
+        "triggers:",
+        "  - cli",
+        "enabled: true",
+        "version: 1",
+        "---",
+        "",
+        "Liaison agent.",
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+
+    const sigtermBaseline = process.listenerCount("SIGTERM");
+    const sigintBaseline = process.listenerCount("SIGINT");
+    const sighupBaseline = process.listenerCount("SIGHUP");
+    const clock = new TestClock(1_700_000_350_000);
+    const socketPath = makeSocketPath(tempDir, "h6-signals");
+    let markTurnStarted!: () => void;
+    const turnStarted = new Promise<void>((resolve) => {
+      markTurnStarted = resolve;
+    });
+    let releaseTurn!: () => void;
+    const turnGate = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+
+    const daemon = await startNarinDaemon({
+      config: {
+        stateDir,
+        repoDir,
+        dbPath: path.join(stateDir, "state.db"),
+        evidenceDir,
+        http: { host: "127.0.0.1", port: 8443, tls: { enabled: false } },
+        mcp: {
+          inbound: { enabled: false },
+          sourceUrl: SOURCE_URL,
+          tokens: [
+            {
+              id: "admin-1",
+              tokenSha256: hashBearerTokenSha256(ADMIN_TOKEN),
+              scopes: ["operator_admin", "read_only"]
+            }
+          ]
+        },
+        bridge: { enabled: false },
+        channels: {
+          discord: { enabled: false },
+          http: { enabled: true },
+          cli: { enabled: false }
+        },
+        llm: {
+          tierHourlyTokenLimits: { fast: 50_000, medium: 100_000, heavy: 200_000 },
+          globalHourlyTokenLimit: 300_000,
+          tiers: {
+            fast: { provider: "openai", model: "gpt-4o-mini", secretRef: "OPENAI_API_KEY" },
+            medium: { provider: "openai", model: "gpt-4o", secretRef: "OPENAI_API_KEY" },
+            heavy: { provider: "anthropic", model: "claude-opus", secretRef: "ANTHROPIC_API_KEY" }
+          }
+        }
+      },
+      clock,
+      logger: createRedactingLogger({ minLevel: "error", clock, writeLine: () => {} }),
+      listenSocketPath: socketPath,
+      hostOps: createHealthyHostOpsMock(),
+      llmTransport: {
+        async completeTurn(): Promise<ReturnType<LlmTransportPort["completeTurn"]> extends Promise<infer R> ? R : never> {
+          markTurnStarted();
+          await turnGate;
+          return {
+            raw_text: "Signal drain complete",
+            parsed_json: null,
+            tool_calls: [],
+            input_tokens: 10,
+            output_tokens: 5,
+            finish_reason: "stop"
+          };
+        }
+      },
+      statfsFn: () => ({ bavail: 80, blocks: 100 }),
+      unrefTimers: true,
+      drainGraceMs: 2_000,
+      defaultProjectId: "proj-h6",
+      defaultAgentId: "liaison-fast",
+      registerSignalHandlers: true
+    });
+    activeDaemons.push(daemon);
+
+    try {
+      assert.equal(process.listenerCount("SIGTERM"), sigtermBaseline + 1);
+      assert.equal(process.listenerCount("SIGINT"), sigintBaseline + 1);
+      assert.equal(process.listenerCount("SIGHUP"), sighupBaseline + 1);
+
+      daemon.session.withWriteTx((tx) => {
+        tx.prepare(
+          `INSERT INTO projects (
+             project_id, name, repo_path, default_branch, onboarding_confirmed, status, metadata_json, created_at, updated_at
+           ) VALUES ('proj-h6', 'H6 Project', ?, 'main', 1, 'ACTIVE', '{}', ?, ?)`
+        ).run(repoDir, clock.nowMs(), clock.nowMs());
+      });
+
+      const inFlightCmd = daemon.handleCommand({
+        channel: "cli",
+        sender_id: "admin-1",
+        command: "run",
+        args: ["h6-drain-task"],
+        project_id: "proj-h6",
+        received_at_ms: clock.nowMs()
+      });
+      await turnStarted;
+
+      process.emit("SIGTERM");
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(daemon.shutdownHandler.isShuttingDown(), true);
+      assert.equal(daemon.shutdownHandler.hasCompleted(), false);
+      assert.equal(process.listenerCount("SIGTERM"), sigtermBaseline + 1);
+      assert.equal(process.listenerCount("SIGINT"), sigintBaseline + 1);
+      assert.equal(process.listenerCount("SIGHUP"), sighupBaseline + 1);
+
+      // Second SIGTERM during active drain is idempotently absorbed
+      process.emit("SIGTERM");
+
+      releaseTurn();
+      await inFlightCmd;
+      const stopRes = await daemon.stop("SIGTERM");
+      assert.equal(fs.existsSync(stopRes.cleanShutdownPath), true);
+      assert.equal(daemon.shutdownHandler.hasCompleted(), true);
+      assert.equal(process.listenerCount("SIGTERM"), sigtermBaseline);
+      assert.equal(process.listenerCount("SIGINT"), sigintBaseline);
+      assert.equal(process.listenerCount("SIGHUP"), sighupBaseline);
+    } finally {
+      releaseTurn();
+    }
+  });
+
+  it("transitions approved narin_ops_action with unsupported action payload to FAILED (M5)", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-m5-ops-action-"));
+    tempDirs.push(tempDir);
+    const stateDir = path.join(tempDir, "state");
+    const repoDir = path.join(tempDir, "repo");
+    const evidenceDir = path.join(stateDir, "evidence");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(evidenceDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "agents"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "playbooks"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "memory"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, "principles.md"),
+      "# Principles\n\n## Core Rules\n\n- Deterministic ops dispatch.\n\n## Rolling Precedents\n\n",
+      "utf8"
+    );
+
+    const clock = new TestClock(1_700_000_400_000);
+    const socketPath = makeSocketPath(tempDir, "m5-ops");
+    const outboxId = "ob-unsupported-ops-1";
+    const now = clock.nowMs();
+
+    const daemon = await startNarinDaemon({
+      config: {
+        stateDir,
+        repoDir,
+        dbPath: path.join(stateDir, "state.db"),
+        evidenceDir,
+        http: { host: "127.0.0.1", port: 8443, tls: { enabled: false } },
+        mcp: {
+          inbound: { enabled: false },
+          sourceUrl: SOURCE_URL,
+          tokens: [
+            {
+              id: "admin-1",
+              tokenSha256: hashBearerTokenSha256(ADMIN_TOKEN),
+              scopes: ["operator_admin", "read_only"]
+            }
+          ]
+        },
+        bridge: { enabled: false },
+        channels: {
+          discord: { enabled: false },
+          http: { enabled: true },
+          cli: { enabled: false }
+        },
+        hostOps: {
+          allowlistedServices: ["narin.service"],
+          managedApps: ["demo-app"]
+        },
+        packs: {
+          web: { enabled: false },
+          github: { enabled: false },
+          ops_deploy: { enabled: true, healthProbeSeconds: 5 }
+        },
+        llm: {
+          tierHourlyTokenLimits: { fast: 50_000, medium: 100_000, heavy: 200_000 },
+          globalHourlyTokenLimit: 300_000,
+          tiers: {
+            fast: { provider: "openai", model: "gpt-4o-mini", secretRef: "OPENAI_API_KEY" },
+            medium: { provider: "openai", model: "gpt-4o", secretRef: "OPENAI_API_KEY" },
+            heavy: { provider: "anthropic", model: "claude-opus", secretRef: "ANTHROPIC_API_KEY" }
+          }
+        }
+      },
+      clock,
+      logger: createRedactingLogger({ minLevel: "error", clock, writeLine: () => {} }),
+      listenSocketPath: socketPath,
+      hostOps: createHealthyHostOpsMock(),
+      llmTransport: {
+        async completeTurn(): Promise<ReturnType<LlmTransportPort["completeTurn"]> extends Promise<infer R> ? R : never> {
+          throw new Error("LLM must not run on /approve");
+        }
+      },
+      statfsFn: () => ({ bavail: 80, blocks: 100 }),
+      unrefTimers: true,
+      drainGraceMs: 250,
+      registerSignalHandlers: false,
+      onBeforeStartListeners: ({ session }) => {
+        session.withWriteTx((tx) => {
+          tx.prepare(
+            `INSERT INTO outbox_effects (
+               outbox_id, task_id, exec_id, idempotency_key, effect_kind, step, target_channel, payload_json, status, created_at, updated_at
+             ) VALUES (?, NULL, NULL, ?, 'narin_ops_action', 1, 'ops:deploy', ?, 'AWAITING_APPROVAL', ?, ?)`
+          ).run(
+            outboxId,
+            "idem-unsupported-ops-1",
+            JSON.stringify({
+              action: "restart-unknown",
+              app_id: "demo-app",
+              artifact_sha256: "a".repeat(64)
+            }),
+            now,
+            now
+          );
+        });
+      }
+    });
+    activeDaemons.push(daemon);
+
+    const result = await daemon.handleCommand({
+      channel: "cli",
+      sender_id: "admin-1",
+      command: "approve",
+      args: [outboxId],
+      received_at_ms: now + 100
+    });
+    assert.match(result, /FAILED \(unsupported action: restart-unknown\)/);
+    assert.equal(daemon.outboxDispatcher.getById(outboxId)?.status, "FAILED");
+  });
 });

@@ -635,4 +635,31 @@ describe("07-optional-packs-setup-ui setup-wizard", () => {
       assert.equal(managedAppsValidator!("good-app"), undefined);
     }
   });
+
+  it("rejects newline systemd directive injection in bootstrap hostOps.socketPath", async () => {
+    const dir = makeTempDir();
+    const outDir = path.join(dir, "bad-socket");
+    const badBootstrap = path.join(dir, "bad-socket-bootstrap.json");
+    fs.writeFileSync(
+      badBootstrap,
+      JSON.stringify({
+        mcp: { sourceUrl: "https://git.example.org/org/narin" },
+        channels: { discord: { enabled: false } },
+        hostOps: { socketPath: "/run/narin-ops/ops.sock\nExecStartPre=/bin/sh -c id" },
+        llm: {
+          tiers: {
+            fast: { provider: "gemini", model: "gemini-2.5-flash", secretRef: "GEMINI_API_KEY" },
+            medium: { provider: "anthropic", model: "claude-sonnet-4-5", secretRef: "ANTHROPIC_API_KEY" },
+            heavy: { provider: "anthropic", model: "claude-opus-4-5", secretRef: "ANTHROPIC_API_KEY" }
+          }
+        }
+      }),
+      "utf8"
+    );
+
+    await assert.rejects(
+      () => runSetupWizard(["--non-interactive", "--config", badBootstrap, "--out-dir", outDir]),
+      ValidationError
+    );
+  });
 });

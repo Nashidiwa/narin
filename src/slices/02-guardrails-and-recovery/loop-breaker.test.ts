@@ -487,4 +487,48 @@ describe("02/loop-breaker hierarchical rate-limiting & anti-self-DoS", () => {
       assert.deepEqual(allowed, { allowed: true, trippedScope: null });
     }
   });
+
+  it("never overwrites terminal COMPLETED or FAILED tasks to QUARANTINED_MANUAL when loop breaker trips", () => {
+    const clock = new TestClock(1_700_000_000_000);
+    const { dir, session } = setupDb(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    repos.projects.create({ project_id: "proj-1", name: "proj-1", now_ms: clock.nowMs() });
+    repos.tasks.create({
+      task_id: "task-completed",
+      project_id: "proj-1",
+      source_channel: SourceChannel.HTTP,
+      dedup_fingerprint: "fp-done",
+      status: TaskStatus.COMPLETED,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+
+    const breaker = createLoopBreaker({
+      session,
+      clock,
+      limits: { taskMax: 1, fpMax: 10, globalMax: 10 }
+    });
+    assert.deepEqual(
+      breaker.checkAndRecord({
+        taskId: "task-completed",
+        projectId: "proj-1",
+        sourceChannel: SourceChannel.HTTP,
+        dedupFingerprint: "fp-done"
+      }),
+      { allowed: true, trippedScope: null }
+    );
+    assert.deepEqual(
+      breaker.checkAndRecord({
+        taskId: "task-completed",
+        projectId: "proj-1",
+        sourceChannel: SourceChannel.HTTP,
+        dedupFingerprint: "fp-done"
+      }),
+      { allowed: false, trippedScope: "task" }
+    );
+    assert.equal(repos.tasks.getById("task-completed")?.status, TaskStatus.COMPLETED);
+  });
 });

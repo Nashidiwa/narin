@@ -720,10 +720,11 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
   const isExecutionOwnedByWorker = (
     execId: string,
     senderWorkerId: string | undefined,
-    dbWorkerId: string | null | undefined
+    dbWorkerId: string | null | undefined,
+    options?: { readonly allowUnassignedReconciling?: boolean }
   ): boolean => {
     if (!senderWorkerId) {
-      return true;
+      return false;
     }
     const trackedOwner = trackedExecutionsByExecId.get(execId)?.workerId;
     let owner = trackedOwner ?? dbWorkerId ?? null;
@@ -743,7 +744,17 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
         owner = outboxOwner.remote_ref;
       }
     }
-    if (owner !== null && owner !== senderWorkerId) {
+    if (owner === null) {
+      if (options?.allowUnassignedReconciling) {
+        return true;
+      }
+      logger?.warn("Rejected bridge frame for execution without owning worker", {
+        execId,
+        senderWorkerId
+      });
+      return false;
+    }
+    if (owner !== senderWorkerId) {
       logger?.warn("Rejected bridge frame from non-owning worker", {
         execId,
         ownerWorkerId: owner,
@@ -752,6 +763,58 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       return false;
     }
     return true;
+  };
+
+  const validateRemoteExecutionFrame = (
+    dbExec: {
+      readonly exec_id: string;
+      readonly execution_kind: string;
+      readonly idempotency_key: string;
+      readonly status: string;
+      readonly worker_id: string | null;
+      readonly account_id: string | null;
+    },
+    frame: {
+      readonly idempotency_key: string;
+      readonly account_id?: string;
+    },
+    senderWorkerId: string | undefined,
+    options?: { readonly allowUnassignedReconciling?: boolean }
+  ): boolean => {
+    if (dbExec.execution_kind !== ExecutionKind.REMOTE_ANTIGRAVITY) {
+      logger?.warn("Rejected bridge frame targeting non-remote execution", {
+        execId: dbExec.exec_id,
+        executionKind: dbExec.execution_kind,
+        senderWorkerId
+      });
+      return false;
+    }
+    if (frame.idempotency_key !== dbExec.idempotency_key) {
+      logger?.warn("Rejected bridge frame with mismatched idempotency_key", {
+        execId: dbExec.exec_id,
+        expectedKey: dbExec.idempotency_key,
+        receivedKey: frame.idempotency_key,
+        senderWorkerId
+      });
+      return false;
+    }
+    if (
+      frame.account_id !== undefined &&
+      dbExec.account_id !== null &&
+      frame.account_id !== dbExec.account_id
+    ) {
+      logger?.warn("Rejected bridge frame with mismatched account_id", {
+        execId: dbExec.exec_id,
+        expectedAccountId: dbExec.account_id,
+        receivedAccountId: frame.account_id,
+        senderWorkerId
+      });
+      return false;
+    }
+    return isExecutionOwnedByWorker(dbExec.exec_id, senderWorkerId, dbExec.worker_id, {
+      allowUnassignedReconciling:
+        options?.allowUnassignedReconciling === true && dbExec.status === ExecutionStatus.RECONCILING
+    });
   };
 
   const handleDelivered = (workerSession: ActiveWorkerSession, frame: DeliveredFrame): void => {
@@ -828,7 +891,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
 
   const handleExecStarted = (workerSession: ActiveWorkerSession, frame: ExecStartedFrame): void => {
     const preExec = repos.executions.getById(frame.exec_id);
-    if (!isExecutionOwnedByWorker(frame.exec_id, workerSession.workerId, preExec?.worker_id)) {
+    if (!preExec || !validateRemoteExecutionFrame(preExec, frame, workerSession.workerId)) {
       return;
     }
     let tracked = trackedExecutionsByExecId.get(frame.exec_id);
@@ -904,7 +967,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
 
   const handleHeartbeat = (workerSession: ActiveWorkerSession, frame: HeartbeatFrame): void => {
     const preExec = repos.executions.getById(frame.exec_id);
-    if (!isExecutionOwnedByWorker(frame.exec_id, workerSession.workerId, preExec?.worker_id)) {
+    if (!preExec || !validateRemoteExecutionFrame(preExec, frame, workerSession.workerId)) {
       return;
     }
     const tracked = trackedExecutionsByExecId.get(frame.exec_id);
@@ -931,7 +994,11 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     });
   };
 
-  const applyJobCompletion = (result: JobResultPayload, senderWorkerId?: string): void => {
+  const applyJobCompletion = (
+    result: JobResultPayload,
+    senderWorkerId?: string,
+    options?: { readonly allowUnassignedReconciling?: boolean }
+  ): void => {
     if (finalizedExecIds.has(result.exec_id)) {
       removeTrackedExecution(result.exec_id);
       logger?.debug("Ignoring duplicate terminal job result", {
@@ -949,7 +1016,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       });
       return;
     }
-    if (!isExecutionOwnedByWorker(result.exec_id, senderWorkerId, existingExec.worker_id)) {
+    if (!validateRemoteExecutionFrame(existingExec, result, senderWorkerId, options)) {
       return;
     }
     removeTrackedExecution(result.exec_id);
@@ -1047,7 +1114,11 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     });
   };
 
-  const applyQuotaExhausted = (frame: Omit<QuotaExhaustedFrame, "type">, senderWorkerId?: string): void => {
+  const applyQuotaExhausted = (
+    frame: Omit<QuotaExhaustedFrame, "type">,
+    senderWorkerId?: string,
+    options?: { readonly allowUnassignedReconciling?: boolean }
+  ): void => {
     if (finalizedExecIds.has(frame.exec_id)) {
       removeTrackedExecution(frame.exec_id);
       return;
@@ -1061,7 +1132,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       });
       return;
     }
-    if (!isExecutionOwnedByWorker(frame.exec_id, senderWorkerId, dbExec.worker_id)) {
+    if (!validateRemoteExecutionFrame(dbExec, frame, senderWorkerId, options)) {
       return;
     }
     removeTrackedExecution(frame.exec_id);
@@ -1126,7 +1197,11 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     });
   };
 
-  const applyPausedSleep = (frame: Omit<PausedSleepFrame, "type">, senderWorkerId?: string): void => {
+  const applyPausedSleep = (
+    frame: Omit<PausedSleepFrame, "type">,
+    senderWorkerId?: string,
+    options?: { readonly allowUnassignedReconciling?: boolean }
+  ): void => {
     if (finalizedExecIds.has(frame.exec_id)) {
       removeTrackedExecution(frame.exec_id);
       return;
@@ -1140,7 +1215,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       });
       return;
     }
-    if (!isExecutionOwnedByWorker(frame.exec_id, senderWorkerId, dbExec.worker_id)) {
+    if (!validateRemoteExecutionFrame(dbExec, frame, senderWorkerId, options)) {
       return;
     }
     removeTrackedExecution(frame.exec_id);
@@ -1197,13 +1272,17 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     });
   };
 
-  const applyReconcileQueryOutcome = (frame: QueryJobResponseFrame, senderWorkerId?: string): void => {
+  const applyReconcileQueryOutcome = (
+    frame: QueryJobResponseFrame,
+    senderWorkerId?: string,
+    options?: { readonly allowUnassignedReconciling?: boolean }
+  ): void => {
     if ((frame.state === "COMPLETED" || frame.state === "FAILED" || frame.state === "ABORTED") && frame.result) {
-      applyJobCompletion(frame.result, senderWorkerId);
+      applyJobCompletion(frame.result, senderWorkerId, options);
       return;
     }
     if (frame.state === "QUOTA_EXHAUSTED" && frame.quota) {
-      applyQuotaExhausted(frame.quota, senderWorkerId);
+      applyQuotaExhausted(frame.quota, senderWorkerId, options);
       return;
     }
 
@@ -1211,19 +1290,23 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     if (!dbExec) {
       return;
     }
-    if (!isExecutionOwnedByWorker(dbExec.exec_id, senderWorkerId, dbExec.worker_id)) {
+    if (!validateRemoteExecutionFrame(dbExec, frame, senderWorkerId, options)) {
       return;
     }
 
     if (frame.state === "PAUSED_SLEEP") {
-      applyPausedSleep({
-        job_id: frame.job_id,
-        exec_id: dbExec.exec_id,
-        idempotency_key: frame.idempotency_key,
-        detected_jump_ms: 15_001,
-        action_taken: "ABORTED_LOCAL_CHILD",
-        occurred_at_ms: frame.responded_at_ms
-      }, senderWorkerId);
+      applyPausedSleep(
+        {
+          job_id: frame.job_id,
+          exec_id: dbExec.exec_id,
+          idempotency_key: frame.idempotency_key,
+          detected_jump_ms: 15_001,
+          action_taken: "ABORTED_LOCAL_CHILD",
+          occurred_at_ms: frame.responded_at_ms
+        },
+        senderWorkerId,
+        options
+      );
       return;
     }
 
@@ -1277,45 +1360,49 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
 
   const handleQueryJobResponse = (workerSession: ActiveWorkerSession, frame: QueryJobResponseFrame): void => {
     const pending = pendingQueries.get(frame.request_id);
-    if (pending) {
-      if (pending.socket !== workerSession.socket) {
-        logger?.warn("Rejected QUERY_JOB_RESPONSE from mismatched worker socket", {
-          workerId: workerSession.workerId,
-          requestId: frame.request_id
-        });
-        return;
-      }
-      timers.clearTimeout(pending.timer);
-      pendingQueries.delete(frame.request_id);
-    }
-
-    applyReconcileQueryOutcome(frame, workerSession.workerId);
-
-    if (pending) {
-      pending.resolve({
-        request_id: frame.request_id,
-        idempotency_key: frame.idempotency_key,
-        job_id: frame.job_id,
-        state: frame.state,
-        ...(frame.result !== undefined ? { result: frame.result } : {}),
-        ...(frame.quota !== undefined
-          ? {
-              quota: {
-                job_id: frame.quota.job_id,
-                exec_id: frame.quota.exec_id,
-                idempotency_key: frame.quota.idempotency_key,
-                account_id: frame.quota.account_id,
-                retry_after_ms: frame.quota.retry_after_ms,
-                opaque_error: frame.quota.opaque_error,
-                error_code: frame.quota.error_code,
-                ...(frame.quota.error_kind !== undefined ? { error_kind: frame.quota.error_kind } : {}),
-                occurred_at_ms: frame.quota.occurred_at_ms
-              }
-            }
-          : {}),
-        responded_at_ms: frame.responded_at_ms
+    if (!pending) {
+      logger?.warn("Rejected unsolicited QUERY_JOB_RESPONSE without matching pending query", {
+        workerId: workerSession.workerId,
+        requestId: frame.request_id,
+        jobId: frame.job_id
       });
+      return;
     }
+    if (pending.socket !== workerSession.socket) {
+      logger?.warn("Rejected QUERY_JOB_RESPONSE from mismatched worker socket", {
+        workerId: workerSession.workerId,
+        requestId: frame.request_id
+      });
+      return;
+    }
+    timers.clearTimeout(pending.timer);
+    pendingQueries.delete(frame.request_id);
+
+    applyReconcileQueryOutcome(frame, workerSession.workerId, { allowUnassignedReconciling: true });
+
+    pending.resolve({
+      request_id: frame.request_id,
+      idempotency_key: frame.idempotency_key,
+      job_id: frame.job_id,
+      state: frame.state,
+      ...(frame.result !== undefined ? { result: frame.result } : {}),
+      ...(frame.quota !== undefined
+        ? {
+            quota: {
+              job_id: frame.quota.job_id,
+              exec_id: frame.quota.exec_id,
+              idempotency_key: frame.quota.idempotency_key,
+              account_id: frame.quota.account_id,
+              retry_after_ms: frame.quota.retry_after_ms,
+              opaque_error: frame.quota.opaque_error,
+              error_code: frame.quota.error_code,
+              ...(frame.quota.error_kind !== undefined ? { error_kind: frame.quota.error_kind } : {}),
+              occurred_at_ms: frame.quota.occurred_at_ms
+            }
+          }
+        : {}),
+      responded_at_ms: frame.responded_at_ms
+    });
   };
 
   const handlePong = (workerSession: ActiveWorkerSession, frame: PongFrame): void => {

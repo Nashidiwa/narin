@@ -288,6 +288,8 @@ export async function readOpsIpcFrame(
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     let expectedLength: number | null = null;
+    const headerBuf = Buffer.allocUnsafe(4);
+    let headerBytes = 0;
     let settled = false;
 
     const cleanup = (): void => {
@@ -321,19 +323,29 @@ export async function readOpsIpcFrame(
         fail(new ValidationError(`narin-ops IPC frame exceeded ${maxBytes} bytes`));
         return;
       }
-      chunks.push(buf);
-      const combined = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
-      if (expectedLength === null && combined.byteLength >= 4) {
-        expectedLength = combined.readUInt32BE(0);
-        if (expectedLength === 0 || expectedLength > maxBytes) {
-          socket.destroy();
-          fail(new ValidationError(`Invalid narin-ops IPC frame length ${expectedLength}`));
-          return;
+      if (headerBytes < 4) {
+        const toCopy = Math.min(4 - headerBytes, buf.byteLength);
+        buf.copy(headerBuf, headerBytes, 0, toCopy);
+        headerBytes += toCopy;
+        if (headerBytes === 4) {
+          expectedLength = headerBuf.readUInt32BE(0);
+          if (expectedLength === 0 || expectedLength > maxBytes) {
+            socket.destroy();
+            fail(new ValidationError(`Invalid narin-ops IPC frame length ${expectedLength}`));
+            return;
+          }
         }
       }
-      if (expectedLength !== null && combined.byteLength >= 4 + expectedLength) {
+      if (expectedLength !== null && totalBytes > 4 + expectedLength) {
+        socket.destroy();
+        fail(new ValidationError(`narin-ops IPC frame exceeded declared length ${expectedLength}`));
+        return;
+      }
+      chunks.push(buf);
+      if (expectedLength !== null && totalBytes >= 4 + expectedLength) {
         settled = true;
         cleanup();
+        const combined = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes);
         const jsonSlice = combined.subarray(4, 4 + expectedLength).toString("utf8");
         try {
           resolve(JSON.parse(jsonSlice));
@@ -486,6 +498,7 @@ export class OpsShimClient implements HostOpsShimPort {
   readonly #timeoutMs: number;
   readonly #logger: Logger;
   readonly #options: OpsShimClientOptions;
+  readonly #requireOneshotToken: boolean;
   #cachedToken: string | null = null;
 
   constructor(options: OpsShimClientOptions = {}) {
@@ -493,9 +506,17 @@ export class OpsShimClient implements HostOpsShimPort {
     this.#options = options;
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_OPS_TIMEOUT_MS;
     this.#logger = options.logger ?? createRedactingLogger({ component: "ops-shim" });
+    const env = options.env ?? process.env;
+    this.#requireOneshotToken = env.NARIN_REQUIRE_ONESHOT_OPS_TOKEN === "1";
+    const hasExplicitOneshotSource =
+      options.token === undefined &&
+      (Boolean(env.NARIN_OPS_TOKEN_ONCE_FILE?.trim()) || Boolean(env.NARIN_OPS_TOKEN_FD?.trim()));
     try {
       this.#cachedToken = resolveOpsIpcToken(options);
-    } catch {
+    } catch (err) {
+      if (hasExplicitOneshotSource) {
+        throw err;
+      }
       this.#cachedToken = null;
     }
 
@@ -703,7 +724,16 @@ export class OpsShimClient implements HostOpsShimPort {
     if (this.#cachedToken !== null) {
       return this.#cachedToken;
     }
-    this.#cachedToken = resolveOpsIpcToken(this.#options);
+    const effectiveOptions = this.#requireOneshotToken
+      ? {
+          ...this.#options,
+          env: {
+            ...(this.#options.env ?? process.env),
+            NARIN_REQUIRE_ONESHOT_OPS_TOKEN: "1"
+          }
+        }
+      : this.#options;
+    this.#cachedToken = resolveOpsIpcToken(effectiveOptions);
     return this.#cachedToken;
   }
 

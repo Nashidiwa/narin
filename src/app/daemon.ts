@@ -17,6 +17,7 @@ import {
   createRedactingLogger,
   createSafeEgressClient,
   isNarinError,
+  redactSecrets,
   type BridgeCompletionEvent,
   type BridgeDispatchRequest,
   type BridgeExecStartedEvent,
@@ -724,6 +725,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
 
   // Slice 01: Storage & Telemetry
   const session = openDbSession({ dbPath: config.dbPath, clock, logger });
+  let cleanupSignalHandlers: (() => void) | null = null;
   const teardownSteps: Array<{
     readonly label: string;
     readonly phase: "ingress" | "cleanup";
@@ -1001,7 +1003,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
                 request: {
                   tier: "medium",
                   system_prompt:
-                    "You are a Narin Council Arbiter speaker. Return ONLY valid JSON matching { claims: [{ claim_id: string, target_path: string, action: 'keep' | 'modify' | 'reject' | 'escalate', principle_ref: string, risk_level: 'low' | 'medium' | 'high' | 'critical', evidence_paths: string[] }], resolution: 'PENDING' | 'RESOLVED' | 'WARN_DEGRADED' | 'VETO_BLOCKING' } with no extra keys. Round 2 must emit a non-PENDING resolution.",
+                    "You are a Narin Council Arbiter speaker. Return ONLY valid JSON matching { claims: [{ claim_id: string, target_path: string, action: 'keep' | 'modify' | 'reject', principle_ref: string, risk_level: 'low' | 'medium' | 'high', evidence_paths: string[] }], resolution: 'PENDING' | 'RESOLVED' | 'WARN_DEGRADED' | 'VETO_BLOCKING' } with no extra keys. Round 2 must emit a non-PENDING resolution.",
                   user_prompt: JSON.stringify({
                     taskId: roundInput.taskId,
                     execId: roundInput.execId,
@@ -1446,11 +1448,38 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
               {
                 maxPerHour: config.packs.github.bot_account.max_external_prs_per_hour,
                 maxPerDay: config.packs.github.bot_account.max_external_prs_per_day
-              }
+              },
+              config.packs.github.bot_account.max_diff_bytes
             );
             dispatchedCount += 1;
             outcomes.push(`${row.outbox_id} (github_external_pr): DISPATCHED`);
           } else if (row.effect_kind === OutboxEffectKind.NARIN_OPS_ACTION && config.packs.ops_deploy.enabled) {
+            let parsedPayloadObj: unknown;
+            try {
+              parsedPayloadObj = JSON.parse(row.payload_json);
+            } catch {
+              parsedPayloadObj = null;
+            }
+            const opsActionParsed = z
+              .object({
+                action: z.string().optional()
+              })
+              .safeParse(parsedPayloadObj);
+            const actionValue = opsActionParsed.success ? opsActionParsed.data.action : "__invalid_json__";
+            if (actionValue !== undefined && actionValue !== "promote-prod") {
+              const failNow = clock.nowMs();
+              session.withWriteTx((tx) => {
+                tx.prepare(
+                  `UPDATE outbox_effects
+                   SET status = 'FAILED', updated_at = ?
+                   WHERE outbox_id = ?
+                     AND status = 'PENDING'
+                     AND external_ack_at IS NULL`
+                ).run(failNow, row.outbox_id);
+              });
+              outcomes.push(`${row.outbox_id} (narin_ops_action): FAILED (unsupported action: ${actionValue})`);
+              continue;
+            }
             const { promoteProdWithAutoRollback } = await slice07.loadOpsDeployPackModule();
             const promoteRes = await promoteProdWithAutoRollback(
               session,
@@ -1964,16 +1993,6 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       }
     };
     teardownSteps.push({
-      label: "unregisterSighup",
-      phase: "ingress",
-      run: () => unregisterSighup()
-    });
-    teardownSteps.push({
-      label: "unregisterSignalHandlers",
-      phase: "ingress",
-      run: () => shutdownHandler.unregisterSignalHandlers()
-    });
-    teardownSteps.push({
       label: "outboxDrainTimer",
       phase: "ingress",
       run: () => stopOutboxDrainTimer()
@@ -2016,8 +2035,16 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
           }
         }
         await runTeardownSteps("shutdown_cleanup", "cleanup");
+      },
+      onAfterClose: () => {
+        unregisterSighup();
+        shutdownHandler.unregisterSignalHandlers();
       }
     });
+    cleanupSignalHandlers = () => {
+      unregisterSighup();
+      shutdownHandler.unregisterSignalHandlers();
+    };
 
     if (options.onBeforeStartListeners) {
       await options.onBeforeStartListeners({
@@ -2069,9 +2096,12 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     outboxDrainTimer.unref?.();
 
     const stop = async (signalName?: string): Promise<ShutdownResult> => {
-      unregisterSighup();
-      shutdownHandler.unregisterSignalHandlers();
-      return shutdownHandler.shutdown(signalName);
+      try {
+        return await shutdownHandler.shutdown(signalName);
+      } finally {
+        unregisterSighup();
+        shutdownHandler.unregisterSignalHandlers();
+      }
     };
 
     logger.info("Narin daemon started", {
@@ -2127,6 +2157,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       stop
     };
   } catch (err) {
+    cleanupSignalHandlers?.();
     await runTeardownSteps("startup_rollback");
     try {
       session.close();
@@ -2166,26 +2197,47 @@ function isDirectExecution(): boolean {
 }
 
 if (isDirectExecution()) {
+  let activeDaemon: Awaited<ReturnType<typeof startNarinDaemon>> | null = null;
+  let unhandledExitScheduled = false;
   process.on("unhandledRejection", (reason) => {
-    const msg = isNarinError(reason)
+    const rawMsg = isNarinError(reason)
       ? `[${reason.code}] ${reason.message}`
       : reason instanceof Error
         ? reason.message
         : String(reason);
-    process.stderr.write(`Fatal unhandledRejection in daemon: ${msg}\n`);
+    process.stderr.write(`Fatal unhandledRejection in daemon: ${redactSecrets(rawMsg)}\n`);
     process.exitCode = 1;
+    if (!unhandledExitScheduled) {
+      unhandledExitScheduled = true;
+      const forceExit = setTimeout(() => process.exit(1), 5_000);
+      forceExit.unref?.();
+      if (activeDaemon) {
+        void activeDaemon
+          .stop("UNHANDLED_REJECTION")
+          .catch(() => {})
+          .finally(() => {
+            process.exit(1);
+          });
+      } else {
+        process.exit(1);
+      }
+    }
   });
   process.on("uncaughtException", (err) => {
-    const msg = isNarinError(err) ? `[${err.code}] ${err.message}` : err.message;
-    process.stderr.write(`Fatal uncaughtException in daemon: ${msg}\n`);
+    const rawMsg = isNarinError(err) ? `[${err.code}] ${err.message}` : err.message;
+    process.stderr.write(`Fatal uncaughtException in daemon: ${redactSecrets(rawMsg)}\n`);
     process.exit(1);
   });
   const parsedArgs = parseDaemonCliArgs(process.argv.slice(2));
   void startNarinDaemon({
     ...(parsedArgs.configPath !== undefined ? { configPath: parsedArgs.configPath } : {})
-  }).catch((err) => {
-    const msg = isNarinError(err) ? `[${err.code}] ${err.message}` : err instanceof Error ? err.message : String(err);
-    process.stderr.write(`${msg}\n`);
-    process.exitCode = 1;
-  });
+  })
+    .then((daemon) => {
+      activeDaemon = daemon;
+    })
+    .catch((err) => {
+      const rawMsg = isNarinError(err) ? `[${err.code}] ${err.message}` : err instanceof Error ? err.message : String(err);
+      process.stderr.write(`${redactSecrets(rawMsg)}\n`);
+      process.exitCode = 1;
+    });
 }

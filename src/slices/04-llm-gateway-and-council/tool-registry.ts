@@ -391,7 +391,7 @@ export function createToolRegistry(options: ToolRegistryOptions = {}): ToolRegis
       signal: AbortSignal
     ): Promise<unknown> {
       const effectiveTurnState: TurnSecurityContext =
-        ctx.taintedContext && !turnState.tainted_context
+        ctx.taintedContext !== false && !turnState.tainted_context
           ? { ...turnState, tainted_context: true }
           : turnState;
 

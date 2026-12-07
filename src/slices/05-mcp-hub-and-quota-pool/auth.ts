@@ -73,6 +73,8 @@ export type HttpBindSecurityInput = {
     readonly enabled: boolean;
     readonly certPath?: string | undefined;
     readonly keyPath?: string | undefined;
+    readonly caPath?: string | undefined;
+    readonly requireClientCert?: boolean | undefined;
   };
 };
 
@@ -107,6 +109,11 @@ export function assertHttpBindSecurity(httpConfig: HttpBindSecurityInput): void 
   if (httpConfig.tls.enabled && (!httpConfig.tls.certPath || !httpConfig.tls.keyPath)) {
     throw new ValidationError("http.tls.enabled requires both certPath and keyPath", {
       code: "TLS_CREDENTIALS_MISSING"
+    });
+  }
+  if (httpConfig.tls.enabled && httpConfig.tls.requireClientCert && !httpConfig.tls.caPath) {
+    throw new ValidationError("http.tls.requireClientCert requires http.tls.caPath", {
+      code: "TLS_CA_MISSING"
     });
   }
 }

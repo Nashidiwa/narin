@@ -25,6 +25,7 @@ export type ShutdownControllerOptions = {
   readonly shutdownTimeoutMs?: number;
   readonly logger?: Logger;
   readonly onBeforeDrain?: () => Promise<void> | void;
+  readonly onAfterClose?: () => Promise<void> | void;
 };
 
 export type ShutdownResult = {
@@ -98,7 +99,7 @@ function writeAtomicCleanShutdownMarker(stateDir: string, content: string): stri
  * truncates the SQLite WAL, atomically writes stateDir/CLEAN_SHUTDOWN, and closes DbSession.
  */
 export function createShutdownController(options: ShutdownControllerOptions): ShutdownHandler {
-  const { session, childRunner, walWatchdog, stateDir, logger, onBeforeDrain } = options;
+  const { session, childRunner, walWatchdog, stateDir, logger, onBeforeDrain, onAfterClose } = options;
   const clock = options.clock ?? new SystemClock();
   const drainGraceMs = options.drainGraceMs ?? DEFAULT_SHUTDOWN_DRAIN_GRACE_MS;
   const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
@@ -126,64 +127,76 @@ export function createShutdownController(options: ShutdownControllerOptions): Sh
       drainGraceMs
     });
 
-    if (onBeforeDrain) {
-      if (shutdownTimeoutMs > 0) {
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        try {
-          await Promise.race([
-            Promise.resolve().then(() => onBeforeDrain()),
-            new Promise<void>((resolve) => {
-              timer = setTimeout(() => {
-                logger?.warn("onBeforeDrain exceeded shutdownTimeoutMs; continuing shutdown", {
-                  shutdownTimeoutMs
-                });
-                resolve();
-              }, shutdownTimeoutMs);
-              timer.unref?.();
-            })
-          ]);
-        } finally {
-          if (timer !== null) {
-            clearTimeout(timer);
+    try {
+      if (onBeforeDrain) {
+        if (shutdownTimeoutMs > 0) {
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            await Promise.race([
+              Promise.resolve().then(() => onBeforeDrain()),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(() => {
+                  logger?.warn("onBeforeDrain exceeded shutdownTimeoutMs; continuing shutdown", {
+                    shutdownTimeoutMs
+                  });
+                  resolve();
+                }, shutdownTimeoutMs);
+                timer.unref?.();
+              })
+            ]);
+          } finally {
+            if (timer !== null) {
+              clearTimeout(timer);
+            }
           }
+        } else {
+          await onBeforeDrain();
         }
-      } else {
-        await onBeforeDrain();
+      }
+
+      await childRunner.drain(drainGraceMs);
+
+      const checkpoint = walWatchdog.checkpointIdle("TRUNCATE");
+      const completedAtMs = clock.nowMs();
+      const completedAtIso = clock.nowIsoUtc();
+
+      const markerPayload = JSON.stringify({
+        signal: normalizedSignal,
+        shutdown_at: completedAtIso,
+        shutdown_at_ms: completedAtMs,
+        wal_checkpoint_busy: checkpoint.busy,
+        wal_bytes_remaining: checkpoint.walBytes
+      });
+
+      const cleanShutdownPath = writeAtomicCleanShutdownMarker(stateDir, `${markerPayload}\n`);
+      session.close();
+      completed = true;
+
+      logger?.info("Graceful shutdown completed", {
+        signalName: normalizedSignal,
+        cleanShutdownPath,
+        walCheckpointBusy: checkpoint.busy,
+        walBytesRemaining: checkpoint.walBytes
+      });
+
+      return {
+        signalName: normalizedSignal,
+        completedAtIso,
+        cleanShutdownPath,
+        walCheckpointBusy: checkpoint.busy,
+        walBytesRemaining: checkpoint.walBytes
+      };
+    } finally {
+      if (onAfterClose) {
+        try {
+          await onAfterClose();
+        } catch (err) {
+          logger?.warn("onAfterClose callback failed", {
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
       }
     }
-
-    await childRunner.drain(drainGraceMs);
-
-    const checkpoint = walWatchdog.checkpointIdle("TRUNCATE");
-    const completedAtMs = clock.nowMs();
-    const completedAtIso = clock.nowIsoUtc();
-
-    const markerPayload = JSON.stringify({
-      signal: normalizedSignal,
-      shutdown_at: completedAtIso,
-      shutdown_at_ms: completedAtMs,
-      wal_checkpoint_busy: checkpoint.busy,
-      wal_bytes_remaining: checkpoint.walBytes
-    });
-
-    const cleanShutdownPath = writeAtomicCleanShutdownMarker(stateDir, `${markerPayload}\n`);
-    session.close();
-    completed = true;
-
-    logger?.info("Graceful shutdown completed", {
-      signalName: normalizedSignal,
-      cleanShutdownPath,
-      walCheckpointBusy: checkpoint.busy,
-      walBytesRemaining: checkpoint.walBytes
-    });
-
-    return {
-      signalName: normalizedSignal,
-      completedAtIso,
-      cleanShutdownPath,
-      walCheckpointBusy: checkpoint.busy,
-      walBytesRemaining: checkpoint.walBytes
-    };
   };
 
   const shutdown = (signalName?: string): Promise<ShutdownResult> => {
