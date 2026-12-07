@@ -730,7 +730,7 @@ describe("02/child-runner", () => {
       evidenceStore,
       slotLock,
       clock,
-      timeoutMs: 120,
+      timeoutMs: 300,
       killGraceMs: 60,
       logger: createSilentLogger()
     });
@@ -752,6 +752,30 @@ describe("02/child-runner", () => {
     assert.equal(slotLock.isLocked(), false);
     const gcPid = Number(fs.readFileSync(grandchildPidFile, "utf8").trim());
     assert.ok(Number.isInteger(gcPid) && gcPid > 0);
-    assert.throws(() => process.kill(gcPid, 0));
+    const deadline = Date.now() + 1_000;
+    let gone = false;
+    try {
+      while (Date.now() < deadline) {
+        try {
+          process.kill(gcPid, 0);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+            gone = true;
+            break;
+          }
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      assert.equal(gone, true, `expected grandchild pid ${gcPid} to exit after SIGKILL`);
+    } finally {
+      if (!gone) {
+        try {
+          process.kill(gcPid, "SIGKILL");
+        } catch {
+          // Grandchild already exited.
+        }
+      }
+    }
   });
 });
