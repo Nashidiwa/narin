@@ -950,18 +950,57 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
     }
     return value;
   };
+  const assertSafeSystemdSocket = (value: string, label: string): string => {
+    assertNoControlLinebreaks(value, label);
+    if (/[\s"'%]/.test(value)) {
+      throw new ValidationError(`${label} contains forbidden whitespace, quote, or systemd specifier`);
+    }
+    return value;
+  };
+  const escapeSystemdSpecifiers = (value: string, label: string): string => {
+    assertNoControlLinebreaks(value, label);
+    return value.replaceAll("%", "%%");
+  };
+  const formatSystemdArg = (value: string, label: string): string => {
+    const escaped = escapeSystemdSpecifiers(value, label);
+    if (/[\s"'\\]/.test(escaped)) {
+      return `"${escaped.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+    }
+    return escaped;
+  };
+  const formatSystemdEnvDirective = (key: string, value: string, label: string): string => {
+    const escaped = escapeSystemdSpecifiers(value, label);
+    const assignment = `${key}=${escaped}`;
+    if (/[\s"'\\]/.test(assignment)) {
+      return `Environment="${assignment.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+    }
+    return `Environment=${assignment}`;
+  };
+  const formatTmpfilesPath = (value: string, label: string): string => {
+    const escaped = escapeSystemdSpecifiers(value, label);
+    return escaped
+      .replaceAll("\\", "\\\\")
+      .replaceAll(" ", "\\x20")
+      .replaceAll("\t", "\\x09");
+  };
   const posixShellSingleQuote = (value: string, label: string): string => {
     assertNoControlLinebreaks(value, label);
     return `'${value.replaceAll("'", "'\\''")}'`;
   };
 
-  const safeSocketPath = assertNoControlLinebreaks(config.hostOps.socketPath, "hostOps.socketPath");
+  const safeSocketPath = assertSafeSystemdSocket(config.hostOps.socketPath, "hostOps.socketPath");
   const safeStateDir = assertNoControlLinebreaks(config.stateDir, "stateDir");
   const safeRepoDir = assertNoControlLinebreaks(config.repoDir, "repoDir");
   const safeEvidenceDir = assertNoControlLinebreaks(config.evidenceDir, "evidenceDir");
   const safeConfigOut = assertNoControlLinebreaks(paths.configOut, "configOut");
   const safeEnvOut = assertNoControlLinebreaks(paths.envOut, "envOut");
   const safeIpcTokenOut = assertNoControlLinebreaks(paths.ipcTokenOut, "ipcTokenOut");
+
+  const sdStateDir = formatSystemdArg(safeStateDir, "stateDir");
+  const sdConfigEnv = formatSystemdEnvDirective("NARIN_CONFIG", safeConfigOut, "configOut");
+  const sdEnvFile = formatSystemdArg(safeEnvOut, "envOut");
+  const sdIpcTokenOut = formatSystemdArg(safeIpcTokenOut, "ipcTokenOut");
+  const sdLoadCredential = formatSystemdArg(`ops_ipc_token:${safeIpcTokenOut}`, "ipcTokenOut");
 
   const narinService = [
     "[Unit]",
@@ -984,9 +1023,9 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
     "Environment=NARIN_REQUIRE_NONDUMPABLE=1",
     "Environment=NARIN_OPS_TOKEN_ONCE_FILE=/run/narin/ops_ipc_token.once",
     "Environment=NARIN_REQUIRE_ONESHOT_OPS_TOKEN=1",
-    `Environment=NARIN_CONFIG=${safeConfigOut}`,
-    `EnvironmentFile=${safeEnvOut}`,
-    `ExecStartPre=+/usr/bin/install -m 0400 -o narin -g narin ${safeIpcTokenOut} /run/narin/ops_ipc_token.once`,
+    sdConfigEnv,
+    `EnvironmentFile=${sdEnvFile}`,
+    `ExecStartPre=+/usr/bin/install -m 0400 -o narin -g narin ${sdIpcTokenOut} /run/narin/ops_ipc_token.once`,
     "ExecStart=/usr/bin/node --max-old-space-size=128 --optimize-for-size /opt/narin/dist/app/daemon.js",
     "ExecStopPost=+/usr/bin/rm -f /run/narin/ops_ipc_token.once",
     "Restart=on-failure",
@@ -1012,7 +1051,7 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
     "ProcSubset=pid",
     "SystemCallFilter=~@debug",
     "StateDirectory=narin",
-    `ReadWritePaths=${safeStateDir} -${safeSocketPath}`,
+    `ReadWritePaths=${sdStateDir} -${safeSocketPath}`,
     "",
     "# Cgroup v2 Memory Ceiling (< 1 GB VPS Protection)",
     "MemoryAccounting=yes",
@@ -1050,7 +1089,7 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
     "MemoryAccounting=yes",
     "MemoryMax=64M",
     "TimeoutStopSec=45s",
-    `LoadCredential=ops_ipc_token:${safeIpcTokenOut}`,
+    `LoadCredential=${sdLoadCredential}`,
     "ExecStart=/usr/bin/node --max-old-space-size=64 --optimize-for-size /opt/narin/dist/app/narin-ops-daemon.js",
     "Restart=on-failure",
     "RestartSec=2s",
@@ -1077,11 +1116,11 @@ export function buildDeploymentTemplates(config: NarinConfig, paths: SetupOutput
   const ipcDir = assertNoControlLinebreaks(path.posix.dirname(safeIpcTokenOut.replace(/\\/g, "/")), "ipcTokenOut");
   const tmpfilesConf = [
     "# systemd-tmpfiles configuration for narin mutable state and config directories",
-    `d ${safeStateDir} 0750 narin narin -`,
-    `d ${safeRepoDir} 0750 narin narin -`,
-    `d ${safeEvidenceDir} 0750 narin narin -`,
-    `d ${configDir} 0750 root narin -`,
-    `d ${ipcDir} 0750 root root -`,
+    `d ${formatTmpfilesPath(safeStateDir, "stateDir")} 0750 narin narin -`,
+    `d ${formatTmpfilesPath(safeRepoDir, "repoDir")} 0750 narin narin -`,
+    `d ${formatTmpfilesPath(safeEvidenceDir, "evidenceDir")} 0750 narin narin -`,
+    `d ${formatTmpfilesPath(configDir, "configDir")} 0750 root narin -`,
+    `d ${formatTmpfilesPath(ipcDir, "ipcDir")} 0750 root root -`,
     ""
   ].join("\n");
 

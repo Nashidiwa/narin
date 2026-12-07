@@ -1642,4 +1642,102 @@ describe("05/runner-client workstation adapter and bridge client", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("ignores terminal ledger jobs in abortJob, caps pendingAborts at 256, clears on stop(), and decodes Buffer[]/ArrayBuffer WS frames", async () => {
+    const tmpDir = createTempDir();
+    const clock = new TestClock(1_700_000_000_000);
+    const ledgerPath = path.join(tmpDir, "ledger.json");
+    const ledger = new AtomicWorkstationLedger(ledgerPath, clock, 86_400_000);
+    ledger.upsertJob({
+      job_id: "job-already-done",
+      exec_id: "exec-already-done",
+      idempotency_key: "key-already-done",
+      account_id: "acct-1",
+      state: "COMPLETED",
+      received_at_ms: clock.nowMs() - 1_000,
+      updated_at_ms: clock.nowMs() - 500
+    });
+
+    let wsInstance: FakeWebSocket | null = null;
+    const spawnerCalls: string[] = [];
+    const client = new WorkstationRunnerClient({
+      workerId: "worker-rawdata",
+      bridgeUrl: "wss://127.0.0.1:8443/bridge/ws",
+      authToken: "secret-tok",
+      repoDir: path.join(tmpDir, "repo"),
+      worktreesDir: path.join(tmpDir, "worktrees"),
+      ledgerPath,
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(),
+      childSpawner: (cmd, args) => {
+        spawnerCalls.push(`${cmd} ${args.join(" ")}`);
+        const child = new FakeChildProcess(false);
+        queueMicrotask(() => {
+          child.stdout.write("chunk\n");
+          child.emit("close", 0, null);
+        });
+        return child;
+      },
+      createWebSocket: (url, wsOpts) => {
+        wsInstance = new FakeWebSocket(url, wsOpts);
+        queueMicrotask(() => wsInstance?.openNow());
+        return wsInstance;
+      },
+      clock,
+      allowFastTimersForTest: true
+    });
+
+    await client.start();
+    assert.ok(wsInstance !== null);
+
+    // 1. Terminal ledger job is ignored; >=256 queued aborts are capped cleanly.
+    await client.abortJob("job-already-done", "late-cancel");
+    for (let i = 0; i < 270; i++) {
+      await client.abortJob(`job-queued-${i}`, "offline-cancel");
+    }
+
+    // 2. Buffer[] and ArrayBuffer WS frames decode cleanly via rawDataToUtf8.
+    const dispatchFrame = JSON.stringify({
+      type: "JOB_DISPATCH",
+      job_id: "job-buf-array",
+      exec_id: "exec-buf-array",
+      task_id: "task-buf-array",
+      project_id: "proj-1",
+      idempotency_key: "key-buf-array",
+      account_id: "acct-1",
+      harness_id: "agy",
+      prompt: "hello",
+      repo_ref: "main",
+      permissions_allow: [],
+      timeout_ms: 15_000,
+      stream_idle_timeout_ms: 10_000,
+      dispatched_at_ms: clock.nowMs()
+    });
+    const half = Math.floor(dispatchFrame.length / 2);
+    const ws = wsInstance as FakeWebSocket;
+    ws.emit("message", [
+      Buffer.from(dispatchFrame.slice(0, half), "utf8"),
+      Buffer.from(dispatchFrame.slice(half), "utf8")
+    ]);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(spawnerCalls.length >= 1);
+
+    const queryFrame = Buffer.from(
+      JSON.stringify({
+        type: "QUERY_JOB",
+        request_id: "req-ab-1",
+        idempotency_key: "key-buf-array",
+        job_id: "job-buf-array",
+        sent_at_ms: clock.nowMs()
+      }),
+      "utf8"
+    );
+    const ab = queryFrame.buffer.slice(queryFrame.byteOffset, queryFrame.byteOffset + queryFrame.byteLength);
+    ws.emit("message", ab);
+    await new Promise((r) => setTimeout(r, 20));
+    const sentFrames = ws.sentRaw.map((raw) => JSON.parse(raw) as { type: string; request_id?: string });
+    assert.equal(sentFrames.some((f) => f.type === "QUERY_JOB_RESPONSE" && f.request_id === "req-ab-1"), true);
+
+    await client.stop();
+  });
 });

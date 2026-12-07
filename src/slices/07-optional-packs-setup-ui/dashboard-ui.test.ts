@@ -452,10 +452,11 @@ describe("07/dashboard-ui FORK-9 static EN/VI micro-UI, root-jailed guides, and 
     const thirdRes = await socketRequest(socketPath, "GET", "/dashboard/events");
     assert.equal(thirdRes.status, 503);
 
-    // Broadcast live telemetry event
+    // Broadcast live telemetry event (and verify secret-like substrings are redacted)
     const gotBroadcast = new Promise<void>((resolve) => {
       const check = () => {
-        if (receivedChunks.join("").includes("event: task_state") && receivedChunks.join("").includes("COMPLETED")) {
+        const joined = receivedChunks.join("");
+        if (joined.includes("event: task_state") && joined.includes("COMPLETED") && joined.includes("probe_anomaly")) {
           resolve();
         } else {
           setTimeout(check, 10);
@@ -468,7 +469,19 @@ describe("07/dashboard-ui FORK-9 static EN/VI micro-UI, root-jailed guides, and 
       payload: { taskId: "task-dash-1", status: "COMPLETED" },
       emittedAtMs: 1_700_000_005_000
     });
+    dashboardUi.publishTelemetryEvent({
+      type: "wal_health",
+      payload: {
+        event: "probe_anomaly",
+        anomalies: ["Upstream failed Authorization: Bearer sk-secret-token-1234567890 ghp_abcdefghijklmnopqrstuvwxyz1234"]
+      },
+      emittedAtMs: 1_700_000_005_500
+    });
     await gotBroadcast;
+    const allChunks = receivedChunks.join("");
+    assert.equal(allChunks.includes("sk-secret-token-1234567890"), false);
+    assert.equal(allChunks.includes("ghp_abcdefghijklmnopqrstuvwxyz1234"), false);
+    assert.equal(allChunks.includes("[REDACTED]"), true);
 
     const rssDelta = process.memoryUsage.rss() - rssBefore;
     assert.equal(rssDelta < 2 * 1024 * 1024, true);

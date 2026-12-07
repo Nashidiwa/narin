@@ -52,7 +52,7 @@ const GIT_SHA_PATTERN = new RegExp("^[a-f0-9]{40}(?:[a-f0-9]{24})?$");
 const GITHUB_OWNER_PATTERN = new RegExp("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$");
 const GITHUB_REPO_PATTERN = new RegExp("^(?!\\.{1,2}$)[A-Za-z0-9_.-]{1,100}$");
 const FORBIDDEN_DIFF_PATH_RE = new RegExp(
-  "(?:^|/)(?:\\.env[^/]*|\\.github/(?:workflows|actions)/|\\.gitmodules$|\\.gitattributes$|\\.husky/|.*\\.(?:pem|key)$)",
+  "(?:^|/)(?:\\.env[^/]*|\\.git/|\\.github/(?:workflows|actions)/|\\.gitmodules$|\\.gitattributes$|\\.husky/|.*\\.(?:pem|key)$)",
   "i"
 );
 const PULL_REQUEST_TARGET_RE = /\bpull_request_target\b/;
@@ -1244,6 +1244,7 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
       readonly label: string;
       readonly signal?: AbortSignal;
       readonly customMethod?: "PUT" | "PATCH";
+      readonly onHeaders?: (headers: Readonly<Record<string, string | string[] | undefined>>) => void;
     }
   ): Promise<T> => {
     const headers: Record<string, string> = {
@@ -1277,6 +1278,7 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
     if (res.status < 200 || res.status >= 300) {
       throw new ValidationError(`${opts.label} failed with GitHub HTTP ${res.status}: ${rawText.slice(0, 200)}`);
     }
+    opts.onHeaders?.(res.headers);
     return parseJsonWithSchema(rawText, opts.schema, opts.label);
   };
 
@@ -1536,6 +1538,7 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
           repository: z.looseObject({
             pullRequest: z.looseObject({
               id: z.string().min(1),
+              headRefOid: z.string().regex(GIT_SHA_PATTERN),
               isCrossRepository: z.boolean(),
               headRepository: z.looseObject({ nameWithOwner: z.string().min(1) }).nullable(),
               baseRepository: z.looseObject({ nameWithOwner: z.string().min(1) }).nullable(),
@@ -1547,6 +1550,14 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
           })
         })
       });
+      const GitHubPrFilesListSchema = z.array(
+        z.looseObject({
+          filename: z.string().min(1),
+          status: z.string().min(1),
+          previous_filename: z.string().min(1).optional(),
+          patch: z.string().optional()
+        })
+      );
       const MergeMutationSchema = z.looseObject({
         data: z.looseObject({
           mergePullRequest: z.looseObject({
@@ -1562,7 +1573,7 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
         authToken,
         body: {
           query:
-            "query($owner:String!,$repo:String!,$num:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$num){id isCrossRepository headRepository{nameWithOwner} baseRepository{nameWithOwner} files(first:100){pageInfo{hasNextPage} nodes{path}}}}}",
+            "query($owner:String!,$repo:String!,$num:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$num){id headRefOid isCrossRepository headRepository{nameWithOwner} baseRepository{nameWithOwner} files(first:100){pageInfo{hasNextPage} nodes{path}}}}}",
           variables: { owner: req.owner, repo: req.repo, num: req.prNumber }
         },
         schema: PrIdQuerySchema,
@@ -1598,12 +1609,59 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
         }
       }
 
+      const prFiles = await apiRequest(
+        "GET",
+        `/repos/${encodeURIComponent(req.owner)}/${encodeURIComponent(req.repo)}/pulls/${req.prNumber}/files?per_page=100`,
+        {
+          authToken,
+          schema: GitHubPrFilesListSchema,
+          label: "GitHubListPullFiles",
+          onHeaders: (headers) => {
+            const rawLink = headers["link"];
+            const linkHeader = Array.isArray(rawLink) ? rawLink.join(", ") : rawLink;
+            if (typeof linkHeader === "string" && /\brel=["']?next["']?/i.test(linkHeader)) {
+              throw new SecurityError(
+                `SecurityError: github_merge_pr refuses PR #${req.prNumber} with paginated REST file list`,
+                { code: "PR_FILE_LIST_TRUNCATED" }
+              );
+            }
+          }
+        }
+      );
+
+      for (const prFile of prFiles) {
+        if (normalizeOwnedPrFilePath(prFile.filename) === null) {
+          throw new SecurityError(
+            `SecurityError: github_merge_pr refuses PR #${req.prNumber} touching forbidden path "${prFile.filename}"`,
+            { code: "FORBIDDEN_PR_PATH" }
+          );
+        }
+        if (prFile.previous_filename !== undefined && normalizeOwnedPrFilePath(prFile.previous_filename) === null) {
+          throw new SecurityError(
+            `SecurityError: github_merge_pr refuses PR #${req.prNumber} renaming forbidden path "${prFile.previous_filename}"`,
+            { code: "FORBIDDEN_PR_PATH" }
+          );
+        }
+        if (prFile.patch !== undefined) {
+          assertNoPullRequestTarget(prFile.patch, `owned PR #${req.prNumber} (${prFile.filename})`);
+          if (
+            /^(?:new|old) file mode 120000$/m.test(prFile.patch) ||
+            /^index [0-9a-f]+\.\.[0-9a-f]+ 120000$/m.test(prFile.patch)
+          ) {
+            throw new SecurityError(
+              `SecurityError: github_merge_pr refuses PR #${req.prNumber} symlink mode 120000 in "${prFile.filename}"`,
+              { code: "SYMLINK_DIFF_FORBIDDEN" }
+            );
+          }
+        }
+      }
+
       const mergeRes = await apiRequest("POST", "/graphql", {
         authToken,
         body: {
           query:
-            "mutation($id:ID!,$method:PullRequestMergeMethod!){mergePullRequest(input:{pullRequestId:$id,mergeMethod:$method}){pullRequest{merged mergeCommit{oid}}}}",
-          variables: { id: prInfo.id, method: mergeMethodEnum }
+            "mutation($id:ID!,$method:PullRequestMergeMethod!,$headOid:GitObjectID!){mergePullRequest(input:{pullRequestId:$id,mergeMethod:$method,expectedHeadOid:$headOid}){pullRequest{merged mergeCommit{oid}}}}",
+          variables: { id: prInfo.id, method: mergeMethodEnum, headOid: prInfo.headRefOid }
         },
         schema: MergeMutationSchema,
         label: "GitHubMergePullRequest"

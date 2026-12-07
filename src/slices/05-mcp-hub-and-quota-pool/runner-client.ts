@@ -54,6 +54,27 @@ import {
 } from "./bridge-schemas.ts";
 
 export const DEFAULT_LEDGER_TTL_MS = 86_400_000;
+const MAX_PENDING_ABORTS = 256;
+const TERMINAL_LEDGER_STATES = new Set<LedgerJobEntry["state"]>([
+  "COMPLETED",
+  "FAILED",
+  "ABORTED",
+  "QUOTA_EXHAUSTED",
+  "PAUSED_SLEEP"
+]);
+
+function rawDataToUtf8(rawData: string | Buffer | ArrayBuffer | readonly Buffer[]): string {
+  if (typeof rawData === "string") {
+    return rawData;
+  }
+  if (Buffer.isBuffer(rawData)) {
+    return rawData.toString("utf8");
+  }
+  if (Array.isArray(rawData)) {
+    return Buffer.concat(rawData).toString("utf8");
+  }
+  return Buffer.from(rawData as ArrayBuffer).toString("utf8");
+}
 export const MAX_EVIDENCE_CHUNK_BYTES = 786_432;
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 export const MIN_HEARTBEAT_INTERVAL_MS = 30_000;
@@ -546,6 +567,16 @@ export class AtomicWorkstationLedger {
   getJob(idempotencyKey: string): LedgerJobEntry | undefined {
     const data = this.load();
     return data.jobs[idempotencyKey];
+  }
+
+  hasTerminalJobByJobId(jobId: string): boolean {
+    const data = this.load();
+    for (const entry of Object.values(data.jobs)) {
+      if (entry.job_id === jobId && TERMINAL_LEDGER_STATES.has(entry.state)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   upsertJob(entry: LedgerJobEntry, activeKeys?: ReadonlySet<string>): void {
@@ -1259,6 +1290,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
         clearTimeout(graceTimer);
       }
     }
+    this.#pendingAborts.clear();
   }
 
   async executeJob(req: BridgeDispatchRequest, callbacks: ExecutorCallbacks): Promise<BridgeCompletionEvent> {
@@ -1323,6 +1355,15 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
   async abortJob(jobId: string, reason: string): Promise<void> {
     const active = this.#activeExecutionsByJobId.get(jobId);
     if (!active) {
+      if (this.#ledger.hasTerminalJobByJobId(jobId)) {
+        return;
+      }
+      if (!this.#pendingAborts.has(jobId) && this.#pendingAborts.size >= MAX_PENDING_ABORTS) {
+        const oldest = this.#pendingAborts.keys().next().value;
+        if (oldest !== undefined) {
+          this.#pendingAborts.delete(oldest);
+        }
+      }
       this.#pendingAborts.set(jobId, reason);
       return;
     }
@@ -2237,7 +2278,7 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
         if (this.#ws !== socket) {
           return;
         }
-        const text = typeof rawData === "string" ? rawData : rawData.toString("utf8");
+        const text = rawDataToUtf8(rawData as string | Buffer | ArrayBuffer | readonly Buffer[]);
         this.#handleIncomingWsMessage(socket, text);
       });
 

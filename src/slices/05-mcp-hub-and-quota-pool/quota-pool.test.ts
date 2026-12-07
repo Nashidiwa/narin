@@ -866,6 +866,15 @@ describe("05/quota-pool rotation, opaque backoff, and LIMIT 1 wakeup", () => {
       status: AccountStatus.READY,
       updated_at: clock.nowMs()
     });
+    repos.executions.create({
+      exec_id: "exec-rot-1",
+      task_id: "task-healthy-sleep",
+      idempotency_key: "key-rot-1",
+      execution_kind: ExecutionKind.REMOTE_ANTIGRAVITY,
+      status: ExecutionStatus.RUNNING,
+      account_id: "acct-1",
+      started_at: clock.nowMs()
+    });
     const rotRes = service.recordQuotaExhaustion({
       accountId: "acct-1",
       execId: "exec-rot-1",
@@ -878,5 +887,37 @@ describe("05/quota-pool rotation, opaque backoff, and LIMIT 1 wakeup", () => {
     assert.equal(repos.tasks.getById("task-healthy-sleep")?.status_reason, "QUOTA_ROTATE_NEXT_ACCOUNT");
     assert.equal(service.wakeSingleSleepingTask(), null);
     assert.equal(repos.tasks.getById("task-second-sleep")?.status, TaskStatus.SLEEPING_QUOTA);
+
+    // 4. Replaying recordQuotaExhaustion for already-QUOTA_EXHAUSTED exec-rot-1 must be a strict no-op
+    // and must NOT double-increment opaque errors or clobber a newer RUNNING execution on acct-2.
+    repos.tasks.transitionStatus({
+      task_id: "task-healthy-sleep",
+      status: TaskStatus.RUNNING,
+      updated_at: clock.nowMs()
+    });
+    repos.executions.create({
+      exec_id: "exec-rot-2",
+      task_id: "task-healthy-sleep",
+      idempotency_key: "key-rot-2",
+      execution_kind: "remote_antigravity",
+      status: ExecutionStatus.RUNNING,
+      account_id: "acct-2",
+      started_at: clock.nowMs()
+    });
+    const acct1Before = repos.accounts.getById("acct-1");
+    const taskBefore = repos.tasks.getById("task-healthy-sleep");
+    const replayRes = service.recordQuotaExhaustion({
+      accountId: "acct-1",
+      execId: "exec-rot-1",
+      taskId: "task-healthy-sleep",
+      retryAfterMs: null,
+      opaqueError: true,
+      errorCode: "RATE_LIMIT"
+    });
+    assert.equal(replayRes.taskDisposition, "unchanged");
+    assert.equal(repos.accounts.getById("acct-1")?.consecutive_opaque_errors, acct1Before?.consecutive_opaque_errors);
+    assert.equal(repos.tasks.getById("task-healthy-sleep")?.status, TaskStatus.RUNNING);
+    assert.equal(repos.tasks.getById("task-healthy-sleep")?.quota_retry_count, taskBefore?.quota_retry_count);
+    assert.equal(repos.executions.getById("exec-rot-2")?.status, ExecutionStatus.RUNNING);
   });
 });

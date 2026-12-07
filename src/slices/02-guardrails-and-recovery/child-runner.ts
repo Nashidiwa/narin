@@ -616,7 +616,13 @@ export function createLocalChildRunner(options: LocalChildRunnerOptions): LocalC
             signalChildProcess("SIGTERM");
 
             killTimer = setTimeout(() => {
-              if (child.exitCode === null && child.signalCode === null) {
+              if (useProcessGroup && typeof child.pid === "number" && child.pid > 0) {
+                try {
+                  process.kill(-child.pid, "SIGKILL");
+                } catch {
+                  // Process group already gone.
+                }
+              } else if (child.exitCode === null && child.signalCode === null) {
                 signalChildProcess("SIGKILL");
               }
               child.stdout?.destroy();

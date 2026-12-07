@@ -536,6 +536,15 @@ describe("07-optional-packs-setup-ui setup-wizard", () => {
       const injInstallSh = fs.readFileSync(path.join(injOutcome.paths.deployOut, "install-systemd.sh"), "utf8");
       assert.ok(injInstallSh.includes("o'\\''reilly $(touch pwn)"));
       assert.equal(injInstallSh.includes('"$(touch'), false);
+
+      const injNarinService = fs.readFileSync(path.join(injOutcome.paths.deployOut, "narin.service"), "utf8");
+      const injOpsService = fs.readFileSync(path.join(injOutcome.paths.deployOut, "narin-ops.service"), "utf8");
+      const injTmpfiles = fs.readFileSync(path.join(injOutcome.paths.deployOut, "narin.tmpfiles.conf"), "utf8");
+      assert.match(injNarinService, /Environment="NARIN_CONFIG=.*o'reilly \$\(touch pwn\)/);
+      assert.match(injNarinService, /EnvironmentFile=".*o'reilly \$\(touch pwn\)/);
+      assert.match(injNarinService, /ExecStartPre=\+\/usr\/bin\/install -m 0400 -o narin -g narin ".*o'reilly \$\(touch pwn\)/);
+      assert.match(injOpsService, /LoadCredential="ops_ipc_token:.*o'reilly \$\(touch pwn\)/);
+      assert.ok(injTmpfiles.includes("o'reilly\\x20$(touch\\x20pwn)"));
     }
 
     await assert.rejects(

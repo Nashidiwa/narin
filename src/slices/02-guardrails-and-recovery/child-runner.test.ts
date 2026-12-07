@@ -716,4 +716,42 @@ describe("02/child-runner", () => {
     assert.equal(res.truncated, true);
     assert.ok(elapsedMs < 2_500, `expected truncated child exit well under 4000ms killGraceMs, took ${elapsedMs}ms`);
   });
+
+  it("escalates SIGKILL to the POSIX process group even when the leader exits immediately on SIGTERM", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const dir = makeTempDir();
+    const clock = new TestClock(1_700_000_000_000);
+    const evidenceStore = createEvidenceStore({ evidenceDir: dir, clock });
+    const slotLock = createExecutionSlotLock();
+    const runner = createLocalChildRunner({
+      allowlist: [{ command: process.execPath, argPatterns: ["^-e$", ".*"], maxArgs: 2 }],
+      evidenceStore,
+      slotLock,
+      clock,
+      timeoutMs: 120,
+      killGraceMs: 60,
+      logger: createSilentLogger()
+    });
+
+    const grandchildPidFile = path.join(dir, "grandchild.pid");
+    const script =
+      `const fs=require('node:fs');const {spawn}=require('node:child_process');` +
+      `const g=spawn(process.execPath,['-e','process.on("SIGTERM",()=>{});setInterval(()=>{},1000)'],{stdio:['ignore','inherit','inherit']});` +
+      `fs.writeFileSync(${JSON.stringify(grandchildPidFile)},String(g.pid));` +
+      `process.on('SIGTERM',()=>process.exit(0));setInterval(()=>{},1000);`;
+
+    const res = await runner.run({
+      execId: "exec-pgid-kill",
+      command: process.execPath,
+      args: ["-e", script]
+    });
+
+    assert.equal(res.timedOut, true);
+    assert.equal(slotLock.isLocked(), false);
+    const gcPid = Number(fs.readFileSync(grandchildPidFile, "utf8").trim());
+    assert.ok(Number.isInteger(gcPid) && gcPid > 0);
+    assert.throws(() => process.kill(gcPid, 0));
+  });
 });

@@ -443,6 +443,8 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     }
   };
   const pendingAbortQueue: QueuedAbort[] = [];
+  const MAX_PENDING_ABORTS = 256;
+  const preHelloTimersBySocket = new Map<WebSocket, BridgeTimerHandle>();
   const reconcileTimersByTaskId = new Map<string, BridgeTimerHandle>();
 
   const execStartedListeners = createListenerRegistry<[BridgeExecStartedEvent]>(logger);
@@ -856,7 +858,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     outboxDispatcher.recordAck({
       idempotencyKey: frame.idempotency_key,
       remoteRef: workerSession.workerId,
-      nowMs: frame.received_at_ms,
+      nowMs: clock.nowMs(),
       completeExecution: false,
       completeTask: false
     });
@@ -1049,9 +1051,10 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     }
 
     const safeCommand = result.command.trim().length > 0 ? result.command : "agy-remote";
-    const finishedIso = new Date(result.finished_at_ms).toISOString();
+    const vpsNowMs = clock.nowMs();
+    const vpsNowIso = clock.nowIsoUtc();
     const writer = evidenceStore.openWriter(result.exec_id, safeCommand, {
-      startedIsoUtc: finishedIso
+      startedIsoUtc: vpsNowIso
     });
     if (result.evidence_chunk_utf8.length > 0) {
       writer.write(result.evidence_chunk_utf8);
@@ -1059,7 +1062,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     if (result.summary.length > 0 || result.diff_stat.length > 0 || result.evidence_truncated) {
       writer.write(buildEvidenceMetadataFooter(result));
     }
-    writer.finalize(result.exit_code, finishedIso);
+    writer.finalize(result.exit_code, vpsNowIso);
 
     let verifiedHeader: VerifiedEvidenceHeader | null = null;
     let evidenceVerifyError: string | null = null;
@@ -1107,14 +1110,14 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
                  AND effect_kind = 'antigravity_dispatch'
                  AND status IN ('PENDING', 'DISPATCHING')`
             )
-            .run(result.finished_at_ms, result.finished_at_ms, result.exec_id);
+            .run(vpsNowMs, vpsNowMs, result.exec_id);
         }
 
         repos.executions.complete(
           {
             exec_id: result.exec_id,
             status: effectiveExecStatus,
-            finished_at: result.finished_at_ms,
+            finished_at: vpsNowMs,
             evidence_path: writer.filePath,
             exit_code: result.exit_code,
             remote_job_id: result.job_id,
@@ -1159,8 +1162,8 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
                   status: TaskStatus.COMPLETED,
                   reconcile_deadline_ms: null,
                   status_reason: wasReconciling ? "RECONCILED_JOB_SUCCEEDED" : "REMOTE_JOB_SUCCEEDED",
-                  completed_at: result.finished_at_ms,
-                  updated_at: result.finished_at_ms
+                  completed_at: vpsNowMs,
+                  updated_at: vpsNowMs
                 },
                 wtx
               );
@@ -1171,7 +1174,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
                   status: TaskStatus.RUNNING,
                   reconcile_deadline_ms: null,
                   status_reason: "RECONCILED_RUNNING",
-                  updated_at: result.finished_at_ms
+                  updated_at: vpsNowMs
                 },
                 wtx
               );
@@ -1188,8 +1191,8 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
                     : wasReconciling
                       ? "RECONCILED_JOB_FAILED"
                       : "REMOTE_JOB_FAILED",
-                completed_at: result.finished_at_ms,
-                updated_at: result.finished_at_ms
+                completed_at: vpsNowMs,
+                updated_at: vpsNowMs
               },
               wtx
             );
@@ -1198,8 +1201,8 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       }
 
       if (evidenceGatePassed) {
-        resetAccountOpaqueErrors(wtx, result.account_id, result.finished_at_ms);
-        clearQuotaSleepAlertIfEmpty(wtx, result.finished_at_ms);
+        resetAccountOpaqueErrors(wtx, result.account_id, vpsNowMs);
+        clearQuotaSleepAlertIfEmpty(wtx, vpsNowMs);
       }
     });
 
@@ -1340,7 +1343,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
         {
           exec_id: frame.exec_id,
           status: ExecutionStatus.FAILED,
-          finished_at: frame.occurred_at_ms,
+          finished_at: nowMs,
           error_code: "PAUSED_SLEEP",
           error_summary: `Workstation sleep jump detected (${frame.detected_jump_ms} ms, ${frame.action_taken})`
         },
@@ -1859,17 +1862,20 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     let workerSession: ActiveWorkerSession | null = null;
     let helloTimer: BridgeTimerHandle | null = timers.setTimeout(() => {
       helloTimer = null;
+      preHelloTimersBySocket.delete(ws);
       untrackPreHelloSocket(token.id, ws);
       if (workerSession === null) {
         safeCloseSocket(ws, BRIDGE_CLOSE_HELLO_TIMEOUT, "WORKER_HELLO_TIMEOUT");
       }
     }, helloTimeoutMs);
+    preHelloTimersBySocket.set(ws, helloTimer);
 
     const clearHelloTimer = (): void => {
       if (helloTimer !== null) {
         timers.clearTimeout(helloTimer);
         helloTimer = null;
       }
+      preHelloTimersBySocket.delete(ws);
       untrackPreHelloSocket(token.id, ws);
     };
 
@@ -2175,27 +2181,41 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       if (!parsed.success || parsed.data.type !== "ABORT_JOB") {
         throw new ValidationError(`Invalid ABORT_JOB frame: ${parsed.success ? "" : parsed.error.message}`);
       }
+      const abortData = parsed.data;
 
       const tracked = trackedExecutionsByExecId.get(execId);
       const targetWorkerId = tracked?.workerId ?? repos.executions.getById(execId)?.worker_id ?? null;
 
       if (targetWorkerId !== null) {
         const worker = activeWorkers.get(targetWorkerId);
-        if (worker && sendFrame(worker.socket, parsed.data)) {
+        if (worker && sendFrame(worker.socket, abortData)) {
           return;
         }
       } else {
         const firstOpen = [...activeWorkers.values()].find(
           (entry) => entry.socket.readyState === WebSocket.OPEN
         );
-        if (firstOpen && sendFrame(firstOpen.socket, parsed.data)) {
+        if (firstOpen && sendFrame(firstOpen.socket, abortData)) {
           return;
         }
       }
 
+      const existingIdx = pendingAbortQueue.findIndex(
+        (q) => q.frame.job_id === abortData.job_id && q.frame.exec_id === abortData.exec_id
+      );
+      if (existingIdx !== -1) {
+        pendingAbortQueue[existingIdx] = {
+          targetWorkerId,
+          frame: abortData
+        };
+        return;
+      }
+      if (pendingAbortQueue.length >= MAX_PENDING_ABORTS) {
+        pendingAbortQueue.shift();
+      }
       pendingAbortQueue.push({
         targetWorkerId,
-        frame: parsed.data
+        frame: abortData
       });
     },
 
@@ -2319,6 +2339,12 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       trackedExecutionsByExecId.clear();
       trackedExecutionsByKey.clear();
 
+      for (const timerHandle of preHelloTimersBySocket.values()) {
+        timers.clearTimeout(timerHandle);
+      }
+      preHelloTimersBySocket.clear();
+      pendingAbortQueue.length = 0;
+
       for (const workerSession of [...activeWorkers.values()]) {
         if (workerSession.pingIntervalHandle !== null) {
           timers.clearInterval(workerSession.pingIntervalHandle);
@@ -2344,7 +2370,18 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       workerOfflineListeners.clear();
 
       await new Promise<void>((resolve) => {
+        const forceTimer = globalThis.setTimeout(() => {
+          for (const ws of wss.clients) {
+            try {
+              ws.terminate();
+            } catch {
+              // Ignore terminate failures during shutdown.
+            }
+          }
+        }, 250);
+        forceTimer.unref?.();
         wss.close(() => {
+          globalThis.clearTimeout(forceTimer);
           resolve();
         });
       });

@@ -2347,4 +2347,88 @@ describe("04/turn-runner & barrel integration", () => {
     session.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it("returns ABORTED_EXTERNALLY instead of VETO_BLOCKING when task is cancelled during auditor evaluation", async () => {
+    const env = setupTestEnv();
+    const { dir, clock, session, evidenceStore } = env;
+    const repos = createStorageRepositories(session);
+
+    repos.tasks.create({
+      task_id: "task-veto-cancel-race",
+      project_id: "proj-1",
+      agent_id: "agent-heavy",
+      task_kind: TaskKind.AUDIT_RECOVERY,
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-veto-cancel-race",
+      status: TaskStatus.QUEUED,
+      payload_json: JSON.stringify({ prompt: "do work" }),
+      now_ms: clock.nowMs()
+    });
+
+    const budgetBreaker = createBudgetBreaker({
+      session,
+      clock,
+      tierHourlyLimits: { fast: 10_000, medium: 20_000, heavy: 40_000 },
+      globalHourlyLimit: 50_000
+    });
+    const llmClient = createLlmClient({
+      budgetBreaker,
+      clock,
+      transport: {
+        async completeTurn() {
+          return {
+            raw_text: "Done",
+            parsed_json: null,
+            tool_calls: [],
+            input_tokens: 15,
+            output_tokens: 10,
+            finish_reason: "stop"
+          };
+        }
+      }
+    });
+
+    const runner = createTurnRunner({
+      session,
+      llmClient,
+      toolRegistry: createToolRegistry(),
+      evidenceStore,
+      clock
+    });
+
+    const res = await runner.runTurn({
+      taskId: "task-veto-cancel-race",
+      auditorEvaluate: async () => {
+        const cancelMs = clock.nowMs() + 50;
+        session.withWriteTx((wtx) => {
+          wtx
+            .prepare(
+              `UPDATE tasks
+               SET status = 'FAILED', status_reason = 'CANCELLED_BY_OPERATOR', completed_at = ?, updated_at = ?
+               WHERE task_id = ?`
+            )
+            .run(cancelMs, cancelMs, "task-veto-cancel-race");
+          wtx
+            .prepare(
+              `UPDATE executions
+               SET status = 'FAILED', error_code = 'CANCELLED_BY_OPERATOR', finished_at = ?
+               WHERE task_id = ? AND status = 'RUNNING'`
+            )
+            .run(cancelMs, "task-veto-cancel-race");
+        });
+        return {
+          severity: "VETO_BLOCKING",
+          reason: "Simulated late auditor veto",
+          conflict_detected: false
+        };
+      }
+    });
+    assert.equal(res.status, TaskStatus.FAILED);
+    assert.equal(res.vetoed, false);
+    assert.equal(res.reason, "ABORTED_EXTERNALLY");
+    assert.equal(repos.tasks.getById("task-veto-cancel-race")?.status, TaskStatus.FAILED);
+
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });

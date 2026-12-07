@@ -531,4 +531,75 @@ describe("02/loop-breaker hierarchical rate-limiting & anti-self-DoS", () => {
     );
     assert.equal(repos.tasks.getById("task-completed")?.status, TaskStatus.COMPLETED);
   });
+
+  it("clamps future window_start_ms on backward clock skew so lockouts expire within durationMs", () => {
+    const clock = new TestClock(1_700_000_600_000);
+    const { dir, session } = setupDb(clock);
+    tempDirs.push(dir);
+    sessions.push(session);
+
+    const repos = createStorageRepositories(session);
+    repos.projects.create({ project_id: "proj-1", name: "proj-1", now_ms: clock.nowMs() });
+    const breaker = createLoopBreaker({
+      session,
+      clock,
+      limits: { taskMax: 5, fpMax: 10, globalMax: 2 }
+    });
+
+    assert.equal(
+      breaker.checkAndRecord({
+        taskId: null,
+        projectId: "proj-1",
+        sourceChannel: SourceChannel.HTTP,
+        dedupFingerprint: "fp-1"
+      }).allowed,
+      true
+    );
+    assert.equal(
+      breaker.checkAndRecord({
+        taskId: null,
+        projectId: "proj-1",
+        sourceChannel: SourceChannel.HTTP,
+        dedupFingerprint: "fp-2"
+      }).allowed,
+      true
+    );
+    assert.deepEqual(
+      breaker.checkAndRecord({
+        taskId: null,
+        projectId: "proj-1",
+        sourceChannel: SourceChannel.HTTP,
+        dedupFingerprint: "fp-3"
+      }),
+      { allowed: false, trippedScope: "global" }
+    );
+
+    // Step clock backward by 10 minutes: remains blocked immediately (no bypass), then expires after 60s.
+    const skewedClock = new TestClock(1_700_000_000_000);
+    const skewedBreaker = createLoopBreaker({
+      session,
+      clock: skewedClock,
+      limits: { taskMax: 5, fpMax: 10, globalMax: 2 }
+    });
+    assert.deepEqual(
+      skewedBreaker.checkAndRecord({
+        taskId: null,
+        projectId: "proj-1",
+        sourceChannel: SourceChannel.HTTP,
+        dedupFingerprint: "fp-4"
+      }),
+      { allowed: false, trippedScope: "global" }
+    );
+
+    skewedClock.advanceBy(60_000);
+    assert.deepEqual(
+      skewedBreaker.checkAndRecord({
+        taskId: null,
+        projectId: "proj-1",
+        sourceChannel: SourceChannel.HTTP,
+        dedupFingerprint: "fp-5"
+      }),
+      { allowed: true, trippedScope: null }
+    );
+  });
 });

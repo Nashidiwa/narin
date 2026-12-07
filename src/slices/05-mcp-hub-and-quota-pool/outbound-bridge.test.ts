@@ -1957,4 +1957,93 @@ describe("05/outbound-bridge WorkerBridgePort over /bridge/ws", () => {
 
     await w2.close();
   });
+
+  it("enforces VPS clock authority on DELIVERED/JOB_RESULT (year-10000 proof), clears pre-hello timers in close(), and caps/dedupes pendingAbortQueue", async () => {
+    const h = await setupHarness();
+    const staged = stageRemoteDispatch(h, {
+      taskId: "task-vps-clock",
+      execId: "exec-vps-clock",
+      jobId: "job-vps-clock"
+    });
+    const w = await authenticateWorker(h.wsUrl, "Bearer valid-worker-token", "worker-1", 1, h.clock);
+
+    h.clock.advanceBy(1_000);
+    const deliverPromise = h.bridge.dispatchJob({
+      job_id: "job-vps-clock",
+      exec_id: "exec-vps-clock",
+      task_id: "task-vps-clock",
+      project_id: "proj-1",
+      idempotency_key: staged.idempotencyKey,
+      account_id: "acct-1",
+      prompt: "run",
+      repo_ref: "main",
+      permissions_allow: [],
+      timeout_ms: 60_000,
+      stream_idle_timeout_ms: 30_000
+    });
+
+    const dispatchedFrame = await w.nextFrame();
+    assert.equal(dispatchedFrame.type, "JOB_DISPATCH");
+
+    // Skewed received_at_ms=0 must NOT pollute external_ack_at
+    const deliveredVpsMs = h.clock.nowMs();
+    w.sendJson({
+      type: "DELIVERED",
+      idempotency_key: staged.idempotencyKey,
+      job_id: "job-vps-clock",
+      exec_id: "exec-vps-clock",
+      received_at_ms: 0
+    });
+    await deliverPromise;
+    const outboxRow = h.session.withReadTx((tx) =>
+      tx.prepare("SELECT external_ack_at FROM outbox_effects WHERE outbox_id = ?").get(staged.outboxId)
+    ) as { external_ack_at: number };
+    assert.equal(outboxRow.external_ack_at, deliveredVpsMs);
+
+    // Year-10000 finished_at_ms must NOT break Evidence Gate or pollute SQLite finished_at/completed_at
+    h.clock.advanceBy(2_000);
+    const completionVpsMs = h.clock.nowMs();
+    w.sendJson({
+      type: "JOB_RESULT",
+      job_id: "job-vps-clock",
+      exec_id: "exec-vps-clock",
+      idempotency_key: staged.idempotencyKey,
+      account_id: "acct-1",
+      status: "SUCCEEDED",
+      exit_code: 0,
+      command: "agy -p",
+      summary: "done",
+      diff_stat: "",
+      evidence_chunk_utf8: "ok output",
+      evidence_truncated: false,
+      finished_at_ms: 253_402_300_800_000
+    });
+    await flushMicrotasks();
+
+    const execRow = h.repos.executions.getById("exec-vps-clock");
+    const taskRow = h.repos.tasks.getById("task-vps-clock");
+    assert.equal(execRow?.status, ExecutionStatus.COMPLETED);
+    assert.equal(execRow?.finished_at, completionVpsMs);
+    assert.equal(taskRow?.status, TaskStatus.COMPLETED);
+    assert.equal(taskRow?.completed_at, completionVpsMs);
+    await w.close();
+
+    // Offline ABORT_JOB deduplication & 256-entry FIFO cap
+    for (let i = 0; i < 270; i++) {
+      await h.bridge.abortJob(`job-cap-${i}`, `exec-cap-${i}`, "CANCELLED");
+    }
+    assert.equal(h.bridge.getPendingAbortCount(), 256);
+    await h.bridge.abortJob("job-cap-269", "exec-cap-269", "UPDATED_REASON");
+    assert.equal(h.bridge.getPendingAbortCount(), 256);
+
+    // Pre-hello socket leaves helloTimer which close() must clear cleanly
+    const preHello = await connectWsClient(h.wsUrl, { Authorization: "Bearer valid-worker-token" });
+    clients.push(preHello);
+    await flushMicrotasks();
+    assert.ok(h.timers.activeCount() >= 1);
+
+    await h.bridge.close();
+    assert.equal(h.timers.activeCount(), 0);
+    assert.equal(h.bridge.getPendingAbortCount(), 0);
+  });
 });

@@ -201,9 +201,10 @@ export function checkAndRecordLoopBreaker(
       const existing = selectStmt.get(w.key) as
         | { readonly window_start_ms: number; readonly wake_count: number }
         | undefined;
-      const expired = existing === undefined || nowMs - existing.window_start_ms >= w.durationMs;
+      const effectiveStart = existing !== undefined ? Math.min(existing.window_start_ms, nowMs) : nowMs;
+      const expired = existing === undefined || nowMs - effectiveStart >= w.durationMs;
       const nextCount = expired ? 1 : existing.wake_count + 1;
-      const windowStart = expired ? nowMs : existing.window_start_ms;
+      const windowStart = expired ? nowMs : effectiveStart;
       const exemptP0 =
         w.scope === "global" && input.priority === 0 && P0_GLOBAL_EXEMPT_CHANNELS.has(input.sourceChannel);
       return {

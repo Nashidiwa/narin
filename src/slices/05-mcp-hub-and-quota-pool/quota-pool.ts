@@ -151,8 +151,24 @@ export function recordQuotaExhaustion(
 
   return withWrite(target, (tx): RecordQuotaExhaustionResult => {
     const acctRow = tx
-      .prepare("SELECT consecutive_opaque_errors FROM accounts WHERE account_id = ?")
+      .prepare("SELECT cooldown_until, consecutive_opaque_errors FROM accounts WHERE account_id = ?")
       .get(input.accountId);
+
+    const existingExec = tx
+      .prepare("SELECT status FROM executions WHERE exec_id = ?")
+      .get(input.execId) as { readonly status?: unknown } | undefined;
+
+    if (existingExec?.status === "QUOTA_EXHAUSTED") {
+      const existingCooldownUntil = acctRow !== undefined ? Number(acctRow["cooldown_until"] ?? 0) : 0;
+      return {
+        cooldownUntil: existingCooldownUntil,
+        taskEnteredSleep: false,
+        emitCoalescedInfo: false,
+        taskQuarantined: false,
+        taskDisposition: "unchanged"
+      };
+    }
+
     const prevOpaque = acctRow !== undefined ? Number(acctRow["consecutive_opaque_errors"] ?? 0) : 0;
 
     let effectiveRetryMs = input.retryAfterMs !== null ? Math.min(input.retryAfterMs, MAX_RETRY_AFTER_MS) : null;

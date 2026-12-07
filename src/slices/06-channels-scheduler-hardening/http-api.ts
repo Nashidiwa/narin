@@ -1398,6 +1398,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
       }
 
       if (!listening) {
+        boundPort = 0;
         for (const socket of [...activeSockets]) {
           if (!socket.destroyed) {
             socket.destroy();
@@ -1408,6 +1409,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
       }
 
       listening = false;
+      boundPort = 0;
       await new Promise<void>((resolve) => {
         server.close(() => {
           resolve();

@@ -1449,14 +1449,18 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
     });
     assert.equal(pemPack.tools().some((t) => t.name === "github_merge_pr"), true);
 
-    // 2. mergeOwnedPr rejects cross-repo fork PR and forbidden workflow path PR before mergePullRequest
+    // 2. mergeOwnedPr rejects cross-repo fork PR, forbidden paths, renames, symlinks, pagination, and passes expectedHeadOid
     let mergeMutationCalled = false;
-    let gqlScenario: "cross_repo" | "forbidden_path" | "clean" = "cross_repo";
+    let lastExpectedHeadOid: string | undefined;
+    let gqlScenario: "cross_repo" | "forbidden_path" | "rename_forbidden" | "symlink_patch" | "paginated_rest" | "clean" =
+      "cross_repo";
+    const expectedHeadSha = "a".repeat(40);
     const mergeTransport = createMockGitHubTransport((req) => {
       if (req.path === "/graphql") {
-        const body = JSON.parse(req.body) as { query: string };
+        const body = JSON.parse(req.body) as { query: string; variables?: { headOid?: string } };
         if (body.query.includes("mutation(")) {
           mergeMutationCalled = true;
+          lastExpectedHeadOid = body.variables?.headOid;
           return {
             status: 200,
             body: JSON.stringify({
@@ -1474,6 +1478,7 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
                 repository: {
                   pullRequest: {
                     id: "PR_1",
+                    headRefOid: expectedHeadSha,
                     isCrossRepository: true,
                     headRepository: { nameWithOwner: "attacker/repo" },
                     baseRepository: { nameWithOwner: "org/repo" },
@@ -1492,6 +1497,7 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
                 repository: {
                   pullRequest: {
                     id: "PR_2",
+                    headRefOid: expectedHeadSha,
                     isCrossRepository: false,
                     headRepository: { nameWithOwner: "org/repo" },
                     baseRepository: { nameWithOwner: "org/repo" },
@@ -1509,14 +1515,55 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
               repository: {
                 pullRequest: {
                   id: "PR_3",
+                  headRefOid: expectedHeadSha,
                   isCrossRepository: false,
                   headRepository: { nameWithOwner: "org/repo" },
                   baseRepository: { nameWithOwner: "org/repo" },
-                  files: { pageInfo: { hasNextPage: false }, nodes: [{ path: "src/index.ts" }] }
+                  files: {
+                    pageInfo: { hasNextPage: false },
+                    nodes: [{ path: gqlScenario === "rename_forbidden" ? "docs/old.txt" : "src/index.ts" }]
+                  }
                 }
               }
             }
           })
+        };
+      }
+      if (req.path.startsWith("/repos/org/repo/pulls/") && req.path.includes("/files")) {
+        if (gqlScenario === "paginated_rest") {
+          return {
+            status: 200,
+            headers: { link: '<https://api.github.com/repos/org/repo/pulls/3/files?page=2>; rel="next"' },
+            body: JSON.stringify([{ filename: "src/index.ts", status: "modified" }])
+          };
+        }
+        if (gqlScenario === "rename_forbidden") {
+          return {
+            status: 200,
+            body: JSON.stringify([
+              {
+                filename: "docs/old.txt",
+                status: "renamed",
+                previous_filename: ".github/workflows/ci.yml"
+              }
+            ])
+          };
+        }
+        if (gqlScenario === "symlink_patch") {
+          return {
+            status: 200,
+            body: JSON.stringify([
+              {
+                filename: "src/index.ts",
+                status: "added",
+                patch: "new file mode 120000\n@@ -0,0 +1 @@\n+/etc/passwd"
+              }
+            ])
+          };
+        }
+        return {
+          status: 200,
+          body: JSON.stringify([{ filename: "src/index.ts", status: "modified", patch: "@@ -1 +1 @@\n+export const x = 1;" }])
         };
       }
       throw new Error(`Unexpected request: ${req.method} ${req.path}`);
@@ -1536,12 +1583,39 @@ describe("07/github-pack GitHub App, R2-9 bot_account, and taint gates", () => {
       () => mergePort.mergeOwnedPr({ owner: "org", repo: "repo", prNumber: 2, mergeMethod: "squash" }),
       (err: unknown) => err instanceof SecurityError && err.code === "FORBIDDEN_PR_PATH"
     );
+    gqlScenario = "rename_forbidden";
+    await assert.rejects(
+      () => mergePort.mergeOwnedPr({ owner: "org", repo: "repo", prNumber: 3, mergeMethod: "squash" }),
+      (err: unknown) => err instanceof SecurityError && err.code === "FORBIDDEN_PR_PATH"
+    );
+    gqlScenario = "symlink_patch";
+    await assert.rejects(
+      () => mergePort.mergeOwnedPr({ owner: "org", repo: "repo", prNumber: 3, mergeMethod: "squash" }),
+      (err: unknown) => err instanceof SecurityError && err.code === "SYMLINK_DIFF_FORBIDDEN"
+    );
+    gqlScenario = "paginated_rest";
+    await assert.rejects(
+      () => mergePort.mergeOwnedPr({ owner: "org", repo: "repo", prNumber: 3, mergeMethod: "squash" }),
+      (err: unknown) => err instanceof SecurityError && err.code === "PR_FILE_LIST_TRUNCATED"
+    );
     assert.equal(mergeMutationCalled, false);
 
     gqlScenario = "clean";
     const mergedClean = await mergePort.mergeOwnedPr({ owner: "org", repo: "repo", prNumber: 3, mergeMethod: "squash" });
     assert.equal(mergedClean.merged, true);
     assert.equal(mergeMutationCalled, true);
+    assert.equal(lastExpectedHeadOid, expectedHeadSha);
+
+    // .git/ directory paths are rejected in external PR diffs
+    assert.throws(
+      () =>
+        scanExternalPrDiff({
+          title: "Git hook",
+          body: "Adds hook",
+          unifiedDiff: "diff --git a/subdir/.git/config b/subdir/.git/config\n--- /dev/null\n+++ b/subdir/.git/config\n@@ -0,0 +1 @@\n+[core]\n"
+        }),
+      SecurityError
+    );
 
     // 3. resolveReadAuthToken does not swallow SecurityError (DENIED_GITHUB_SCOPE_GRANTED)
     const deniedScopeTransport = createMockGitHubTransport(() => ({

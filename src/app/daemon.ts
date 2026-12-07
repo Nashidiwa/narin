@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import yaml from "yaml";
@@ -556,43 +557,80 @@ function createSocketHttpHealthProbe(listenSocketPath: string, getPort: () => nu
     });
 }
 
-function createInProcessHealthProbe(
+export function createTcpHttpHealthProbe(
   config: NarinConfig,
   getPort: () => number,
-  session: DbSession
+  requestImpl?: (options: http.RequestOptions, cb: (res: http.IncomingMessage) => void) => http.ClientRequest
 ): () => Promise<HttpHealthCheckResult> {
-  return async () => {
-    const host = config.http.host === "0.0.0.0" ? "127.0.0.1" : config.http.host === "::" ? "::1" : config.http.host;
-    const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-    const scheme = config.http.tls.enabled ? "https" : "http";
-    const port = getPort();
-    const url = `${scheme}://${formattedHost}:${port}/health`;
-    if (port <= 0) {
-      return {
-        ok: false,
-        statusCode: null,
-        url,
-        error: "HTTP server port is not bound"
-      };
-    }
-    try {
-      session.withReadTx((tx) => {
-        tx.prepare("SELECT 1").get();
+  return () =>
+    new Promise<HttpHealthCheckResult>((resolve) => {
+      const host = config.http.host === "0.0.0.0" ? "127.0.0.1" : config.http.host === "::" ? "::1" : config.http.host;
+      const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+      const scheme = config.http.tls.enabled ? "https" : "http";
+      const port = getPort();
+      const url = `${scheme}://${formattedHost}:${port}/health`;
+      if (port <= 0) {
+        resolve({
+          ok: false,
+          statusCode: null,
+          url,
+          error: "HTTP server port is not bound"
+        });
+        return;
+      }
+
+      const requestFn = requestImpl ?? (config.http.tls.enabled ? https.request : http.request);
+      let ca: Buffer | undefined;
+      if (config.http.tls.enabled && config.http.tls.caPath) {
+        try {
+          ca = fs.readFileSync(config.http.tls.caPath);
+        } catch (err) {
+          resolve({
+            ok: false,
+            statusCode: null,
+            url,
+            error: `Failed to load TLS CA for health probe: ${err instanceof Error ? err.message : String(err)}`
+          });
+          return;
+        }
+      }
+
+      const req = requestFn(
+        {
+          host,
+          port,
+          method: "GET",
+          path: "/health",
+          timeout: 5_000,
+          headers: {
+            Host: `${formattedHost}:${port}`
+          },
+          ...(ca !== undefined ? { ca } : {})
+        },
+        (res) => {
+          res.resume();
+          const code = res.statusCode ?? null;
+          resolve({
+            ok: code !== null && code >= 200 && code < 300,
+            statusCode: code,
+            url
+          });
+        }
+      );
+
+      req.on("timeout", () => {
+        req.destroy(new Error("TCP HTTP health probe timed out"));
       });
-      return {
-        ok: true,
-        statusCode: 200,
-        url
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        statusCode: 503,
-        url,
-        error: err instanceof Error ? err.message : String(err)
-      };
-    }
-  };
+      req.on("error", (err) => {
+        resolve({
+          ok: false,
+          statusCode: null,
+          url,
+          error: err.message
+        });
+      });
+      req.end();
+    });
 }
 
 function resolveDefaultActiveAgentId(configSync: ConfigSyncService): string | undefined {
@@ -1341,7 +1379,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       options.httpHealthProbe ??
       (options.listenSocketPath
         ? createSocketHttpHealthProbe(options.listenSocketPath, () => httpApi.getPort())
-        : createInProcessHealthProbe(config, () => httpApi.getPort(), session));
+        : createTcpHttpHealthProbe(config, () => httpApi.getPort()));
 
     const cronScheduler = createCronScheduler({
       session,
@@ -1720,96 +1758,117 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
 
     // Wire inbound commands from DiscordAdapter and HttpApiServer -> HybridRouter + TurnRunner
     const inFlightCommands = new Set<Promise<unknown>>();
+    const executeDeterministicSlashCommand = async (
+      commandName: string,
+      commandArgs: readonly string[],
+      projectId: string,
+      cmd: InboundChannelCommand,
+      nowMs: number
+    ): Promise<string> => {
+      const activeRemoteExecs =
+        commandName === "cancel" && commandArgs[0]
+          ? (session.withReadTx((tx) =>
+              tx
+                .prepare(
+                  `SELECT e.exec_id,
+                          e.remote_job_id,
+                          (SELECT oe.payload_json FROM outbox_effects oe
+                           WHERE oe.exec_id = e.exec_id AND oe.effect_kind = 'antigravity_dispatch'
+                           ORDER BY oe.created_at DESC LIMIT 1) AS payload_json
+                   FROM executions e
+                   WHERE e.task_id = ?
+                     AND e.execution_kind = 'remote_antigravity'
+                     AND e.status IN ('RUNNING', 'RECONCILING')`
+                )
+                .all(commandArgs[0]!)
+            ) as Array<{
+              readonly exec_id: string;
+              readonly remote_job_id: string | null;
+              readonly payload_json: string | null;
+            }>)
+          : [];
+
+      const rawText = `/${commandName}${commandArgs.length > 0 ? ` ${commandArgs.join(" ")}` : ""}`;
+      const routed = hybridRouter.routeIngress({
+        rawText,
+        projectId,
+        sourceChannel: cmd.channel,
+        senderId: cmd.sender_id,
+        nowMs
+      });
+      if (routed.kind === "deterministic_cmd") {
+        if (commandName === "cancel" && activeRemoteExecs.length > 0) {
+          for (const execRow of activeRemoteExecs) {
+            let jobId =
+              execRow.remote_job_id && execRow.remote_job_id.length > 0 ? execRow.remote_job_id : execRow.exec_id;
+            if ((!execRow.remote_job_id || execRow.remote_job_id.length === 0) && execRow.payload_json) {
+              try {
+                const parsedPayload = z.object({ job_id: z.string().min(1) }).safeParse(JSON.parse(execRow.payload_json));
+                if (parsedPayload.success) {
+                  jobId = parsedPayload.data.job_id;
+                }
+              } catch {
+                // Fallback to exec_id when payload_json has no job_id.
+              }
+            }
+            try {
+              await outboundBridge.abortJob(jobId, execRow.exec_id, "CANCELLED_BY_OPERATOR");
+            } catch (err) {
+              logger.warn("Failed to dispatch remote ABORT_JOB for /cancel", {
+                execId: execRow.exec_id,
+                jobId,
+                error: err instanceof Error ? err.message : String(err)
+              });
+            }
+          }
+        }
+        let approvalOutcomeSuffix = "";
+        if (commandName === "approve" && "targetType" in routed.data && routed.data.targetType === "outbox") {
+          const dispatched = await dispatchPendingApprovedActions(routed.data.targetId);
+          if (dispatched.outcomes.length > 0) {
+            approvalOutcomeSuffix = `\nDispatch outcomes: ${dispatched.outcomes.join("; ")}`;
+          }
+        }
+        if (commandName === "resume" && "taskId" in routed.data && typeof routed.data.taskId === "string") {
+          await drainQueuedTasks(routed.data.taskId);
+        }
+        if (commandName === "approve" || commandName === "cancel") {
+          const targetId =
+            "targetId" in routed.data
+              ? routed.data.targetId
+              : "taskId" in routed.data
+                ? routed.data.taskId
+                : undefined;
+          emitDashboardTelemetry(
+            "task_state",
+            {
+              event: `command_${commandName}`,
+              project_id: projectId,
+              target_id: targetId,
+              channel: cmd.channel
+            },
+            nowMs
+          );
+        }
+        return `${routed.summary}${approvalOutcomeSuffix}`;
+      }
+      return `Command /${commandName} routed with unexpected state "${routed.kind}"`;
+    };
+
     const executeInboundCommand = async (cmd: InboundChannelCommand): Promise<string> => {
       const projectId = cmd.project_id ?? defaultProjectId;
       const nowMs = cmd.received_at_ms || clock.nowMs();
 
       if (cmd.command !== "run" || cmd.args.length === 0) {
-        const activeRemoteExecs =
-          cmd.command === "cancel" && cmd.args[0]
-            ? (session.withReadTx((tx) =>
-                tx
-                  .prepare(
-                    `SELECT e.exec_id,
-                            (SELECT oe.payload_json FROM outbox_effects oe
-                             WHERE oe.exec_id = e.exec_id AND oe.effect_kind = 'antigravity_dispatch'
-                             ORDER BY oe.created_at DESC LIMIT 1) AS payload_json
-                     FROM executions e
-                     WHERE e.task_id = ?
-                       AND e.execution_kind = 'remote_antigravity'
-                       AND e.status IN ('RUNNING', 'RECONCILING')`
-                  )
-                  .all(cmd.args[0]!)
-              ) as Array<{ readonly exec_id: string; readonly payload_json: string | null }>)
-            : [];
-
-        const rawText = `/${cmd.command}${cmd.args.length > 0 ? ` ${cmd.args.join(" ")}` : ""}`;
-        const routed = hybridRouter.routeIngress({
-          rawText,
-          projectId,
-          sourceChannel: cmd.channel,
-          senderId: cmd.sender_id,
-          nowMs
-        });
-        if (routed.kind === "deterministic_cmd") {
-          if (cmd.command === "cancel" && activeRemoteExecs.length > 0) {
-            for (const execRow of activeRemoteExecs) {
-              let jobId = execRow.exec_id;
-              if (execRow.payload_json) {
-                try {
-                  const parsedPayload = z.object({ job_id: z.string().min(1) }).safeParse(JSON.parse(execRow.payload_json));
-                  if (parsedPayload.success) {
-                    jobId = parsedPayload.data.job_id;
-                  }
-                } catch {
-                  // Fallback to exec_id when payload_json has no job_id.
-                }
-              }
-              try {
-                await outboundBridge.abortJob(jobId, execRow.exec_id, "CANCELLED_BY_OPERATOR");
-              } catch (err) {
-                logger.warn("Failed to dispatch remote ABORT_JOB for /cancel", {
-                  execId: execRow.exec_id,
-                  jobId,
-                  error: err instanceof Error ? err.message : String(err)
-                });
-              }
-            }
-          }
-          let approvalOutcomeSuffix = "";
-          if (cmd.command === "approve" && "targetType" in routed.data && routed.data.targetType === "outbox") {
-            const dispatched = await dispatchPendingApprovedActions(routed.data.targetId);
-            if (dispatched.outcomes.length > 0) {
-              approvalOutcomeSuffix = `\nDispatch outcomes: ${dispatched.outcomes.join("; ")}`;
-            }
-          }
-          if (cmd.command === "resume" && "taskId" in routed.data && typeof routed.data.taskId === "string") {
-            await drainQueuedTasks(routed.data.taskId);
-          }
-          if (cmd.command === "approve" || cmd.command === "cancel") {
-            const targetId =
-              "targetId" in routed.data
-                ? routed.data.targetId
-                : "taskId" in routed.data
-                  ? routed.data.taskId
-                  : undefined;
-            emitDashboardTelemetry(
-              "task_state",
-              {
-                event: `command_${cmd.command}`,
-                project_id: projectId,
-                target_id: targetId,
-                channel: cmd.channel
-              },
-              nowMs
-            );
-          }
-          return `${routed.summary}${approvalOutcomeSuffix}`;
-        }
-        return `Command /${cmd.command} routed with unexpected state "${routed.kind}"`;
+        return executeDeterministicSlashCommand(cmd.command, cmd.args, projectId, cmd, nowMs);
       }
 
       const promptText = cmd.args.join(" ");
+      const embeddedSlash = hybridRouter.parseCommand(promptText);
+      if (embeddedSlash !== null) {
+        return executeDeterministicSlashCommand(embeddedSlash.command, embeddedSlash.args, projectId, cmd, nowMs);
+      }
+
       const resolvedAgentId = options.defaultAgentId ?? resolveDefaultActiveAgentId(configSync);
       const routed = hybridRouter.routeIngress({
         rawText: promptText,

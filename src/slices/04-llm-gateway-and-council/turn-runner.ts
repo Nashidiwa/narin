@@ -1719,7 +1719,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
 
           if (councilResult.resolution === "VETO_BLOCKING") {
             const vetoMs = clock.nowMs();
-            applyAuditorVerdict(
+            const verdictApplied = applyAuditorVerdict(
               session,
               preTurn.task.task_id,
               preTurn.execId,
@@ -1727,6 +1727,12 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
               "Council resolution VETO_BLOCKING",
               vetoMs
             );
+            if (!verdictApplied.taskVetoed) {
+              const active = session.withReadTx(readActiveState);
+              if (active.taskStatus !== TaskStatus.VETO_BLOCKING) {
+                return buildAbortedExternallyResult(active.taskStatus, evidenceVerified);
+              }
+            }
             return {
               taskId: preTurn.task.task_id,
               execId: preTurn.execId,
@@ -1801,6 +1807,12 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           });
 
           if (auditorResult.verdict?.severity === "VETO_BLOCKING" || auditorResult.taskVetoed) {
+            if (!auditorResult.taskVetoed) {
+              const active = session.withReadTx(readActiveState);
+              if (active.taskStatus !== TaskStatus.VETO_BLOCKING) {
+                return buildAbortedExternallyResult(active.taskStatus, evidenceVerified);
+              }
+            }
             return {
               taskId: preTurn.task.task_id,
               execId: preTurn.execId,
@@ -1857,7 +1869,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             });
 
             if (councilResult.resolution === "VETO_BLOCKING") {
-              applyAuditorVerdict(
+              const verdictApplied = applyAuditorVerdict(
                 session,
                 preTurn.task.task_id,
                 preTurn.execId,
@@ -1865,6 +1877,12 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
                 "Council resolution VETO_BLOCKING",
                 clock.nowMs()
               );
+              if (!verdictApplied.taskVetoed) {
+                const active = session.withReadTx(readActiveState);
+                if (active.taskStatus !== TaskStatus.VETO_BLOCKING) {
+                  return buildAbortedExternallyResult(active.taskStatus, evidenceVerified);
+                }
+              }
               return {
                 taskId: preTurn.task.task_id,
                 execId: preTurn.execId,

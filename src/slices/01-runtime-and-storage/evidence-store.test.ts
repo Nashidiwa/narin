@@ -248,4 +248,17 @@ describe("01/evidence-store createEvidenceStore", () => {
       (err: unknown) => err instanceof EvidenceError && /line count|framing/i.test(err.message)
     );
   });
+
+  it("trims leading whitespace in command before truncating the 512-byte evidence header", () => {
+    const dir = makeEvidenceDir();
+    const clock = new TestClock(1_700_000_000_000);
+    const store = createEvidenceStore({ evidenceDir: dir, clock });
+    const writer = store.openWriter("exec-leading-ws", `${" ".repeat(450)}echo ok`);
+    writer.write("ok\n");
+    writer.finalize(0);
+
+    const verified = store.verifyEvidenceHeader(writer.filePath);
+    assert.equal(verified.exitCode, 0);
+    assert.equal(verified.command, "echo ok");
+  });
 });

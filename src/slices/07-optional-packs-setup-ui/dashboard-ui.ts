@@ -7,6 +7,7 @@ import {
   SystemClock,
   TaskStatus,
   ValidationError,
+  redactSecrets,
   type Clock,
   type DashboardTelemetryEvent,
   type DashboardUiPort,
@@ -15,6 +16,26 @@ import {
   type NarinConfig
 } from "../../shared/index.ts";
 import { type HealthTelemetry, type WalWatchdog } from "../01-runtime-and-storage/index.ts";
+
+function redactTelemetryValue(value: unknown, depth = 0): unknown {
+  if (depth > 8) {
+    return "[TRUNCATED]";
+  }
+  if (typeof value === "string") {
+    return redactSecrets(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactTelemetryValue(item, depth + 1));
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = redactTelemetryValue(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
 
 export const DASHBOARD_CSP = "default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'";
 export const MAX_ALLOWED_STATIC_BUNDLE_BYTES = 153_600;
@@ -988,9 +1009,10 @@ export function createDashboardUi(options: CreateDashboardUiOptions = {}): Dashb
         return;
       }
       const eventType = ALLOWED_EVENT_TYPES.has(event.type) ? event.type : "heartbeat";
+      const sanitizedPayload = redactTelemetryValue(event.payload);
       const serialized = `event: ${eventType}\ndata: ${JSON.stringify({
         type: eventType,
-        payload: event.payload,
+        payload: sanitizedPayload,
         emittedAtMs: event.emittedAtMs
       })}\n\n`;
 

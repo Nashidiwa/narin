@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import { registerHooks } from "node:module";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -30,7 +31,13 @@ import {
   type DiscordCommandInteractionLike,
   type OceanicClientFactory
 } from "../slices/06-channels-scheduler-hardening/index.ts";
-import { assertLinuxNonDumpable, resolveLinuxCgroupEventsPath, startNarinDaemon, type NarinDaemon } from "./daemon.ts";
+import {
+  assertLinuxNonDumpable,
+  createTcpHttpHealthProbe,
+  resolveLinuxCgroupEventsPath,
+  startNarinDaemon,
+  type NarinDaemon
+} from "./daemon.ts";
 
 type FakeDiscordHarness = {
   readonly factory: OceanicClientFactory;
@@ -2206,7 +2213,7 @@ describe("app/daemon full E2E smoke suite", () => {
         packs: {
           web: { enabled: false },
           github: { enabled: false },
-          ops_deploy: { enabled: false }
+          ops_deploy: { enabled: true, healthProbeSeconds: 5 }
         },
         llm: {
           tierHourlyTokenLimits: { fast: 50_000, medium: 100_000, heavy: 200_000 },
@@ -2250,5 +2257,158 @@ describe("app/daemon full E2E smoke suite", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+
+  it("uses real TCP GET /health probe in non-socket mode (M1) and preserves post-route hooks when /run wraps slash commands (M2, L4)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-e2e-tcp-slash-"));
+    tempDirs.push(tmpDir);
+    const stateDir = path.join(tmpDir, "state");
+    const repoDir = path.join(tmpDir, "repo");
+    const evidenceDir = path.join(stateDir, "evidence");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(evidenceDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "agents"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "playbooks"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "memory"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, "principles.md"),
+      "# Principles\n\n## Core Rules\n\n- Keep probes deterministic.\n\n## Rolling Precedents\n\n",
+      "utf8"
+    );
+
+    const socketPath = makeSocketPath(tmpDir, "tcp-slash");
+    let capturedHttpApi: { getPort(): number; stop(): Promise<void> } | null = null;
+    let capturedConfig: Parameters<typeof createTcpHttpHealthProbe>[0] | null = null;
+
+    const clock = new TestClock(1_760_700_000_000);
+    const daemon = await startNarinDaemon({
+      config: {
+        stateDir,
+        repoDir,
+        dbPath: path.join(stateDir, "state.db"),
+        evidenceDir,
+        http: { host: "127.0.0.1", port: 8443, tls: { enabled: false } },
+        mcp: {
+          inbound: { enabled: false },
+          sourceUrl: SOURCE_URL,
+          tokens: [
+            {
+              id: "admin-1",
+              tokenSha256: hashBearerTokenSha256(ADMIN_TOKEN),
+              scopes: ["operator_admin", "read_only"]
+            }
+          ]
+        },
+        bridge: { enabled: true },
+        channels: {
+          discord: { enabled: false },
+          http: { enabled: true },
+          cli: { enabled: false }
+        },
+        hostOps: {
+          allowlistedServices: ["narin.service", "demo-app.service"],
+          managedApps: ["demo-app"]
+        },
+        packs: {
+          web: { enabled: false },
+          github: { enabled: false },
+          ops_deploy: { enabled: true, healthProbeSeconds: 5 }
+        },
+        llm: {
+          tierHourlyTokenLimits: { fast: 50_000, medium: 100_000, heavy: 200_000 },
+          globalHourlyTokenLimit: 300_000,
+          tiers: {
+            fast: { provider: "openai", model: "gpt-4o-mini", secretRef: "OPENAI_API_KEY" },
+            medium: { provider: "openai", model: "gpt-4o", secretRef: "OPENAI_API_KEY" },
+            heavy: { provider: "anthropic", model: "claude-opus", secretRef: "ANTHROPIC_API_KEY" }
+          }
+        }
+      },
+      clock,
+      logger: createRedactingLogger({ minLevel: "error", clock, writeLine: () => {} }),
+      listenSocketPath: socketPath,
+      hostOps: createHealthyHostOpsMock(),
+      llmTransport: {
+        async completeTurn(): Promise<ReturnType<LlmTransportPort["completeTurn"]> extends Promise<infer R> ? R : never> {
+          throw new Error("LLM must not run when /run wraps slash commands");
+        }
+      },
+      statfsFn: () => ({ bavail: 80, blocks: 100 }),
+      unrefTimers: true,
+      drainGraceMs: 250,
+      registerSignalHandlers: false,
+      onBeforeStartListeners: ({ config, httpApi }) => {
+        capturedConfig = config;
+        capturedHttpApi = httpApi;
+      }
+    });
+    activeDaemons.push(daemon);
+
+    // M2 + L4: /run wrapping /cancel triggers outboundBridge.abortJob (using e.remote_job_id)
+    const now = clock.nowMs();
+    daemon.session.withWriteTx((tx) => {
+      tx.prepare(
+        `INSERT OR IGNORE INTO projects (project_id, name, status, onboarding_confirmed, created_at, updated_at)
+         VALUES ('default', 'Default', 'ACTIVE', 1, ?, ?)`
+      ).run(now, now);
+      tx.prepare(
+        `INSERT INTO tasks (task_id, project_id, source_channel, dedup_fingerprint, status, payload_json, created_at, updated_at)
+         VALUES ('task-run-cancel', 'default', 'http', 'fp-run-cancel', 'RUNNING', '{}', ?, ?)`
+      ).run(now, now);
+      tx.prepare(
+        `INSERT INTO tasks (task_id, project_id, source_channel, dedup_fingerprint, status, payload_json, created_at, updated_at)
+         VALUES ('task-run-approve', 'default', 'http', 'fp-run-approve', 'RUNNING', '{}', ?, ?)`
+      ).run(now, now);
+      tx.prepare(
+        `INSERT INTO executions (exec_id, task_id, idempotency_key, execution_kind, status, remote_job_id, started_at)
+         VALUES ('exec-run-cancel', 'task-run-cancel', 'idem-run-cancel', 'remote_antigravity', 'RUNNING', 'remote-job-via-col', ?)`
+      ).run(now);
+      tx.prepare(
+        `INSERT INTO outbox_effects (outbox_id, exec_id, task_id, step, idempotency_key, effect_kind, target_channel, payload_json, status, created_at, updated_at)
+         VALUES ('ob-run-approve', NULL, 'task-run-approve', 1, 'idem-run-approve', 'narin_ops_action', 'ops:deploy', ?, 'AWAITING_APPROVAL', ?, ?)`
+      ).run(JSON.stringify({ action: "promote-prod", app_id: "demo-app", artifact_sha256: "a".repeat(64) }), now, now);
+    });
+
+    const cancelRes = await httpSocketRequest(socketPath, "POST", "/api/commands", {
+      headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+      body: JSON.stringify({ command: "run", args: ["/cancel task-run-cancel"] })
+    });
+    assert.equal(cancelRes.status, 200);
+    assert.match(cancelRes.body, /Cancelled/i);
+    assert.equal(daemon.outboundBridge.getPendingAbortCount(), 1);
+
+    const approveRes = await httpSocketRequest(socketPath, "POST", "/api/commands", {
+      headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+      body: JSON.stringify({ command: "run", args: ["/approve", "ob-run-approve"] })
+    });
+    assert.equal(approveRes.status, 200);
+    assert.match(approveRes.body, /Approved/i);
+    assert.equal(daemon.outboxDispatcher.getById("ob-run-approve")?.status, "ACKED");
+
+    // M1: createTcpHttpHealthProbe hits real GET /health (200 while running, false once stopped / unbound)
+    let capturedHostHeader = "";
+    const socketBackedProbe = createTcpHttpHealthProbe(
+      capturedConfig!,
+      () => capturedHttpApi!.getPort() || 8443,
+      (reqOpts, cb) => {
+        const hdrs = reqOpts.headers as Record<string, string | undefined> | undefined;
+        capturedHostHeader = String(hdrs?.Host ?? "");
+        return http.request({ ...reqOpts, socketPath }, cb);
+      }
+    );
+    const liveProbe = await socketBackedProbe();
+    assert.equal(liveProbe.ok, true);
+    assert.equal(liveProbe.statusCode, 200);
+    assert.equal(capturedHostHeader, "127.0.0.1:8443");
+
+    await capturedHttpApi!.stop();
+    assert.equal(capturedHttpApi!.getPort(), 0);
+    const unboundProbe = createTcpHttpHealthProbe(capturedConfig!, () => capturedHttpApi!.getPort());
+    const stoppedUnbound = await unboundProbe();
+    assert.equal(stoppedUnbound.ok, false);
+    assert.equal(stoppedUnbound.statusCode, null);
+
+    const stoppedSocketProbe = await socketBackedProbe();
+    assert.equal(stoppedSocketProbe.ok, false);
   });
 });

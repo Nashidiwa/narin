@@ -836,5 +836,8 @@ describe("06/http-api server, auth, AGPL-3.0 Section 13, /mcp, /bridge/ws, and /
     });
     assert.match(rawUpgradeResponse, /^HTTP\/1\.1 404 Not Found\r\n/);
     assert.match(rawUpgradeResponse, new RegExp(`Link: <${SOURCE_URL.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}>; rel="source"\\r\\n`));
+
+    await server.stop();
+    assert.equal(server.getPort(), 0);
   });
 });

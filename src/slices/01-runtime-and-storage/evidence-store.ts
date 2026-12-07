@@ -137,7 +137,7 @@ function buildInitialHeader512(startedIsoUtc: string, command: string): Buffer {
   header.write(line2, 24, "ascii");
 
   const cmdPrefix = Buffer.from("command: ", "ascii"); // 9 bytes (64..72)
-  const cmdSlice = truncateUtf8Safe(command, COMMAND_MAX_UTF8_BYTES);
+  const cmdSlice = truncateUtf8Safe(command.trim(), COMMAND_MAX_UTF8_BYTES);
   cmdPrefix.copy(header, 64);
   cmdSlice.copy(header, 73);
   header[511] = 0x0a;
