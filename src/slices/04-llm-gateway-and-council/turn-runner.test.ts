@@ -38,6 +38,7 @@ import {
 import {
   createBudgetBreaker,
   createExecutionSlotLock,
+  createLoopBreaker,
   createOutboxDispatcher
 } from "../02-guardrails-and-recovery/index.ts";
 import {
@@ -2149,5 +2150,201 @@ describe("04/turn-runner & barrel integration", () => {
     const res = await runner.runTurn({ taskId: "task-notice-complete" });
     assert.equal(res.status, TaskStatus.COMPLETED);
     assert.equal(repos.tasks.getById("task-notice-complete")?.status, TaskStatus.COMPLETED);
+  });
+
+  it("enforces task-scoped LoopBreaker on subsequent turns while preserving ADR-0028 internal quota exemptions", async () => {
+    const env = setupTestEnv();
+    const { dir, clock, session, evidenceStore } = env;
+    const repos = createStorageRepositories(session);
+
+    const loopBreaker = createLoopBreaker({
+      session,
+      clock,
+      limits: {
+        taskMax: 3,
+        taskMs: 600_000,
+        fpMax: 50,
+        fpMs: 900_000,
+        globalMax: 50,
+        globalMs: 60_000
+      }
+    });
+    const budgetBreaker = createBudgetBreaker({
+      session,
+      clock,
+      tierHourlyLimits: { fast: 10_000, medium: 20_000, heavy: 40_000 },
+      globalHourlyLimit: 50_000
+    });
+    const llmClient = createLlmClient({
+      budgetBreaker,
+      clock,
+      transport: {
+        async completeTurn() {
+          return {
+            raw_text: "Intermediate turn",
+            parsed_json: null,
+            tool_calls: [],
+            input_tokens: 10,
+            output_tokens: 5,
+            finish_reason: "stop"
+          };
+        }
+      }
+    });
+    const runner = createTurnRunner({
+      session,
+      llmClient,
+      toolRegistry: createToolRegistry(),
+      evidenceStore,
+      loopBreaker,
+      clock,
+      maxLlmTurnsPerTask: 8
+    });
+
+    repos.tasks.create({
+      task_id: "task-lb-turns",
+      project_id: "proj-1",
+      agent_id: "agent-liaison",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-lb-turns",
+      status: TaskStatus.QUEUED,
+      payload_json: JSON.stringify({ prompt: "loop" }),
+      now_ms: clock.nowMs()
+    });
+
+    // Turn 1 (llm_turn_count=0): seeds or runs cleanly
+    const t1 = await runner.runTurn({ taskId: "task-lb-turns", markCompleted: false });
+    assert.equal(t1.status, TaskStatus.RUNNING);
+
+    // Turns 2..4 (llm_turn_count=1,2,3): counted in task:<id> up to taskMax=3
+    const t2 = await runner.runTurn({ taskId: "task-lb-turns", markCompleted: false });
+    assert.equal(t2.status, TaskStatus.RUNNING);
+    const t3 = await runner.runTurn({ taskId: "task-lb-turns", markCompleted: false });
+    assert.equal(t3.status, TaskStatus.RUNNING);
+    const t4 = await runner.runTurn({ taskId: "task-lb-turns", markCompleted: false });
+    assert.equal(t4.status, TaskStatus.RUNNING);
+    // Turn 5 exceeds taskMax=3 -> quarantined before maxLlmTurnsPerTask=8
+    const t5 = await runner.runTurn({ taskId: "task-lb-turns", markCompleted: false });
+    assert.equal(t5.status, TaskStatus.QUARANTINED_MANUAL);
+    assert.equal(t5.reason, "LOOP_BREAKER_TASK");
+
+    // ADR-0028 internal quota reason remains exempt across repeated turns
+    repos.tasks.create({
+      task_id: "task-lb-quota-exempt",
+      project_id: "proj-1",
+      agent_id: "agent-liaison",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-lb-quota-exempt",
+      status: TaskStatus.QUEUED,
+      status_reason: "QUOTA_ROTATE_NEXT_ACCOUNT",
+      payload_json: JSON.stringify({ prompt: "quota rotate" }),
+      now_ms: clock.nowMs()
+    });
+    for (let i = 0; i < 4; i += 1) {
+      session.withWriteTx((wtx) => {
+        wtx
+          .prepare("UPDATE tasks SET status_reason = 'QUOTA_ROTATE_NEXT_ACCOUNT' WHERE task_id = ?")
+          .run("task-lb-quota-exempt");
+      });
+      const res = await runner.runTurn({ taskId: "task-lb-quota-exempt", markCompleted: false });
+      assert.equal(res.status, TaskStatus.RUNNING);
+    }
+
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("aborts tool execution and preserves CANCELLED_BY_OPERATOR when /cancel races during llmClient.completeTurn", async () => {
+    const env = setupTestEnv();
+    const { dir, clock, session, evidenceStore } = env;
+    const repos = createStorageRepositories(session);
+
+    let mutatingToolCalls = 0;
+    const registry = createToolRegistry();
+    registry.registerBuiltin({
+      name: "mutating_tool",
+      description: "Mutating tool that must not run after cancel",
+      inputSchema: z.object({ ok: z.boolean() }),
+      mutating: true,
+      allowedWhenTainted: false,
+      async execute() {
+        mutatingToolCalls += 1;
+        return { executed: true };
+      }
+    });
+
+    repos.tasks.create({
+      task_id: "task-cancel-race",
+      project_id: "proj-1",
+      agent_id: "agent-heavy",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-cancel-race",
+      status: TaskStatus.QUEUED,
+      payload_json: JSON.stringify({ prompt: "run tool" }),
+      now_ms: clock.nowMs()
+    });
+
+    const budgetBreaker = createBudgetBreaker({
+      session,
+      clock,
+      tierHourlyLimits: { fast: 10_000, medium: 20_000, heavy: 40_000 },
+      globalHourlyLimit: 50_000
+    });
+    const llmClient = createLlmClient({
+      budgetBreaker,
+      clock,
+      transport: {
+        async completeTurn() {
+          // Simulate concurrent /cancel while awaiting LLM response
+          const cancelMs = clock.nowMs() + 50;
+          session.withWriteTx((wtx) => {
+            wtx
+              .prepare(
+                `UPDATE tasks
+                 SET status = 'FAILED', status_reason = 'CANCELLED_BY_OPERATOR', completed_at = ?, updated_at = ?
+                 WHERE task_id = ?`
+              )
+              .run(cancelMs, cancelMs, "task-cancel-race");
+            wtx
+              .prepare(
+                `UPDATE executions
+                 SET status = 'FAILED', error_code = 'CANCELLED_BY_OPERATOR', finished_at = ?
+                 WHERE task_id = ? AND status = 'RUNNING'`
+              )
+              .run(cancelMs, "task-cancel-race");
+          });
+          return {
+            raw_text: "Calling mutating tool",
+            parsed_json: null,
+            tool_calls: [{ name: "mutating_tool", arguments: { ok: true } }],
+            input_tokens: 15,
+            output_tokens: 10,
+            finish_reason: "tool_calls"
+          };
+        }
+      }
+    });
+
+    const runner = createTurnRunner({
+      session,
+      llmClient,
+      toolRegistry: registry,
+      evidenceStore,
+      clock
+    });
+
+    const res = await runner.runTurn({ taskId: "task-cancel-race", markCompleted: false });
+    assert.equal(mutatingToolCalls, 0);
+    assert.equal(res.status, TaskStatus.FAILED);
+    assert.equal(res.reason, "ABORTED_EXTERNALLY");
+    const finalTask = repos.tasks.getById("task-cancel-race");
+    assert.equal(finalTask?.status, TaskStatus.FAILED);
+    assert.equal(finalTask?.status_reason, "CANCELLED_BY_OPERATOR");
+    const execs = repos.executions.listByTaskId("task-cancel-race");
+    assert.equal(execs[0]?.status, ExecutionStatus.FAILED);
+    assert.equal(execs[0]?.error_code, "CANCELLED_BY_OPERATOR");
+
+    session.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

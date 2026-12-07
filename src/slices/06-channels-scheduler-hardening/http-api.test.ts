@@ -786,4 +786,55 @@ describe("06/http-api server, auth, AGPL-3.0 Section 13, /mcp, /bridge/ws, and /
       (err: unknown) => err instanceof ValidationError && err.code === "TLS_CA_MISSING"
     );
   });
+
+  it("rejects cross-scheme Origin on dashboard routes and includes AGPL Link header on raw WebSocket upgrade rejections", async () => {
+    const dir = makeTempDir();
+    const socketPath = makeTestSocketPath(dir, "origin-link");
+    const mockDashboard: DashboardUiPort = {
+      enabled: true,
+      mountRoutes(register) {
+        register("GET", "/dashboard", (_req, res: ServerResponse) => {
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "text/html; charset=utf-8");
+          res.end("<html></html>");
+        });
+      },
+      publishTelemetryEvent() {},
+      async dispose() {}
+    };
+    const server = createHttpApiServer({
+      http: { host: "127.0.0.1", port: 0, tls: { enabled: false } },
+      listenSocketPath: socketPath,
+      tokens: buildTokens(),
+      sourceUrl: SOURCE_URL,
+      dashboardUi: mockDashboard,
+      dashboardGuard: { enabled: true, maxSseClients: 2 }
+    });
+    servers.push(server);
+    await server.start();
+
+    const crossSchemeDash = await httpRequest(socketPath, "GET", "/dashboard", {
+      headers: { Host: "127.0.0.1", Origin: "https://127.0.0.1" }
+    });
+    assert.equal(crossSchemeDash.status, 403);
+
+    const rawUpgradeResponse = await new Promise<string>((resolve, reject) => {
+      const sock = net.createConnection(socketPath, () => {
+        sock.write(
+          "GET /bridge/ws HTTP/1.1\r\n" +
+            "Host: 127.0.0.1\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+      });
+      const chunks: Buffer[] = [];
+      sock.on("data", (chunk) => chunks.push(chunk));
+      sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      sock.on("error", reject);
+    });
+    assert.match(rawUpgradeResponse, /^HTTP\/1\.1 404 Not Found\r\n/);
+    assert.match(rawUpgradeResponse, new RegExp(`Link: <${SOURCE_URL.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}>; rel="source"\\r\\n`));
+  });
 });

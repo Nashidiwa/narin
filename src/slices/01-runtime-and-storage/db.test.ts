@@ -150,4 +150,31 @@ describe("01/db openDbSession", () => {
     session.close(); // idempotent
     assert.throws(() => session.withReadTx(() => 1), StorageError);
   });
+
+  it("enforces PRAGMA query_only = ON inside withReadTx and restores OFF for subsequent withWriteTx", () => {
+    const { dbPath } = makeTempDb();
+    const session = openDbSession({ dbPath });
+    sessions.push(session);
+
+    session.withWriteTx((tx) => {
+      tx.exec("CREATE TABLE ro_check (id INTEGER PRIMARY KEY) STRICT;");
+    });
+
+    assert.throws(
+      () =>
+        session.withReadTx((tx) => {
+          tx.prepare("INSERT INTO ro_check (id) VALUES (1)").run();
+        }),
+      StorageError
+    );
+
+    session.withWriteTx((tx) => {
+      tx.prepare("INSERT INTO ro_check (id) VALUES (2)").run();
+    });
+    const rows = session.withReadTx((tx) => tx.prepare("SELECT id FROM ro_check").all()) as Array<{ id: number }>;
+    assert.deepEqual(
+      rows.map((r) => ({ id: r.id })),
+      [{ id: 2 }]
+    );
+  });
 });

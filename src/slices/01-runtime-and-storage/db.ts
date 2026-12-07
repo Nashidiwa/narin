@@ -193,8 +193,19 @@ export function openDbSession(options: OpenDbSessionOptions): DbSession {
       }
 
       try {
+        db.exec("PRAGMA query_only = ON");
+      } catch (err) {
+        mapSqliteError(err, "Failed to enable read-only query mode");
+      }
+
+      try {
         db.exec("BEGIN DEFERRED");
       } catch (err) {
+        try {
+          db.exec("PRAGMA query_only = OFF");
+        } catch {
+          // Ignore secondary pragma reset failure
+        }
         mapSqliteError(err, "Failed to begin read transaction");
       }
 
@@ -227,6 +238,13 @@ export function openDbSession(options: OpenDbSessionOptions): DbSession {
         mapSqliteError(err, "Read transaction failed");
       } finally {
         readDepth--;
+        if (!closed) {
+          try {
+            db.exec("PRAGMA query_only = OFF");
+          } catch {
+            // Ignore secondary pragma reset failure
+          }
+        }
       }
     },
 

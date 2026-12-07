@@ -923,4 +923,83 @@ describe("04/hybrid-router Stage 0 commands, gatekeepers & loop-breaker gating",
       (err: unknown) => err instanceof ApprovalError && err.code === "OUTBOX_EFFECT_KIND_MISMATCH"
     );
   });
+
+  it("respects custom loopBreaker.limits.taskMs on ingress and resets quota_sleep_alert flags when /resume wakes the last SLEEPING_QUOTA task", () => {
+    const clock = new TestClock(1_760_000_000_000);
+    const { dir, session, principlesPath } = setupEnv(clock);
+    afterEach(() => {
+      session.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    const repos = createStorageRepositories(session);
+    const precedents = createPrecedentGovernance({ session, principlesPath, clock });
+    const customTaskMs = 123_456;
+    const loopBreaker = createLoopBreaker({
+      session,
+      clock,
+      limits: {
+        taskMax: 5,
+        taskMs: customTaskMs,
+        fpMax: 5,
+        fpMs: 900_000,
+        globalMax: 20,
+        globalMs: 60_000
+      }
+    });
+    const router = createHybridRouter({ session, loopBreaker, precedents, clock });
+
+    repos.projects.create({ project_id: "proj-1", name: "Project One", now_ms: clock.nowMs() });
+    seedAgent(session, "agent-liaison", "active", "fast", clock.nowMs());
+
+    const routed = router.routeIngress({
+      rawText: "check status",
+      projectId: "proj-1",
+      agentId: "agent-liaison"
+    });
+    assert.equal(routed.kind, "enqueue_turn");
+    if (routed.kind !== "enqueue_turn") {
+      throw new Error("Expected enqueue_turn");
+    }
+    const winRow = session.withReadTx((tx) =>
+      tx
+        .prepare("SELECT window_duration_ms FROM loop_breaker_windows WHERE window_key = ?")
+        .get(`task:${routed.task.task_id}`)
+    ) as { window_duration_ms: number } | undefined;
+    assert.equal(winRow?.window_duration_ms, customTaskMs);
+
+    // Seed two SLEEPING_QUOTA tasks and active alert flags
+    repos.tasks.create({
+      task_id: "task-sleep-1",
+      project_id: "proj-1",
+      agent_id: "agent-liaison",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-sleep-1",
+      status: TaskStatus.SLEEPING_QUOTA,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+    repos.tasks.create({
+      task_id: "task-sleep-2",
+      project_id: "proj-1",
+      agent_id: "agent-liaison",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-sleep-2",
+      status: TaskStatus.SLEEPING_QUOTA,
+      payload_json: "{}",
+      now_ms: clock.nowMs()
+    });
+    repos.daemonMeta.set("quota_sleep_alert_active", "1", clock.nowMs());
+    repos.daemonMeta.set("discord_quota_sleep_alert_sent", "1", clock.nowMs());
+
+    // Resuming first sleeping task while second remains sleeping preserves alert flags = '1'
+    router.routeIngress({ rawText: "/resume task-sleep-1", projectId: "proj-1", sourceChannel: SourceChannel.CLI });
+    assert.equal(repos.daemonMeta.getValue("quota_sleep_alert_active"), "1");
+    assert.equal(repos.daemonMeta.getValue("discord_quota_sleep_alert_sent"), "1");
+
+    // Resuming last sleeping task resets both alert flags to '0'
+    router.routeIngress({ rawText: "/resume task-sleep-2", projectId: "proj-1", sourceChannel: SourceChannel.CLI });
+    assert.equal(repos.daemonMeta.getValue("quota_sleep_alert_active"), "0");
+    assert.equal(repos.daemonMeta.getValue("discord_quota_sleep_alert_sent"), "0");
+  });
 });

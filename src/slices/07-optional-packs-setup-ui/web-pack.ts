@@ -249,11 +249,12 @@ function normalizeSearchItems(
     if (!urlCheck.success) {
       continue;
     }
-    const title = (item.title ?? "").trim() || urlCheck.data;
+    const canonicalUrl = new URL(urlCheck.data).toString();
+    const title = (item.title ?? "").trim() || canonicalUrl;
     const snippet = (item.snippet ?? "").trim();
     items.push({
       title,
-      url: urlCheck.data,
+      url: canonicalUrl,
       snippet
     });
   }

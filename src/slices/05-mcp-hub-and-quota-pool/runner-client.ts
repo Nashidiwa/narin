@@ -2082,32 +2082,52 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
           finished_at_ms: finishedAtMs
         };
 
-        this.#ledger.upsertJob(
-          {
-            job_id: req.job_id,
-            exec_id: req.exec_id,
-            idempotency_key: req.idempotency_key,
-            account_id: req.account_id,
-            state: ledgerState,
-            received_at_ms: receivedAtMs,
-            started_at_ms: startedAtMs,
-            updated_at_ms: finishedAtMs,
-            worktree_path: worktreePath,
-            result: resultPayload
-          },
-          this.#activeIdempotencyKeys
-        );
+        try {
+          this.#ledger.upsertJob(
+            {
+              job_id: req.job_id,
+              exec_id: req.exec_id,
+              idempotency_key: req.idempotency_key,
+              account_id: req.account_id,
+              state: ledgerState,
+              received_at_ms: receivedAtMs,
+              started_at_ms: startedAtMs,
+              updated_at_ms: finishedAtMs,
+              worktree_path: worktreePath,
+              result: resultPayload
+            },
+            this.#activeIdempotencyKeys
+          );
+        } catch (err) {
+          this.#logger?.error("Failed to persist job completion into local ledger", {
+            jobId: req.job_id,
+            execId: req.exec_id,
+            error: redactSecrets(err instanceof Error ? err.message : String(err))
+          });
+        }
 
         resolve(resultPayload);
       };
 
       child.on("error", (err) => {
-        void finish(-1, err);
+        void finish(-1, err).catch((finishErr) => {
+          this.#logger?.error("Unhandled error finishing failed child execution", {
+            jobId: req.job_id,
+            error: redactSecrets(finishErr instanceof Error ? finishErr.message : String(finishErr))
+          });
+          resolve(this.#syntheticTerminalEvent(req, "FAILED", -1, "Child finish failed", ""));
+        });
       });
 
       child.on("close", (code, signal) => {
         const numericCode = code ?? (signal ? 143 : -1);
-        void finish(numericCode);
+        void finish(numericCode).catch((finishErr) => {
+          this.#logger?.error("Unhandled error finishing closed child execution", {
+            jobId: req.job_id,
+            error: redactSecrets(finishErr instanceof Error ? finishErr.message : String(finishErr))
+          });
+          resolve(this.#syntheticTerminalEvent(req, "FAILED", numericCode, "Child finish failed", ""));
+        });
       });
     });
   }
@@ -2278,10 +2298,26 @@ export class WorkstationRunnerClient implements WorkstationExecutorAdapter {
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = null;
       if (!this.#stopped) {
-        if (!immediateEpochResync) {
-          this.#sessionEpoch = this.#ledger.initSessionEpoch(this.#activeIdempotencyKeys);
+        try {
+          if (!immediateEpochResync) {
+            this.#sessionEpoch = this.#ledger.initSessionEpoch(this.#activeIdempotencyKeys);
+          }
+          void this.#connectOnce().catch((err) => {
+            this.#logger?.warn("Bridge reconnect attempt failed; rescheduling", {
+              error: redactSecrets(err instanceof Error ? err.message : String(err))
+            });
+            if (!this.#stopped) {
+              this.#scheduleReconnect(false);
+            }
+          });
+        } catch (err) {
+          this.#logger?.warn("Bridge reconnect setup failed; rescheduling", {
+            error: redactSecrets(err instanceof Error ? err.message : String(err))
+          });
+          if (!this.#stopped) {
+            this.#scheduleReconnect(false);
+          }
         }
-        void this.#connectOnce();
       }
     }, delayMs);
   }

@@ -15,4 +15,8 @@ __attribute__((constructor)) static void narin_enforce_nondumpable(void) {
     perror("narin: prctl(PR_SET_DUMPABLE, 0) failed");
     _exit(78);
   }
+  if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0) {
+    fprintf(stderr, "narin: prctl(PR_GET_DUMPABLE) did not return 0\n");
+    _exit(78);
+  }
 }

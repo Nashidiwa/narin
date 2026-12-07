@@ -228,4 +228,24 @@ describe("01/evidence-store createEvidenceStore", () => {
     assert.match(body, /first-output/);
     assert.equal(store.verifyEvidenceHeader(first.filePath).exitCode, 0);
   });
+
+  it("rejects crafted 512-byte evidence files with malformed newline framing", () => {
+    const dir = makeEvidenceDir();
+    const store = createEvidenceStore({ evidenceDir: dir });
+    const badPath = path.join(dir, "malformed-header.log");
+    const buf = Buffer.alloc(512, 0x20);
+    const l1 = "exit_code: 0           \n";
+    const l2 = "timestamp: 2026-01-01T00:00:00.000Z   \n";
+    const l3 = "command: echo hi\nextra-line-inside-header";
+    buf.write(l1, 0, "ascii");
+    buf.write(l2, 24, "ascii");
+    buf.write(l3, 64, "ascii");
+    buf[511] = 0x0a;
+    fs.writeFileSync(badPath, buf);
+
+    assert.throws(
+      () => store.verifyEvidenceHeader(badPath),
+      (err: unknown) => err instanceof EvidenceError && /line count|framing/i.test(err.message)
+    );
+  });
 });

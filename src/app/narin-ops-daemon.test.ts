@@ -883,4 +883,35 @@ describe("app/narin-ops-daemon", () => {
     assert.equal(state.symlinks.get(normalizeMockPath(currentLink)), normalizeMockPath(rA));
     assert.equal(state.symlinks.get(normalizeMockPath(previousLink)), normalizeMockPath(rA));
   });
+
+  it("ignores stale LISTEN_FDS=1 when LISTEN_PID does not match process.pid and binds socketPath", async () => {
+    const socketPath = makeTestSocketPath();
+    const { fsOps } = createMockOpsFs({});
+
+    const daemon = createNarinOpsDaemon({
+      socketPath,
+      token: "pid-check-token",
+      requireRootOwnedAllowlist: false,
+      allowlist: { readOnlyServices: ["demo-app.service"], managedApps: ["demo-app"] },
+      releasesRoot: "/srv/narin-apps",
+      idleTimeoutMs: 60_000,
+      env: {
+        LISTEN_FDS: "1",
+        LISTEN_PID: String(process.pid + 99_999)
+      },
+      fsOps,
+      execFile: async () => ({ stdout: "active\n", stderr: "" })
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    const client = createOpsShimClient({
+      socketPath,
+      token: "pid-check-token",
+      allowlistedServices: ["demo-app.service"],
+      managedApps: ["demo-app"]
+    });
+    const statusRes = await client.status("demo-app.service");
+    assert.equal(statusRes.activeState, "active");
+  });
 });

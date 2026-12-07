@@ -1531,7 +1531,7 @@ describe("05/outbound-bridge WorkerBridgePort over /bridge/ws", () => {
 
     assert.equal(h.repos.executions.getById("exec-null-worker")?.status, ExecutionStatus.COMPLETED);
     assert.equal(h.repos.executions.getById("exec-null-worker")?.worker_id, "worker-1");
-    assert.equal(h.repos.tasks.getById("task-null-worker")?.status, TaskStatus.RUNNING);
+    assert.equal(h.repos.tasks.getById("task-null-worker")?.status, TaskStatus.COMPLETED);
     await w.close();
   });
 
@@ -1669,5 +1669,292 @@ describe("05/outbound-bridge WorkerBridgePort over /bridge/ws", () => {
     assert.equal(h.repos.executions.getById("exec-remote-owned")?.status, ExecutionStatus.RUNNING);
 
     await w.close();
+  });
+
+  it("completes RUNNING tasks on valid JOB_RESULT, enforces Completion Evidence Gate, allows retry after transient evidence failure, and blocks cross-job QUERY_JOB_RESPONSE hijacking", async () => {
+    const h = await setupHarness();
+    const nowMs = h.clock.nowMs();
+    h.repos.accounts.upsert({
+      account_id: "acct-1",
+      label: "Primary",
+      provider: "antigravity",
+      profile_ref: "prof-1",
+      status: AccountStatus.READY,
+      priority: 1,
+      updated_at: nowMs
+    });
+
+    const w = await authenticateWorker(h.wsUrl, "Bearer valid-worker-token", "worker-1", 1, h.clock);
+
+    // 1. Healthy RUNNING task -> JOB_RESULT transitions task to COMPLETED when no sibling/outbox remains
+    const sRun = stageRemoteDispatch(h, { taskId: "task-run-done", execId: "exec-run-done", jobId: "job-run-done" });
+    const dRun = h.bridge.dispatchJob({
+      job_id: "job-run-done",
+      exec_id: "exec-run-done",
+      task_id: "task-run-done",
+      project_id: "proj-1",
+      idempotency_key: sRun.idempotencyKey,
+      account_id: "acct-1",
+      prompt: "run healthy",
+      repo_ref: "main",
+      permissions_allow: [],
+      timeout_ms: 60_000,
+      stream_idle_timeout_ms: 30_000
+    });
+    await w.nextFrame();
+    w.sendJson({
+      type: "DELIVERED",
+      job_id: "job-run-done",
+      exec_id: "exec-run-done",
+      idempotency_key: sRun.idempotencyKey,
+      received_at_ms: nowMs
+    });
+    await dRun;
+
+    w.sendJson({
+      type: "JOB_RESULT",
+      job_id: "job-run-done",
+      exec_id: "exec-run-done",
+      idempotency_key: sRun.idempotencyKey,
+      account_id: "acct-1",
+      status: "SUCCEEDED",
+      exit_code: 0,
+      command: "agy -p -- test",
+      summary: "All tests pass",
+      diff_stat: "1 file changed",
+      evidence_chunk_utf8: "body line",
+      evidence_truncated: false,
+      finished_at_ms: nowMs + 10
+    });
+    await flushMicrotasks();
+    assert.equal(h.repos.executions.getById("exec-run-done")?.status, ExecutionStatus.COMPLETED);
+    assert.equal(h.repos.tasks.getById("task-run-done")?.status, TaskStatus.COMPLETED);
+
+    // 2. RECONCILING JOB_RESULT claiming SUCCEEDED with 0-byte body & exit_code=1 must fail Evidence Gate
+    h.repos.tasks.create({
+      task_id: "task-empty-gate",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-empty-gate",
+      status: TaskStatus.RECONCILING,
+      reconcile_deadline_ms: nowMs + 900_000,
+      payload_json: "{}",
+      now_ms: nowMs
+    });
+    h.repos.executions.create({
+      exec_id: "exec-empty-gate",
+      task_id: "task-empty-gate",
+      account_id: "acct-1",
+      execution_kind: ExecutionKind.REMOTE_ANTIGRAVITY,
+      step: 1,
+      idempotency_key: "exec-empty-gate:1",
+      status: ExecutionStatus.RECONCILING,
+      remote_job_id: "job-empty-gate",
+      worker_id: "worker-1",
+      started_at: nowMs
+    });
+    w.sendJson({
+      type: "JOB_RESULT",
+      job_id: "job-empty-gate",
+      exec_id: "exec-empty-gate",
+      idempotency_key: "exec-empty-gate:1",
+      account_id: "acct-1",
+      status: "SUCCEEDED",
+      exit_code: 1,
+      command: "agy -p",
+      summary: "",
+      diff_stat: "",
+      evidence_chunk_utf8: "",
+      evidence_truncated: false,
+      finished_at_ms: nowMs + 20
+    });
+    await flushMicrotasks();
+    assert.equal(h.repos.executions.getById("exec-empty-gate")?.status, ExecutionStatus.FAILED);
+    assert.equal(h.repos.executions.getById("exec-empty-gate")?.error_code, "EVIDENCE_GATE_FAILED");
+    assert.equal(h.repos.tasks.getById("task-empty-gate")?.status, TaskStatus.FAILED);
+
+    // 3. Cross-job hijack in QUERY_JOB_RESPONSE targeting an unassigned RECONCILING job is rejected
+    h.repos.tasks.create({
+      task_id: "task-victim-a",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-victim-a",
+      status: TaskStatus.RECONCILING,
+      reconcile_deadline_ms: nowMs + 900_000,
+      payload_json: "{}",
+      now_ms: nowMs
+    });
+    h.repos.executions.create({
+      exec_id: "exec-victim-a",
+      task_id: "task-victim-a",
+      account_id: "acct-1",
+      execution_kind: ExecutionKind.REMOTE_ANTIGRAVITY,
+      step: 1,
+      idempotency_key: "exec-victim-a:1",
+      status: ExecutionStatus.RECONCILING,
+      remote_job_id: "job-victim-a",
+      worker_id: null,
+      started_at: nowMs
+    });
+    h.repos.tasks.create({
+      task_id: "task-query-b",
+      project_id: "proj-1",
+      source_channel: SourceChannel.CLI,
+      dedup_fingerprint: "fp-query-b",
+      status: TaskStatus.RECONCILING,
+      reconcile_deadline_ms: nowMs + 900_000,
+      payload_json: "{}",
+      now_ms: nowMs
+    });
+    h.repos.executions.create({
+      exec_id: "exec-query-b",
+      task_id: "task-query-b",
+      account_id: "acct-1",
+      execution_kind: ExecutionKind.REMOTE_ANTIGRAVITY,
+      step: 1,
+      idempotency_key: "exec-query-b:1",
+      status: ExecutionStatus.RECONCILING,
+      remote_job_id: "job-query-b",
+      worker_id: "worker-1",
+      started_at: nowMs
+    });
+
+    const queryPromise = h.bridge.queryJob("exec-query-b:1", "job-query-b");
+    const qFrame = await w.nextFrame();
+    assert.equal(qFrame.type, "QUERY_JOB");
+
+    // Attempt hijack with job-victim-a / exec-victim-a:1 while replying to request_id of job-query-b
+    w.sendJson({
+      type: "QUERY_JOB_RESPONSE",
+      request_id: String(qFrame.request_id),
+      idempotency_key: "exec-victim-a:1",
+      job_id: "job-victim-a",
+      state: "COMPLETED",
+      result: {
+        job_id: "job-victim-a",
+        exec_id: "exec-victim-a",
+        idempotency_key: "exec-victim-a:1",
+        account_id: "acct-1",
+        status: "SUCCEEDED",
+        exit_code: 0,
+        command: "agy -p",
+        summary: "hijack",
+        diff_stat: "",
+        evidence_chunk_utf8: "hijacked output",
+        evidence_truncated: false,
+        finished_at_ms: nowMs + 30
+      },
+      responded_at_ms: nowMs + 30
+    });
+    await flushMicrotasks();
+    assert.equal(h.repos.tasks.getById("task-victim-a")?.status, TaskStatus.RECONCILING);
+    assert.equal(h.repos.executions.getById("exec-victim-a")?.status, ExecutionStatus.RECONCILING);
+
+    // Reply cleanly for job-query-b so queryPromise resolves cleanly without hanging
+    w.sendJson({
+      type: "QUERY_JOB_RESPONSE",
+      request_id: String(qFrame.request_id),
+      idempotency_key: "exec-query-b:1",
+      job_id: "job-query-b",
+      state: "RUNNING",
+      responded_at_ms: nowMs + 40
+    });
+    const qRes = await queryPromise;
+    assert.equal(qRes.job_id, "job-query-b");
+
+    // 4. Transient evidence write failure does not poison finalizedExecIds
+    const originalOpenWriter = h.evidenceStore.openWriter.bind(h.evidenceStore);
+    let failNextOpen = true;
+    (h.evidenceStore as { openWriter: typeof h.evidenceStore.openWriter }).openWriter = (
+      execId,
+      command,
+      opts
+    ) => {
+      if (failNextOpen) {
+        failNextOpen = false;
+        throw new Error("Transient disk error");
+      }
+      return originalOpenWriter(execId, command, opts);
+    };
+
+    const sRetry = stageRemoteDispatch(h, { taskId: "task-retry-ev", execId: "exec-retry-ev", jobId: "job-retry-ev" });
+    const dRetry = h.bridge.dispatchJob({
+      job_id: "job-retry-ev",
+      exec_id: "exec-retry-ev",
+      task_id: "task-retry-ev",
+      project_id: "proj-1",
+      idempotency_key: sRetry.idempotencyKey,
+      account_id: "acct-1",
+      prompt: "retry",
+      repo_ref: "main",
+      permissions_allow: [],
+      timeout_ms: 60_000,
+      stream_idle_timeout_ms: 30_000
+    });
+    await w.nextFrame();
+    w.sendJson({
+      type: "DELIVERED",
+      job_id: "job-retry-ev",
+      exec_id: "exec-retry-ev",
+      idempotency_key: sRetry.idempotencyKey,
+      received_at_ms: nowMs + 50
+    });
+    await dRetry;
+
+    // First JOB_RESULT hits transient openWriter failure -> closes socket with 4000 INTERNAL_FRAME_ERROR
+    w.sendJson({
+      type: "JOB_RESULT",
+      job_id: "job-retry-ev",
+      exec_id: "exec-retry-ev",
+      idempotency_key: sRetry.idempotencyKey,
+      account_id: "acct-1",
+      status: "SUCCEEDED",
+      exit_code: 0,
+      command: "agy -p",
+      summary: "ok",
+      diff_stat: "",
+      evidence_chunk_utf8: "recovered output",
+      evidence_truncated: false,
+      finished_at_ms: nowMs + 60
+    });
+    const errClose = await w.waitClose();
+    assert.equal(errClose.code, 4006);
+    await flushMicrotasks();
+    assert.equal(h.repos.tasks.getById("task-retry-ev")?.status, TaskStatus.RECONCILING);
+
+    // Reconnect and respond via QUERY_JOB_RESPONSE -> succeeds because finalizedExecIds was NOT marked
+    const w2 = await authenticateWorker(h.wsUrl, "Bearer valid-worker-token", "worker-1", 2, h.clock);
+    let qRetry = await w2.nextFrame();
+    while (qRetry.type !== "QUERY_JOB" || qRetry.job_id !== "job-retry-ev") {
+      qRetry = await w2.nextFrame();
+    }
+    assert.equal(qRetry.type, "QUERY_JOB");
+    w2.sendJson({
+      type: "QUERY_JOB_RESPONSE",
+      request_id: String(qRetry.request_id),
+      idempotency_key: sRetry.idempotencyKey,
+      job_id: "job-retry-ev",
+      state: "COMPLETED",
+      result: {
+        job_id: "job-retry-ev",
+        exec_id: "exec-retry-ev",
+        idempotency_key: sRetry.idempotencyKey,
+        account_id: "acct-1",
+        status: "SUCCEEDED",
+        exit_code: 0,
+        command: "agy -p",
+        summary: "ok",
+        diff_stat: "",
+        evidence_chunk_utf8: "recovered output",
+        evidence_truncated: false,
+        finished_at_ms: nowMs + 60
+      },
+      responded_at_ms: nowMs + 70
+    });
+    await flushMicrotasks();
+    assert.equal(h.repos.executions.getById("exec-retry-ev")?.status, ExecutionStatus.COMPLETED);
+    assert.equal(h.repos.tasks.getById("task-retry-ev")?.status, TaskStatus.COMPLETED);
+
+    await w2.close();
   });
 });

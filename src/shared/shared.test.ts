@@ -27,7 +27,7 @@ import {
   redactSecrets,
   validateIpForPolicy
 } from "./index.ts";
-import type { SsrfRequestTransportFn } from "./index.ts";
+import type { SsrfLookupRecord, SsrfRequestTransportFn } from "./index.ts";
 
 function buildValidRawConfig(): Record<string, unknown> {
   return {
@@ -1230,6 +1230,45 @@ describe("shared/ssrf", () => {
     assert.throws(
       () => parseNarinConfig(missingCa),
       (err: unknown) => err instanceof ConfigError && /caPath/i.test(err.message)
+    );
+  });
+
+  it("aborts hanging DNS lookup promptly on timeoutMs and external AbortSignal", async () => {
+    const hangingLookup = (): Promise<readonly SsrfLookupRecord[]> => new Promise(() => {});
+    const client = createSafeEgressClient({
+      lookup: hangingLookup,
+      request: () => {
+        throw new Error("requestFn must not be called when DNS hangs");
+      }
+    });
+
+    await assert.rejects(
+      () =>
+        client.fetchSafe({
+          url: "https://tarpit-dns.example/path",
+          method: "GET",
+          maxRedirects: 0,
+          maxBodyBytes: 4096,
+          maxDecompressedBytes: 4096,
+          timeoutMs: 30
+        }),
+      (err: unknown) => err instanceof SecurityError && err.code === "EGRESS_TIMEOUT"
+    );
+
+    const externalAbort = new AbortController();
+    setTimeout(() => externalAbort.abort(new Error("Caller cancelled DNS")), 15);
+    await assert.rejects(
+      () =>
+        client.fetchSafe({
+          url: "https://tarpit-dns.example/path",
+          method: "GET",
+          maxRedirects: 0,
+          maxBodyBytes: 4096,
+          maxDecompressedBytes: 4096,
+          timeoutMs: 5000,
+          signal: externalAbort.signal
+        }),
+      /Caller cancelled DNS/
     );
   });
 });

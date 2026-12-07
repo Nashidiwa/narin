@@ -1590,4 +1590,56 @@ describe("05/runner-client workstation adapter and bridge client", () => {
     assert.equal(execOutcome.summary, "h\u00e9llo-\uD83D\uDE80-world");
     assert.equal(execOutcome.evidence_chunk_utf8.includes("\uFFFD"), false);
   });
+
+  it("handles failing reconnect attempts without emitting unhandledRejection", async () => {
+    const tmpDir = createTempDir();
+    const repoDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const clock = new TestClock(1_760_100_000_000);
+    let connectAttempts = 0;
+    const client = new WorkstationRunnerClient({
+      workerId: "worker-reconnect-err",
+      bridgeUrl: "wss://bridge.example.test/bridge/ws",
+      authToken: "tok-reconnect",
+      repoDir,
+      worktreesDir: path.join(tmpDir, "worktrees"),
+      ledgerPath: path.join(tmpDir, "ledger.json"),
+      accounts: [{ accountId: "acct-1", profileRef: "prof-1" }],
+      gitWorktreeRunner: createFakeWorktreeRunner(),
+      reconnectBaseMs: 5,
+      reconnectMaxMs: 15,
+      createWebSocket: (url, wsOpts) => {
+        connectAttempts += 1;
+        if (connectAttempts >= 2) {
+          throw new Error("Simulated reconnect failure");
+        }
+        const ws = new FakeWebSocket(url, wsOpts);
+        queueMicrotask(() => {
+          ws.openNow();
+          queueMicrotask(() => {
+            ws.emit("close", 1006, Buffer.from("dropped"));
+          });
+        });
+        return ws;
+      },
+      clock,
+      allowFastTimersForTest: true
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await client.start();
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(unhandled.length, 0);
+      assert.ok(connectAttempts >= 2);
+    } finally {
+      await client.stop();
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

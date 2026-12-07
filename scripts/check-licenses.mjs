@@ -83,6 +83,9 @@ function parseSpdxFactor(tokens, state) {
     return false;
   }
   state.pos += 1;
+  if (BANNED_LICENSE_PATTERNS.some((re) => re.test(tok))) {
+    return false;
+  }
   return ALLOWED_SPDX_LICENSES.has(tok);
 }
 
@@ -110,11 +113,6 @@ export function isLicenseExpressionAllowed(rawLicense) {
   const expr = extractLicenseString(rawLicense);
   if (!expr) {
     return { allowed: false, reason: "Missing license metadata" };
-  }
-  for (const bannedPattern of BANNED_LICENSE_PATTERNS) {
-    if (bannedPattern.test(expr)) {
-      return { allowed: false, reason: `Explicitly banned license "${expr}"` };
-    }
   }
   const tokens = tokenizeSpdx(expr);
   if (tokens.length === 0) {
@@ -217,13 +215,19 @@ function normalizeNoticeText(text) {
   return text.replace(/\r\n/g, "\n").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-function scanPackageLicenseAndNoticeFiles(pkgDir, depth = 0, state = { sourceHeaderCount: 0 }) {
+function scanPackageLicenseAndNoticeFiles(
+  pkgDir,
+  depth = 0,
+  state = { sourceHeaderCount: 0, truncated: false },
+  options = { maxDepth: 6, maxSourceHeaders: 200 }
+) {
   const licenseFiles = [];
   const noticeFiles = [];
   const readmeFiles = [];
   const sourceHeaderFiles = [];
-  if (depth > 6) {
-    return { licenseFiles, noticeFiles, readmeFiles, sourceHeaderFiles };
+  if (depth > options.maxDepth) {
+    state.truncated = true;
+    return { licenseFiles, noticeFiles, readmeFiles, sourceHeaderFiles, truncated: state.truncated };
   }
   const entries = fs.readdirSync(pkgDir, { withFileTypes: true });
   for (const entry of entries) {
@@ -232,7 +236,7 @@ function scanPackageLicenseAndNoticeFiles(pkgDir, depth = 0, state = { sourceHea
     }
     const fullPath = path.join(pkgDir, entry.name);
     if (entry.isDirectory()) {
-      const nested = scanPackageLicenseAndNoticeFiles(fullPath, depth + 1, state);
+      const nested = scanPackageLicenseAndNoticeFiles(fullPath, depth + 1, state, options);
       licenseFiles.push(...nested.licenseFiles);
       noticeFiles.push(...nested.noticeFiles);
       readmeFiles.push(...nested.readmeFiles);
@@ -248,12 +252,16 @@ function scanPackageLicenseAndNoticeFiles(pkgDir, depth = 0, state = { sourceHea
       noticeFiles.push(fullPath);
     } else if (/^readme(?:[._-].*)?$/i.test(entry.name)) {
       readmeFiles.push(fullPath);
-    } else if (/\.(?:[cm]?js|[cm]?ts|d\.ts)$/i.test(entry.name) && state.sourceHeaderCount < 200) {
-      state.sourceHeaderCount += 1;
-      sourceHeaderFiles.push(fullPath);
+    } else if (/\.(?:[cm]?js|[cm]?ts|d\.ts)$/i.test(entry.name)) {
+      if (state.sourceHeaderCount < options.maxSourceHeaders) {
+        state.sourceHeaderCount += 1;
+        sourceHeaderFiles.push(fullPath);
+      } else {
+        state.truncated = true;
+      }
     }
   }
-  return { licenseFiles, noticeFiles, readmeFiles, sourceHeaderFiles };
+  return { licenseFiles, noticeFiles, readmeFiles, sourceHeaderFiles, truncated: state.truncated };
 }
 
 function checkApacheNoticePreservation(pkgDir, pkgName, rootDir = process.cwd()) {
@@ -328,6 +336,7 @@ export function auditLicenses(rootDir = process.cwd()) {
     0;
 
   const devPackagePaths = new Set();
+  const expectedNonOptionalPaths = new Set();
   const runtimeApacheNoticePackages = new Set();
   const runtimeApacheNotices = [];
   const runtimeApacheNoticeEntries = [];
@@ -346,8 +355,12 @@ export function auditLicenses(rootDir = process.cwd()) {
       if (!pkgPath) {
         continue;
       }
+      const normalizedPkgPath = pkgPath.replace(/\\/g, "/");
       if (meta && (meta.dev === true || meta.devOptional === true)) {
-        devPackagePaths.add(pkgPath.replace(/\\/g, "/"));
+        devPackagePaths.add(normalizedPkgPath);
+      }
+      if (!(meta && (meta.optional === true || meta.devOptional === true))) {
+        expectedNonOptionalPaths.add(normalizedPkgPath);
       }
       auditedLockPackages += 1;
       const pkgName = pkgPath.replace(/^.*node_modules\//, "");
@@ -369,7 +382,10 @@ export function auditLicenses(rootDir = process.cwd()) {
 
   const nodeModulesDir = path.join(rootDir, "node_modules");
   const installed = collectInstalledPackages(nodeModulesDir);
+  const installedRelPaths = new Set();
   for (const item of installed) {
+    const relPosixPath = path.relative(rootDir, item.dir).replace(/\\/g, "/");
+    installedRelPaths.add(relPosixPath);
     auditedNodeModules += 1;
     const pkg = JSON.parse(fs.readFileSync(item.pkgJsonPath, "utf8"));
     const pkgName = typeof pkg.name === "string" ? pkg.name : path.relative(nodeModulesDir, item.dir);
@@ -381,10 +397,16 @@ export function auditLicenses(rootDir = process.cwd()) {
       violations.push(`node_modules (${pkgName}): ${check.reason}`);
     } else {
       if (/\bMPL-2\.0\b/.test(check.expr)) {
-        const { licenseFiles, noticeFiles, readmeFiles, sourceHeaderFiles } = scanPackageLicenseAndNoticeFiles(
-          item.dir,
-          0
-        );
+        const { licenseFiles, noticeFiles, readmeFiles, sourceHeaderFiles, truncated } =
+          scanPackageLicenseAndNoticeFiles(
+            item.dir,
+            0,
+            { sourceHeaderCount: 0, truncated: false },
+            { maxDepth: Number.POSITIVE_INFINITY, maxSourceHeaders: Number.POSITIVE_INFINITY }
+          );
+        if (truncated) {
+          violations.push(`node_modules (${pkgName}): MPL-2.0 Exhibit B scan truncated unexpectedly`);
+        }
         for (const filePath of [...licenseFiles, ...noticeFiles, ...readmeFiles]) {
           try {
             const text = fs.readFileSync(filePath, "utf8");
@@ -414,16 +436,21 @@ export function auditLicenses(rootDir = process.cwd()) {
         const noticeResult = checkApacheNoticePreservation(item.dir, pkgName, rootDir);
         if (!noticeResult.ok) {
           violations.push(noticeResult.error);
-        } else if (noticeResult.preservedNotices.length > 0) {
+        } else if (noticeResult.preservedNotices.length > 0 && !devPackagePaths.has(relPosixPath)) {
           noticesToPreserve.push(...noticeResult.preservedNotices);
-          const relPosixPath = path.relative(rootDir, item.dir).replace(/\\/g, "/");
-          if (!devPackagePaths.has(relPosixPath)) {
-            runtimeApacheNotices.push(...noticeResult.preservedNotices);
-            runtimeApacheNoticeEntries.push(...noticeResult.preservedNoticeEntries);
-            runtimeApacheNoticePackages.add(pkgName.toLowerCase());
-          }
+          runtimeApacheNotices.push(...noticeResult.preservedNotices);
+          runtimeApacheNoticeEntries.push(...noticeResult.preservedNoticeEntries);
+          runtimeApacheNoticePackages.add(pkgName.toLowerCase());
         }
       }
+    }
+  }
+
+  for (const expectedPath of expectedNonOptionalPaths) {
+    if (!installedRelPaths.has(expectedPath)) {
+      violations.push(
+        `node_modules missing non-optional lockfile package "${expectedPath}" (cannot verify on-disk license/NOTICE files)`
+      );
     }
   }
 

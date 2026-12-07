@@ -668,7 +668,8 @@ export function resolveLinuxCgroupEventsPath(
 export function assertLinuxNonDumpable(options: {
   readonly platform?: NodeJS.Platform;
   readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly readProcStatus?: () => string;
+  readonly getUid?: () => number;
+  readonly statProcEnvironUid?: () => number;
   readonly logger?: Logger;
 } = {}): void {
   const platform = options.platform ?? process.platform;
@@ -677,32 +678,57 @@ export function assertLinuxNonDumpable(options: {
   }
   const env = options.env ?? process.env;
   const requireNonDumpable = env["NARIN_REQUIRE_NONDUMPABLE"] === "1";
-  let statusText = "";
+  const processUid = options.getUid
+    ? options.getUid()
+    : typeof process.getuid === "function"
+      ? process.getuid()
+      : 0;
+
+  if (processUid === 0) {
+    const ldPreload = env["LD_PRELOAD"] ?? "";
+    if (!ldPreload.includes("narin_nondumpable")) {
+      if (requireNonDumpable) {
+        throw new SecurityError(
+          "PR_SET_DUMPABLE=0 is required in production (root process without libnarin_nondumpable.so in LD_PRELOAD)",
+          { code: "PROCESS_DUMPABLE" }
+        );
+      }
+      options.logger?.warn("Root process is missing libnarin_nondumpable.so in LD_PRELOAD", {
+        uid: processUid
+      });
+    }
+    return;
+  }
+
+  let environUid: number;
   try {
-    statusText = options.readProcStatus ? options.readProcStatus() : fs.readFileSync("/proc/self/status", "utf8");
+    environUid = options.statProcEnvironUid
+      ? options.statProcEnvironUid()
+      : fs.statSync("/proc/self/environ").uid;
   } catch (err) {
     if (requireNonDumpable) {
       throw new SecurityError(
-        `PR_SET_DUMPABLE=0 verification failed: unable to read /proc/self/status (${err instanceof Error ? err.message : String(err)})`,
+        `PR_SET_DUMPABLE=0 verification failed: unable to stat /proc/self/environ (${err instanceof Error ? err.message : String(err)})`,
         { code: "PROCESS_DUMPABLE", cause: err }
       );
     }
-    options.logger?.warn("Unable to inspect /proc/self/status for Dumpable flag", {
+    options.logger?.warn("Unable to inspect /proc/self/environ ownership for non-dumpable check", {
       error: err instanceof Error ? err.message : String(err)
     });
     return;
   }
-  const match = /^Dumpable:\s*(\d+)/m.exec(statusText);
-  const dumpable = match?.[1] ?? "unknown";
-  if (dumpable !== "0") {
+
+  // On Linux (proc(5)/prctl(2)), PR_SET_DUMPABLE=0 causes the kernel to re-own
+  // /proc/<pid>/environ to root (uid 0) for non-root processes.
+  if (environUid !== 0) {
     if (requireNonDumpable) {
       throw new SecurityError(
-        `PR_SET_DUMPABLE=0 is required in production (Dumpable=${dumpable}); preload libnarin_nondumpable.so`,
+        `PR_SET_DUMPABLE=0 is required in production (/proc/self/environ uid=${environUid}); preload libnarin_nondumpable.so`,
         { code: "PROCESS_DUMPABLE" }
       );
     }
     options.logger?.warn("Process is dumpable on Linux; child processes may inspect /proc/$PPID/environ", {
-      dumpable
+      environUid
     });
   }
 }
@@ -1094,6 +1120,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       toolRegistry,
       evidenceStore,
       outboxDispatcher,
+      loopBreaker,
       workerBridge: lateBridge.port,
       ...(effectiveCouncilRunSpeakerRound
         ? { councilArbiter, councilRunSpeakerRound: effectiveCouncilRunSpeakerRound }
@@ -1153,6 +1180,7 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
       verifyUpgradeToken,
       quotaPool,
       config,
+      sourceUrl: config.mcp.sourceUrl,
       enabled: config.bridge.enabled,
       reconcileDeadlineMs: config.reconcileDeadlineMs,
       clock,
@@ -1829,9 +1857,10 @@ export async function startNarinDaemon(options: StartNarinDaemonOptions = {}): P
     const handleCommand = (cmd: InboundChannelCommand): Promise<string> => {
       const p = executeInboundCommand(cmd);
       inFlightCommands.add(p);
-      void p.finally(() => {
+      const cleanup = (): void => {
         inFlightCommands.delete(p);
-      });
+      };
+      p.then(cleanup, cleanup);
       return p;
     };
 

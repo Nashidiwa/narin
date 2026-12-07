@@ -1094,7 +1094,8 @@ export function createNarinOpsDaemon(options: NarinOpsDaemonOptions = {}): Narin
 
     server = netServer;
 
-    const useSystemdFd = env.LISTEN_FDS === "1";
+    const useSystemdFd =
+      env.LISTEN_FDS === "1" && (env.LISTEN_PID === undefined || env.LISTEN_PID === String(process.pid));
     await new Promise<void>((resolve, reject) => {
       netServer.once("error", reject);
       if (useSystemdFd) {

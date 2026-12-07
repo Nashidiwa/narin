@@ -27,6 +27,7 @@ import {
   type LlmConversationMessage,
   type LlmPrivacyTier,
   type Logger,
+  type ReadTx,
   type SourceChannel,
   type ToolExecutionContext,
   type UserIntentProvenance,
@@ -41,8 +42,10 @@ import {
   type VerifiedEvidenceHeader
 } from "../01-runtime-and-storage/index.ts";
 import {
+  LoopBreakerInternalReasonSchema,
   createExecutionSlotLock,
   createOutboxDispatcher,
+  type LoopBreaker,
   type OutboxDispatcher
 } from "../02-guardrails-and-recovery/index.ts";
 import { AgentStatusSchema } from "../03-governance-and-memory/index.ts";
@@ -268,6 +271,7 @@ export type TurnRunnerOptions = {
   readonly toolRegistry: ToolRegistry;
   readonly evidenceStore: EvidenceStore;
   readonly outboxDispatcher?: OutboxDispatcher;
+  readonly loopBreaker?: LoopBreaker;
   readonly workerBridge?: WorkerBridgePort;
   readonly councilArbiter?: CouncilArbiter;
   readonly councilRunSpeakerRound?: CouncilSpeakerRoundFn;
@@ -692,6 +696,40 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           };
         }
 
+        if (options.loopBreaker && task.llm_turn_count > 0) {
+          const parsedInternal = LoopBreakerInternalReasonSchema.safeParse(task.status_reason);
+          const lb = options.loopBreaker.checkAndRecord(
+            {
+              taskId: task.task_id,
+              projectId: task.project_id,
+              sourceChannel: task.source_channel as SourceChannel,
+              dedupFingerprint: task.dedup_fingerprint,
+              priority: task.priority,
+              internalReason: parsedInternal.success ? parsedInternal.data : null,
+              nowMs
+            },
+            wtx
+          );
+          if (!lb.allowed) {
+            const lbReason = `LOOP_BREAKER_${(lb.trippedScope ?? "task").toUpperCase()}`;
+            taskRepo.transitionStatus(
+              {
+                task_id: task.task_id,
+                status: TaskStatus.QUARANTINED_MANUAL,
+                status_reason: lbReason,
+                updated_at: nowMs
+              },
+              wtx
+            );
+            return {
+              kind: "quarantined",
+              task,
+              reason: lbReason,
+              tier: parsedInput.tier ?? task.requested_tier
+            };
+          }
+        }
+
         const candidateAgentId = parsedInput.agentId ?? task.agent_id;
         let resolvedAgentId: string | null = candidateAgentId;
         let agentDefaultTier: AgentTierType = task.requested_tier;
@@ -953,6 +991,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         evidencePathOverride?: string | null
       ): void => {
         session.withWriteTx((wtx) => {
+          const cur = executionRepo.getById(preTurn.execId, wtx);
+          if (!cur || cur.status !== ExecutionStatus.RUNNING) {
+            return;
+          }
           executionRepo.complete(
             {
               exec_id: preTurn.execId,
@@ -1019,8 +1061,66 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         let remoteDispatched = false;
         let remoteDispatchOutcome: RemoteDispatchOutcome | null = null;
 
+        const readActiveState = (
+          tx: ReadTx | WriteTx
+        ): { readonly taskStatus: TaskStatus; readonly execStatus: ExecutionStatus } => {
+          const rowTask = taskRepo.getById(preTurn.task.task_id, tx);
+          const rowExec = executionRepo.getById(preTurn.execId, tx);
+          return {
+            taskStatus: (rowTask?.status ?? TaskStatus.FAILED) as TaskStatus,
+            execStatus: (rowExec?.status ?? ExecutionStatus.FAILED) as ExecutionStatus
+          };
+        };
+
+        const buildAbortedExternallyResult = (
+          currentTaskStatus: TaskStatus,
+          verifiedHeader: VerifiedEvidenceHeader | null = null
+        ): RunTurnResult => {
+          const privacyTierNow = buildTurnLlmPrivacyFields(
+            turnState,
+            parsedInput.privacyTier ?? options.configuredPrivacyTier
+          ).privacy_tier;
+          return {
+            taskId: preTurn.task.task_id,
+            execId: preTurn.execId,
+            idempotencyKey: preTurn.idempotencyKey,
+            status: currentTaskStatus,
+            quarantined: currentTaskStatus === TaskStatus.QUARANTINED_MANUAL,
+            vetoed: currentTaskStatus === TaskStatus.VETO_BLOCKING,
+            reason: "ABORTED_EXTERNALLY",
+            tier: currentTier,
+            taintedContext: turnState.tainted_context,
+            privacyTier: privacyTierNow,
+            llmCalls: 1,
+            llmResult,
+            toolResults,
+            escalated: escalatedThisTurn,
+            remoteDispatched,
+            remoteDispatch: remoteDispatchOutcome,
+            councilResult: null,
+            auditorResult: null,
+            evidenceVerified: verifiedHeader
+          };
+        };
+
+        const initialActive = session.withReadTx(readActiveState);
+        if (
+          initialActive.taskStatus !== TaskStatus.RUNNING ||
+          initialActive.execStatus !== ExecutionStatus.RUNNING
+        ) {
+          return buildAbortedExternallyResult(initialActive.taskStatus);
+        }
+
         const allowedToolSet = new Set(preTurn.allowedTools);
         for (const toolCall of llmResult.tool_calls) {
+          const loopActive = session.withReadTx(readActiveState);
+          if (
+            loopActive.taskStatus !== TaskStatus.RUNNING ||
+            loopActive.execStatus !== ExecutionStatus.RUNNING
+          ) {
+            return buildAbortedExternallyResult(loopActive.taskStatus);
+          }
+
           if (preTurn.hasExplicitAllowlist && !allowedToolSet.has(toolCall.name)) {
             throw new SecurityError(
               `Agent "${preTurn.resolvedAgentId ?? "unknown"}" is not permitted to invoke tool "${toolCall.name}"`,
@@ -1178,6 +1278,13 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
 
         // Handle explicit remote Antigravity dispatch request attached to this turn.
         if (parsedInput.remoteDispatch !== undefined) {
+          const dispatchActive = session.withReadTx(readActiveState);
+          if (
+            dispatchActive.taskStatus !== TaskStatus.RUNNING ||
+            dispatchActive.execStatus !== ExecutionStatus.RUNNING
+          ) {
+            return buildAbortedExternallyResult(dispatchActive.taskStatus);
+          }
           assertToolExecutionAllowed(turnState, {
             name: "dispatch_antigravity",
             mutating: true,
@@ -1219,7 +1326,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         // complete this local_turn execution while keeping the task in RUNNING.
         if (remoteDispatched || (escalatedThisTurn && rawInput.markCompleted !== true) || !parsedInput.markCompleted) {
           const finishMs = clock.nowMs();
-          session.withWriteTx((wtx) => {
+          const earlyActive = session.withWriteTx((wtx) => {
+            const active = readActiveState(wtx);
+            if (active.taskStatus !== TaskStatus.RUNNING || active.execStatus !== ExecutionStatus.RUNNING) {
+              return active;
+            }
             executionRepo.complete(
               {
                 exec_id: preTurn.execId,
@@ -1229,7 +1340,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
               },
               wtx
             );
+            return active;
           });
+          if (earlyActive.taskStatus !== TaskStatus.RUNNING || earlyActive.execStatus !== ExecutionStatus.RUNNING) {
+            return buildAbortedExternallyResult(earlyActive.taskStatus);
+          }
 
           return {
             taskId: preTurn.task.task_id,
@@ -1270,7 +1385,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             const failMs = clock.nowMs();
             const quarantineReason =
               midRunAgent?.status === "disabled" ? "AGENT_DISABLED" : "AGENT_NOT_FOUND";
-            session.withWriteTx((wtx) => {
+            const midRunActive = session.withWriteTx((wtx) => {
+              const active = readActiveState(wtx);
+              if (active.taskStatus !== TaskStatus.RUNNING || active.execStatus !== ExecutionStatus.RUNNING) {
+                return active;
+              }
               executionRepo.complete(
                 {
                   exec_id: preTurn.execId,
@@ -1290,7 +1409,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
                 },
                 wtx
               );
+              return active;
             });
+            if (midRunActive.taskStatus !== TaskStatus.RUNNING || midRunActive.execStatus !== ExecutionStatus.RUNNING) {
+              return buildAbortedExternallyResult(midRunActive.taskStatus);
+            }
 
             return {
               taskId: preTurn.task.task_id,
@@ -1322,7 +1445,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           if (resolvedEvidencePath === null) {
             const failMs = clock.nowMs();
             const msg = "Evidence Gate blocked completion: evidencePath is required";
-            session.withWriteTx((wtx) => {
+            const missingEvActive = session.withWriteTx((wtx) => {
+              const active = readActiveState(wtx);
+              if (active.taskStatus !== TaskStatus.RUNNING || active.execStatus !== ExecutionStatus.RUNNING) {
+                return active;
+              }
               executionRepo.complete(
                 {
                   exec_id: preTurn.execId,
@@ -1342,7 +1469,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
                 },
                 wtx
               );
+              return active;
             });
+            if (missingEvActive.taskStatus !== TaskStatus.RUNNING || missingEvActive.execStatus !== ExecutionStatus.RUNNING) {
+              return buildAbortedExternallyResult(missingEvActive.taskStatus);
+            }
 
             return {
               taskId: preTurn.task.task_id,
@@ -1379,7 +1510,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
                   : "EVIDENCE_VERIFY_ERROR";
             const msg = err instanceof Error ? err.message : String(err);
 
-            session.withWriteTx((wtx) => {
+            const verifyActive = session.withWriteTx((wtx) => {
+              const active = readActiveState(wtx);
+              if (active.taskStatus !== TaskStatus.RUNNING || active.execStatus !== ExecutionStatus.RUNNING) {
+                return active;
+              }
               executionRepo.complete(
                 {
                   exec_id: preTurn.execId,
@@ -1400,7 +1535,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
                 },
                 wtx
               );
+              return active;
             });
+            if (verifyActive.taskStatus !== TaskStatus.RUNNING || verifyActive.execStatus !== ExecutionStatus.RUNNING) {
+              return buildAbortedExternallyResult(verifyActive.taskStatus);
+            }
 
             return {
               taskId: preTurn.task.task_id,
@@ -1431,7 +1570,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             const errorCode = "EVIDENCE_NONZERO_EXIT";
             const msg = `Evidence header reported non-zero exit_code=${nonZeroExitCode}`;
 
-            session.withWriteTx((wtx) => {
+            const nonZeroActive = session.withWriteTx((wtx) => {
+              const active = readActiveState(wtx);
+              if (active.taskStatus !== TaskStatus.RUNNING || active.execStatus !== ExecutionStatus.RUNNING) {
+                return active;
+              }
               executionRepo.complete(
                 {
                   exec_id: preTurn.execId,
@@ -1453,7 +1596,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
                 },
                 wtx
               );
+              return active;
             });
+            if (nonZeroActive.taskStatus !== TaskStatus.RUNNING || nonZeroActive.execStatus !== ExecutionStatus.RUNNING) {
+              return buildAbortedExternallyResult(nonZeroActive.taskStatus, evidenceVerified);
+            }
 
             return {
               taskId: preTurn.task.task_id,
@@ -1482,7 +1629,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         const failClosedQuarantine = (errorCode: string, errorSummary: string): RunTurnResult => {
           const failMs = clock.nowMs();
           const verifiedHeader = evidenceVerified;
-          session.withWriteTx((wtx) => {
+          const quarantineActive = session.withWriteTx((wtx) => {
+            const active = readActiveState(wtx);
+            if (active.taskStatus !== TaskStatus.RUNNING || active.execStatus !== ExecutionStatus.RUNNING) {
+              return active;
+            }
             executionRepo.complete(
               {
                 exec_id: preTurn.execId,
@@ -1504,7 +1655,14 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
               },
               wtx
             );
+            return active;
           });
+          if (
+            quarantineActive.taskStatus !== TaskStatus.RUNNING ||
+            quarantineActive.execStatus !== ExecutionStatus.RUNNING
+          ) {
+            return buildAbortedExternallyResult(quarantineActive.taskStatus, verifiedHeader);
+          }
           return {
             taskId: preTurn.task.task_id,
             execId: preTurn.execId,

@@ -241,12 +241,16 @@ export function assertToolExecutionAllowed(
       );
     }
   }
-  if (turnState.tainted_context !== false && descriptor.mutating && !descriptor.allowedWhenTainted) {
+  if (
+    turnState.tainted_context !== false &&
+    !descriptor.allowedWhenTainted &&
+    (descriptor.mutating || turnState.tier === "fast")
+  ) {
     throw new SecurityError(
-      `SecurityError: TAINTED_CONTEXT_BLOCKED for mutating tool "${descriptor.name}"`,
+      `SecurityError: TAINTED_CONTEXT_BLOCKED for tool "${descriptor.name}"`,
       {
         code: "TAINTED_CONTEXT_BLOCKED",
-        details: { toolName: descriptor.name, taintedContext: true }
+        details: { toolName: descriptor.name, taintedContext: true, tier: turnState.tier }
       }
     );
   }

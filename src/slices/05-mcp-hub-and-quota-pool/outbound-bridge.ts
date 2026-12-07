@@ -2,6 +2,7 @@ import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import {
+  DEFAULT_SOURCE_URL,
   ExecutionKind,
   ExecutionStatus,
   GuardrailError,
@@ -26,8 +27,10 @@ import {
   type WriteTx
 } from "../../shared/index.ts";
 import {
+  HEADER_BYTES,
   createStorageRepositories,
-  type EvidenceStore
+  type EvidenceStore,
+  type VerifiedEvidenceHeader
 } from "../01-runtime-and-storage/index.ts";
 import {
   enforceReconcileDeadlines,
@@ -116,6 +119,7 @@ export type OutboundBridgeOptions = {
   readonly verifyUpgradeToken: BridgeAuthVerifier;
   readonly quotaPool?: QuotaPoolService;
   readonly config?: Pick<NarinConfig, "bridge" | "reconcileDeadlineMs">;
+  readonly sourceUrl?: string;
   readonly enabled?: boolean;
   readonly path?: string;
   readonly maxPayloadBytes?: number;
@@ -273,7 +277,7 @@ function resolveBearerHeader(request: IncomingMessage): string | undefined {
   return raw;
 }
 
-function rejectHttpUpgrade(socket: Duplex, statusCode: number, reason: string): void {
+function rejectHttpUpgrade(socket: Duplex, statusCode: number, reason: string, sourceUrl: string): void {
   if (socket.destroyed || socket.writableEnded) {
     return;
   }
@@ -297,6 +301,7 @@ function rejectHttpUpgrade(socket: Duplex, statusCode: number, reason: string): 
     `HTTP/1.1 ${statusCode} ${statusText}\r\n` +
       "Content-Type: text/plain; charset=utf-8\r\n" +
       `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n` +
+      `Link: <${sourceUrl}>; rel="source"\r\n` +
       "Connection: close\r\n\r\n" +
       body
   );
@@ -393,6 +398,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
   const repos = createStorageRepositories(session);
 
   const enabled = options.enabled ?? options.config?.bridge.enabled ?? true;
+  const sourceUrl = options.sourceUrl ?? DEFAULT_SOURCE_URL;
   const bridgePath = options.path ?? BRIDGE_WS_PATH;
   const maxPayloadBytes = options.maxPayloadBytes ?? BRIDGE_MAX_PAYLOAD_BYTES;
   const helloTimeoutMs = options.helloTimeoutMs ?? DEFAULT_HELLO_TIMEOUT_MS;
@@ -1042,8 +1048,6 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       return;
     }
 
-    markFinalizedExecId(result.exec_id);
-
     const safeCommand = result.command.trim().length > 0 ? result.command : "agy-remote";
     const finishedIso = new Date(result.finished_at_ms).toISOString();
     const writer = evidenceStore.openWriter(result.exec_id, safeCommand, {
@@ -1057,53 +1061,156 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     }
     writer.finalize(result.exit_code, finishedIso);
 
+    let verifiedHeader: VerifiedEvidenceHeader | null = null;
+    let evidenceVerifyError: string | null = null;
+    try {
+      verifiedHeader = evidenceStore.verifyEvidenceHeader(writer.filePath);
+    } catch (err) {
+      evidenceVerifyError = err instanceof Error ? err.message : String(err);
+    }
+
+    const evidenceGatePassed =
+      result.status === "SUCCEEDED" &&
+      result.exit_code === 0 &&
+      verifiedHeader !== null &&
+      verifiedHeader.exitCode === 0 &&
+      verifiedHeader.byteSize > HEADER_BYTES;
+
     const mapped = mapResultToExecutionStatus(result.status);
+    const effectiveExecStatus =
+      result.status === "SUCCEEDED" && !evidenceGatePassed ? ExecutionStatus.FAILED : mapped.execStatus;
+    const effectiveErrorCode =
+      result.status === "SUCCEEDED" && !evidenceGatePassed
+        ? "EVIDENCE_GATE_FAILED"
+        : mapped.errorCode;
+    const effectiveErrorSummary =
+      result.status === "SUCCEEDED" && !evidenceGatePassed
+        ? evidenceVerifyError ??
+          (result.exit_code !== 0
+            ? `Completion Evidence Gate rejected non-zero exit_code=${result.exit_code}`
+            : "Completion Evidence Gate rejected empty 0-byte evidence body")
+        : result.status === "SUCCEEDED"
+          ? null
+          : result.summary || null;
+
     session.withWriteTx((wtx) => {
       const dbExec = repos.executions.getById(result.exec_id, wtx);
       if (dbExec) {
+        if (evidenceGatePassed) {
+          wtx
+            .prepare(
+              `UPDATE outbox_effects
+               SET status = 'ACKED',
+                   external_ack_at = COALESCE(external_ack_at, ?),
+                   updated_at = ?
+               WHERE exec_id = ?
+                 AND effect_kind = 'antigravity_dispatch'
+                 AND status IN ('PENDING', 'DISPATCHING')`
+            )
+            .run(result.finished_at_ms, result.finished_at_ms, result.exec_id);
+        }
+
         repos.executions.complete(
           {
             exec_id: result.exec_id,
-            status: mapped.execStatus,
+            status: effectiveExecStatus,
             finished_at: result.finished_at_ms,
             evidence_path: writer.filePath,
             exit_code: result.exit_code,
             remote_job_id: result.job_id,
-            error_code: mapped.errorCode,
-            error_summary: result.status === "SUCCEEDED" ? null : result.summary || null
+            error_code: effectiveErrorCode,
+            error_summary: effectiveErrorSummary
           },
           wtx
         );
 
         const dbTask = repos.tasks.getById(dbExec.task_id, wtx);
-        if (dbTask && dbTask.status === TaskStatus.RECONCILING) {
-          repos.tasks.transitionStatus(
-            {
-              task_id: dbTask.task_id,
-              status: result.status === "SUCCEEDED" ? TaskStatus.COMPLETED : TaskStatus.FAILED,
-              reconcile_deadline_ms: null,
-              status_reason:
-                result.status === "SUCCEEDED" ? "RECONCILED_JOB_SUCCEEDED" : "RECONCILED_JOB_FAILED",
-              completed_at: result.finished_at_ms,
-              updated_at: result.finished_at_ms
-            },
-            wtx
-          );
+        if (
+          dbTask &&
+          (dbTask.status === TaskStatus.RECONCILING || dbTask.status === TaskStatus.RUNNING)
+        ) {
+          const wasReconciling = dbTask.status === TaskStatus.RECONCILING;
+          if (evidenceGatePassed) {
+            const pendingActionOutbox = wtx
+              .prepare(
+                `SELECT 1
+                 FROM outbox_effects
+                 WHERE task_id = ?
+                   AND effect_kind NOT IN ('discord_notice', 'http_callback')
+                   AND status IN ('AWAITING_APPROVAL', 'PENDING', 'DISPATCHING')
+                 LIMIT 1`
+              )
+              .get(dbTask.task_id);
+            const activeSiblingExecution = wtx
+              .prepare(
+                `SELECT 1
+                 FROM executions
+                 WHERE task_id = ?
+                   AND exec_id != ?
+                   AND status IN ('RUNNING', 'RECONCILING')
+                 LIMIT 1`
+              )
+              .get(dbTask.task_id, result.exec_id);
+
+            if (pendingActionOutbox === undefined && activeSiblingExecution === undefined) {
+              repos.tasks.transitionStatus(
+                {
+                  task_id: dbTask.task_id,
+                  status: TaskStatus.COMPLETED,
+                  reconcile_deadline_ms: null,
+                  status_reason: wasReconciling ? "RECONCILED_JOB_SUCCEEDED" : "REMOTE_JOB_SUCCEEDED",
+                  completed_at: result.finished_at_ms,
+                  updated_at: result.finished_at_ms
+                },
+                wtx
+              );
+            } else if (wasReconciling) {
+              repos.tasks.transitionStatus(
+                {
+                  task_id: dbTask.task_id,
+                  status: TaskStatus.RUNNING,
+                  reconcile_deadline_ms: null,
+                  status_reason: "RECONCILED_RUNNING",
+                  updated_at: result.finished_at_ms
+                },
+                wtx
+              );
+            }
+          } else {
+            repos.tasks.transitionStatus(
+              {
+                task_id: dbTask.task_id,
+                status: TaskStatus.FAILED,
+                reconcile_deadline_ms: null,
+                status_reason:
+                  result.status === "SUCCEEDED"
+                    ? "EVIDENCE_GATE_FAILED"
+                    : wasReconciling
+                      ? "RECONCILED_JOB_FAILED"
+                      : "REMOTE_JOB_FAILED",
+                completed_at: result.finished_at_ms,
+                updated_at: result.finished_at_ms
+              },
+              wtx
+            );
+          }
         }
       }
 
-      if (result.status === "SUCCEEDED") {
+      if (evidenceGatePassed) {
         resetAccountOpaqueErrors(wtx, result.account_id, result.finished_at_ms);
         clearQuotaSleepAlertIfEmpty(wtx, result.finished_at_ms);
       }
     });
+
+    markFinalizedExecId(result.exec_id);
 
     completeListeners.emit({
       job_id: result.job_id,
       exec_id: result.exec_id,
       idempotency_key: result.idempotency_key,
       account_id: result.account_id,
-      status: result.status,
+      status: evidenceGatePassed ? result.status : "FAILED",
       exit_code: result.exit_code,
       command: result.command,
       summary: result.summary,
@@ -1144,8 +1251,6 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       return;
     }
 
-    markFinalizedExecId(frame.exec_id);
-
     const vpsNowMs = clock.nowMs();
     session.withWriteTx((wtx) => {
       const exhaustion = quotaPool.recordQuotaExhaustion(
@@ -1183,6 +1288,8 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
         .prepare("UPDATE tasks SET reconcile_deadline_ms = NULL WHERE task_id = ? AND status != 'RECONCILING'")
         .run(dbExec.task_id);
     });
+
+    markFinalizedExecId(frame.exec_id);
 
     quotaExhaustedListeners.emit({
       job_id: frame.job_id,
@@ -1227,8 +1334,6 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       return;
     }
 
-    markFinalizedExecId(frame.exec_id);
-
     const nowMs = clock.nowMs();
     session.withWriteTx((wtx) => {
       repos.executions.complete(
@@ -1262,6 +1367,8 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       );
     });
 
+    markFinalizedExecId(frame.exec_id);
+
     pausedSleepListeners.emit({
       job_id: frame.job_id,
       exec_id: frame.exec_id,
@@ -1278,10 +1385,30 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
     options?: { readonly allowUnassignedReconciling?: boolean }
   ): void => {
     if ((frame.state === "COMPLETED" || frame.state === "FAILED" || frame.state === "ABORTED") && frame.result) {
+      if (frame.result.idempotency_key !== frame.idempotency_key || frame.result.job_id !== frame.job_id) {
+        logger?.warn("Rejected QUERY_JOB_RESPONSE with mismatched nested result correlation", {
+          workerId: senderWorkerId,
+          frameJobId: frame.job_id,
+          resultJobId: frame.result.job_id,
+          frameKey: frame.idempotency_key,
+          resultKey: frame.result.idempotency_key
+        });
+        return;
+      }
       applyJobCompletion(frame.result, senderWorkerId, options);
       return;
     }
     if (frame.state === "QUOTA_EXHAUSTED" && frame.quota) {
+      if (frame.quota.idempotency_key !== frame.idempotency_key || frame.quota.job_id !== frame.job_id) {
+        logger?.warn("Rejected QUERY_JOB_RESPONSE with mismatched nested quota correlation", {
+          workerId: senderWorkerId,
+          frameJobId: frame.job_id,
+          quotaJobId: frame.quota.job_id,
+          frameKey: frame.idempotency_key,
+          quotaKey: frame.quota.idempotency_key
+        });
+        return;
+      }
       applyQuotaExhausted(frame.quota, senderWorkerId, options);
       return;
     }
@@ -1372,6 +1499,17 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       logger?.warn("Rejected QUERY_JOB_RESPONSE from mismatched worker socket", {
         workerId: workerSession.workerId,
         requestId: frame.request_id
+      });
+      return;
+    }
+    if (frame.idempotency_key !== pending.idempotencyKey || frame.job_id !== pending.jobId) {
+      logger?.warn("Rejected QUERY_JOB_RESPONSE with mismatched idempotency_key or job_id", {
+        workerId: workerSession.workerId,
+        requestId: frame.request_id,
+        expectedJobId: pending.jobId,
+        actualJobId: frame.job_id,
+        expectedKey: pending.idempotencyKey,
+        actualKey: frame.idempotency_key
       });
       return;
     }
@@ -1851,17 +1989,17 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
         return false;
       }
       if (closing) {
-        rejectHttpUpgrade(socket, 503, "Bridge shutting down");
+        rejectHttpUpgrade(socket, 503, "Bridge shutting down", sourceUrl);
         return true;
       }
       if (!enabled) {
-        rejectHttpUpgrade(socket, 503, "Outbound bridge disabled");
+        rejectHttpUpgrade(socket, 503, "Outbound bridge disabled", sourceUrl);
         return true;
       }
 
       const authHeader = resolveBearerHeader(request);
       if (!authHeader || !/^Bearer\s+\S+/i.test(authHeader)) {
-        rejectHttpUpgrade(socket, 401, "Missing Bearer token");
+        rejectHttpUpgrade(socket, 401, "Missing Bearer token", sourceUrl);
         return true;
       }
 
@@ -1870,21 +2008,26 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
         token = await options.verifyUpgradeToken(authHeader);
       } catch (err) {
         const status = extractAuthFailureStatus(err);
-        rejectHttpUpgrade(socket, status, status === 403 ? "Insufficient scope" : "Invalid Bearer token");
+        rejectHttpUpgrade(
+          socket,
+          status,
+          status === 403 ? "Insufficient scope" : "Invalid Bearer token",
+          sourceUrl
+        );
         return true;
       }
 
       if (!token) {
-        rejectHttpUpgrade(socket, 401, "Invalid Bearer token");
+        rejectHttpUpgrade(socket, 401, "Invalid Bearer token", sourceUrl);
         return true;
       }
       if (!token.scopes.includes("bridge_worker")) {
-        rejectHttpUpgrade(socket, 403, "bridge_worker scope required");
+        rejectHttpUpgrade(socket, 403, "bridge_worker scope required", sourceUrl);
         return true;
       }
 
       if (getPreHelloCount(token.id) >= maxPreHelloSocketsPerToken) {
-        rejectHttpUpgrade(socket, 429, "Too many pending bridge handshakes");
+        rejectHttpUpgrade(socket, 429, "Too many pending bridge handshakes", sourceUrl);
         return true;
       }
 
@@ -1922,7 +2065,7 @@ export function createOutboundBridge(options: OutboundBridgeOptions): OutboundBr
       } catch (err) {
         socket.off("close", releasePending);
         releasePending();
-        rejectHttpUpgrade(socket, 400, err instanceof Error ? err.message : "Upgrade failed");
+        rejectHttpUpgrade(socket, 400, err instanceof Error ? err.message : "Upgrade failed", sourceUrl);
       }
 
       return true;

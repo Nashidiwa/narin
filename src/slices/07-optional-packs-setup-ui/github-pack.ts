@@ -1378,7 +1378,7 @@ export function createGitHubPort(options: CreateGitHubPortOptions = {}): GitHubP
         tainted: true,
         items: res.items.slice(0, clampedLimit).map((item) => ({
           full_name: item.full_name,
-          html_url: item.html_url,
+          html_url: new URL(item.html_url).toString(),
           description: item.description ?? null,
           stars: item.stargazers_count
         }))

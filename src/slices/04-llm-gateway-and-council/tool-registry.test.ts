@@ -635,4 +635,38 @@ describe("04/tool-registry Zod v4 schema compilation, fast Capability Lock & tai
     );
     assert.equal(mutatingRan, false);
   });
+
+  it("blocks non-mutating fast-tier tools with allowedWhenTainted=false at runtime when tainted", async () => {
+    let executed = false;
+    const registry = createToolRegistry();
+    registry.registerBuiltin({
+      name: "get_status",
+      description: "Read status disallowed while tainted",
+      inputSchema: z.object({}),
+      mutating: false,
+      allowedWhenTainted: false,
+      async execute() {
+        executed = true;
+        return { ok: true };
+      }
+    });
+
+    const taintedFastTurn = makeTurnState({ tier: AgentTier.FAST, tainted_context: true });
+    assert.deepEqual(
+      registry.compileToolsForLlm(AgentTier.FAST, ["get_status"], taintedFastTurn),
+      []
+    );
+    await assert.rejects(
+      () =>
+        registry.executeTool(
+          "get_status",
+          {},
+          makeExecCtx(true),
+          taintedFastTurn,
+          new AbortController().signal
+        ),
+      (err: unknown) => err instanceof SecurityError && err.code === "TAINTED_CONTEXT_BLOCKED"
+    );
+    assert.equal(executed, false);
+  });
 });

@@ -574,11 +574,30 @@ export function createHybridRouter(options: HybridRouterOptions): HybridRouter {
   const sourceUrl = options.sourceUrl ?? DEFAULT_SOURCE_URL;
   const appVersion = options.appVersion ?? DEFAULT_APP_VERSION;
   const provider = options.provider ?? DEFAULT_PROVIDER;
-  const taskWindowMs = options.loopBreakerLimits?.taskMs ?? DEFAULT_LOOP_BREAKER_LIMITS.taskMs;
+  const taskWindowMs =
+    options.loopBreakerLimits?.taskMs ??
+    options.loopBreaker?.limits?.taskMs ??
+    DEFAULT_LOOP_BREAKER_LIMITS.taskMs;
   const externalPrRateLimits = options.externalPrRateLimits ?? { maxPerHour: 2, maxPerDay: 5 };
 
   const projectRepo = createProjectRepo(session);
   const taskRepo = createTaskRepo(session);
+
+  const clearQuotaSleepAlertsIfNoneRemaining = (tx: WriteTx, timestampMs: number): void => {
+    const remaining = tx.prepare("SELECT 1 FROM tasks WHERE status = 'SLEEPING_QUOTA' LIMIT 1").get();
+    if (!remaining) {
+      tx.prepare(
+        `INSERT INTO daemon_meta (meta_key, meta_value, updated_at)
+         VALUES ('quota_sleep_alert_active', '0', ?)
+         ON CONFLICT(meta_key) DO UPDATE SET meta_value = '0', updated_at = excluded.updated_at`
+      ).run(timestampMs);
+      tx.prepare(
+        `INSERT INTO daemon_meta (meta_key, meta_value, updated_at)
+         VALUES ('discord_quota_sleep_alert_sent', '0', ?)
+         ON CONFLICT(meta_key) DO UPDATE SET meta_value = '0', updated_at = excluded.updated_at`
+      ).run(timestampMs);
+    }
+  };
 
   const handleDeterministicCommand = (
     parsedCmd: ParsedDeterministicCommand,
@@ -774,6 +793,9 @@ export function createHybridRouter(options: HybridRouterOptions): HybridRouter {
         ).run(nowMs, taskId);
 
         const resetWindows = loopBreaker.resetTaskWindow(taskId, tx);
+        if (taskRow.status === TaskStatus.SLEEPING_QUOTA) {
+          clearQuotaSleepAlertsIfNoneRemaining(tx, nowMs);
+        }
 
         return {
           taskId,
@@ -850,19 +872,7 @@ export function createHybridRouter(options: HybridRouterOptions): HybridRouter {
         ).run(nowMs, taskId);
 
         if (taskRow.status === TaskStatus.SLEEPING_QUOTA) {
-          const remaining = tx.prepare("SELECT 1 FROM tasks WHERE status = 'SLEEPING_QUOTA' LIMIT 1").get();
-          if (!remaining) {
-            tx.prepare(
-              `INSERT INTO daemon_meta (meta_key, meta_value, updated_at)
-               VALUES ('quota_sleep_alert_active', '0', ?)
-               ON CONFLICT(meta_key) DO UPDATE SET meta_value = '0', updated_at = excluded.updated_at`
-            ).run(nowMs);
-            tx.prepare(
-              `INSERT INTO daemon_meta (meta_key, meta_value, updated_at)
-               VALUES ('discord_quota_sleep_alert_sent', '0', ?)
-               ON CONFLICT(meta_key) DO UPDATE SET meta_value = '0', updated_at = excluded.updated_at`
-            ).run(nowMs);
-          }
+          clearQuotaSleepAlertsIfNoneRemaining(tx, nowMs);
         }
 
         return {

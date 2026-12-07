@@ -81,6 +81,18 @@ function writeAllSync(fd: number, buf: Buffer, pos: number): void {
   }
 }
 
+function readAllSync(fd: number, buf: Buffer, pos: number): number {
+  let totalRead = 0;
+  while (totalRead < buf.length) {
+    const chunk = fs.readSync(fd, buf, totalRead, buf.length - totalRead, pos + totalRead);
+    if (chunk === 0) {
+      break;
+    }
+    totalRead += chunk;
+  }
+  return totalRead;
+}
+
 /**
  * Flushes directory entries on POSIX filesystems and safely no-ops on win32 or EPERM/EINVAL.
  */
@@ -371,12 +383,18 @@ export function createEvidenceStore(options: EvidenceStoreOptions): EvidenceStor
         }
 
         const buf = Buffer.alloc(HEADER_BYTES);
-        const bytesRead = fs.readSync(fd, buf, 0, HEADER_BYTES, 0);
+        const bytesRead = readAllSync(fd, buf, 0);
         if (bytesRead < HEADER_BYTES) {
           throw new EvidenceError(`Short evidence header read (${bytesRead} < ${HEADER_BYTES})`);
         }
+        if (buf[23] !== 0x0a || buf[63] !== 0x0a || buf[HEADER_BYTES - 1] !== 0x0a) {
+          throw new EvidenceError("Invalid 512-byte offset-0 3-line evidence header framing");
+        }
 
         const lines = buf.toString("utf8").split("\n");
+        if (lines.length !== 4 || lines[3] !== "") {
+          throw new EvidenceError("Invalid 512-byte offset-0 3-line evidence header line count");
+        }
         const exitMatch = (lines[0] ?? "").match(EXIT_CODE_LINE_RE);
         const tsMatch = (lines[1] ?? "").match(UTC_ISO_LINE_RE);
         const cmdLine = (lines[2] ?? "").trim();

@@ -561,9 +561,10 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
         return false;
       }
       const rawHost = typeof req.headers.host === "string" ? req.headers.host.trim().toLowerCase() : "";
+      const expectedProtocol = options.http.tls.enabled ? "https:" : "http:";
       try {
         const originUrl = new URL(rawOrigin);
-        if (originUrl.host.toLowerCase() !== rawHost) {
+        if (originUrl.protocol !== expectedProtocol || originUrl.host.toLowerCase() !== rawHost) {
           return false;
         }
       } catch {
@@ -1320,7 +1321,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
   server.on("upgrade", (req, socket, head) => {
     if (!options.outboundBridge) {
       if (!socket.destroyed) {
-        socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        socket.write(`HTTP/1.1 404 Not Found\r\nLink: ${linkHeader}\r\nConnection: close\r\n\r\n`);
         socket.destroy();
       }
       return;
@@ -1330,7 +1331,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
       .handleUpgrade(req, socket, head)
       .then((handled) => {
         if (!handled && !socket.destroyed) {
-          socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+          socket.write(`HTTP/1.1 404 Not Found\r\nLink: ${linkHeader}\r\nConnection: close\r\n\r\n`);
           socket.destroy();
         }
       })
@@ -1339,7 +1340,7 @@ export function createHttpApiServer(options: HttpApiServerOptions): HttpApiServe
           error: err instanceof Error ? err.message : String(err)
         });
         if (!socket.destroyed) {
-          socket.write("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n");
+          socket.write(`HTTP/1.1 500 Internal Server Error\r\nLink: ${linkHeader}\r\nConnection: close\r\n\r\n`);
           socket.destroy();
         }
       });

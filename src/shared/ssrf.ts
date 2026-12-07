@@ -817,6 +817,34 @@ function sanitizeRedirectHeaders(
   return filtered;
 }
 
+function racePromiseWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  toAbortError: () => Error
+): Promise<T> {
+  // Attach a no-op handler so late rejection after abort never triggers unhandledRejection.
+  promise.catch(() => {});
+  if (signal.aborted) {
+    return Promise.reject(toAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(toAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 /**
  * Creates an SSRF-hardened SafeEgressClient using IP-pinned node:http / node:https requests,
  * canonical IPv4/IPv6 CIDR validation, manual redirect verification, and bounded decompression.
@@ -905,7 +933,14 @@ export function createSafeEgressClient(deps: SafeEgressClientDeps = {}): SafeEgr
             });
             pinnedRecords = [validated];
           } else {
-            const resolved = await lookupFn(parsed.hostname);
+            const resolved = await racePromiseWithAbort(
+              lookupFn(parsed.hostname),
+              controller.signal,
+              () =>
+                controller.signal.reason instanceof Error
+                  ? controller.signal.reason
+                  : new Error("Request aborted")
+            );
             if (resolved.length === 0) {
               throw new SecurityError(`SSRF blocked: DNS lookup returned no addresses for "${parsed.hostname}"`);
             }

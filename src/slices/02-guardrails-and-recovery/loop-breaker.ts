@@ -85,6 +85,7 @@ export type CheckAndRecordLoopBreakerOptions = {
 };
 
 export interface LoopBreaker {
+  readonly limits?: LoopBreakerLimits;
   checkAndRecord(input: LoopBreakerCheckInput, tx?: WriteTx): LoopBreakerCheckResult;
   resetTaskWindow(taskId: string, tx?: WriteTx): number;
 }
@@ -311,6 +312,7 @@ export function createLoopBreaker(options: CreateLoopBreakerOptions): LoopBreake
     : DEFAULT_LOOP_BREAKER_LIMITS;
 
   return {
+    limits: baseLimits,
     checkAndRecord(input: LoopBreakerCheckInput, tx?: WriteTx): LoopBreakerCheckResult {
       return checkAndRecordLoopBreaker(options.session, input, {
         clock,

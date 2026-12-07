@@ -1524,13 +1524,27 @@ describe("app/daemon full E2E smoke suite", () => {
     assert.equal(daemon.repositories.tasks.getById("task-resume-e2e")?.status, TaskStatus.COMPLETED);
   });
 
-  it("assertLinuxNonDumpable fails closed when Dumpable != 0 under NARIN_REQUIRE_NONDUMPABLE=1", () => {
+  it("assertLinuxNonDumpable fails closed unless /proc/self/environ is root-owned (non-root) or LD_PRELOAD is set (root)", () => {
     assert.throws(
       () =>
         assertLinuxNonDumpable({
           platform: "linux",
           env: { NARIN_REQUIRE_NONDUMPABLE: "1" },
-          readProcStatus: () => "Name:\tnode\nDumpable:\t1\n"
+          getUid: () => 1001,
+          statProcEnvironUid: () => 1001
+        }),
+      (err: unknown) => err instanceof SecurityError && err.code === "PROCESS_DUMPABLE"
+    );
+
+    assert.throws(
+      () =>
+        assertLinuxNonDumpable({
+          platform: "linux",
+          env: { NARIN_REQUIRE_NONDUMPABLE: "1" },
+          getUid: () => 1001,
+          statProcEnvironUid: () => {
+            throw new Error("ENOENT");
+          }
         }),
       (err: unknown) => err instanceof SecurityError && err.code === "PROCESS_DUMPABLE"
     );
@@ -1539,7 +1553,29 @@ describe("app/daemon full E2E smoke suite", () => {
       assertLinuxNonDumpable({
         platform: "linux",
         env: { NARIN_REQUIRE_NONDUMPABLE: "1" },
-        readProcStatus: () => "Name:\tnode\nDumpable:\t0\n"
+        getUid: () => 1001,
+        statProcEnvironUid: () => 0
+      })
+    );
+
+    assert.throws(
+      () =>
+        assertLinuxNonDumpable({
+          platform: "linux",
+          env: { NARIN_REQUIRE_NONDUMPABLE: "1" },
+          getUid: () => 0
+        }),
+      (err: unknown) => err instanceof SecurityError && err.code === "PROCESS_DUMPABLE"
+    );
+
+    assert.doesNotThrow(() =>
+      assertLinuxNonDumpable({
+        platform: "linux",
+        env: {
+          NARIN_REQUIRE_NONDUMPABLE: "1",
+          LD_PRELOAD: "/opt/narin/deploy/libnarin_nondumpable.so"
+        },
+        getUid: () => 0
       })
     );
   });
@@ -2118,5 +2154,101 @@ describe("app/daemon full E2E smoke suite", () => {
     });
     assert.match(result, /FAILED \(unsupported action: restart-unknown\)/);
     assert.equal(daemon.outboxDispatcher.getById(outboxId)?.status, "FAILED");
+  });
+
+  it("failing inbound commands never emit unhandledRejection via handleCommand cleanup", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "narin-e2e-cmd-reject-"));
+    tempDirs.push(tmpDir);
+    const stateDir = path.join(tmpDir, "state");
+    const repoDir = path.join(tmpDir, "repo");
+    const evidenceDir = path.join(stateDir, "evidence");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(evidenceDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "agents"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "playbooks"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "memory"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, "principles.md"),
+      "# Principles\n\n## Core Rules\n\n- Never panic on failed commands.\n\n## Rolling Precedents\n\n",
+      "utf8"
+    );
+
+    const socketPath = makeSocketPath(tmpDir, "cmd-reject");
+    const clock = new TestClock(1_760_650_000_000);
+    const daemon = await startNarinDaemon({
+      config: {
+        stateDir,
+        repoDir,
+        dbPath: path.join(stateDir, "state.db"),
+        evidenceDir,
+        http: { host: "127.0.0.1", port: 8443, tls: { enabled: false } },
+        mcp: {
+          inbound: { enabled: false },
+          sourceUrl: SOURCE_URL,
+          tokens: [
+            {
+              id: "admin-1",
+              tokenSha256: hashBearerTokenSha256(ADMIN_TOKEN),
+              scopes: ["operator_admin", "read_only"]
+            }
+          ]
+        },
+        bridge: { enabled: false },
+        channels: {
+          discord: { enabled: false },
+          http: { enabled: true },
+          cli: { enabled: false }
+        },
+        hostOps: {
+          allowlistedServices: ["narin.service"],
+          managedApps: ["demo-app"]
+        },
+        packs: {
+          web: { enabled: false },
+          github: { enabled: false },
+          ops_deploy: { enabled: false }
+        },
+        llm: {
+          tierHourlyTokenLimits: { fast: 50_000, medium: 100_000, heavy: 200_000 },
+          globalHourlyTokenLimit: 300_000,
+          tiers: {
+            fast: { provider: "openai", model: "gpt-4o-mini", secretRef: "OPENAI_API_KEY" },
+            medium: { provider: "openai", model: "gpt-4o", secretRef: "OPENAI_API_KEY" },
+            heavy: { provider: "anthropic", model: "claude-opus", secretRef: "ANTHROPIC_API_KEY" }
+          }
+        }
+      },
+      clock,
+      logger: createRedactingLogger({ minLevel: "error", clock, writeLine: () => {} }),
+      listenSocketPath: socketPath,
+      hostOps: createHealthyHostOpsMock(),
+      llmTransport: {
+        async completeTurn(): Promise<ReturnType<LlmTransportPort["completeTurn"]> extends Promise<infer R> ? R : never> {
+          throw new Error("LLM must not run on /cancel");
+        }
+      },
+      statfsFn: () => ({ bavail: 80, blocks: 100 }),
+      unrefTimers: true,
+      drainGraceMs: 250,
+      registerSignalHandlers: false
+    });
+    activeDaemons.push(daemon);
+
+    const unhandledReasons: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandledReasons.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const cancelRes = await httpSocketRequest(socketPath, "POST", "/api/commands", {
+        headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+        body: JSON.stringify({ command: "cancel", args: ["nonexistent-task-id"] })
+      });
+      assert.ok(cancelRes.status >= 400);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(unhandledReasons.length, 0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });
