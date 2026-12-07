@@ -8,7 +8,7 @@
 
 | Version | Status | Scope | Hub Index |
 |---|---|---|---|
-| **`v1.0.0`** | `PLANNED` | 7 vertical slices (`01`–`07`) delivering the `< 1 GB RAM` Control Plane, MCP hub, channels, and opt-in packs | [`./v1.0.0/README.md`](./v1.0.0/README.md) |
+| **`v1.0.0`** | `COMPLETE` | 7 vertical slices (`01`–`07`) delivering the `< 1 GB RAM` Control Plane, MCP hub, channels, and opt-in packs | [`./v1.0.0/README.md`](./v1.0.0/README.md) |
 | **`v1.1.0`** | `DEFERRED` | 2 deferred slices (`01` Workstation Playwright E2E offload, `02` Interactive Web Liaison) | [`./v1.1.0/README.md`](./v1.1.0/README.md) |
 | **`v1.2.0`** | `DEFERRED (RFC-0001)` | 3 deferred slices (`01`–`03`) delivering multi-provider router, `QuotaLedgerPort`, `user_version = 2`, and multi-CLI harnesses | [`./v1.2.0/README.md`](./v1.2.0/README.md) |
 | **`v2+`** | `RESERVED` | Future multi-slice architectural proposals staged through RFCs before roadmap decomposition | [`../rfcs/README.md`](../rfcs/README.md) |
