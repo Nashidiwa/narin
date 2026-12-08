@@ -28,6 +28,14 @@ jobs:
       - name: Verify dependency licenses and AGPL-3.0 compliance
         run: npm run check:licenses
 
+      - name: Verify deploy shell scripts
+        run: |
+          bash -n deploy/vps-install.sh
+          if grep -q $'\r' deploy/vps-install.sh; then
+            echo "Error: deploy/vps-install.sh contains CRLF line endings" >&2
+            exit 1
+          fi
+
       - name: Typecheck
         run: npm run typecheck
 

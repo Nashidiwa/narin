@@ -42,6 +42,14 @@ jobs:
       - name: Verify dependency licenses and AGPL-3.0 compliance
         run: npm run check:licenses
 
+      - name: Verify deploy shell scripts
+        run: |
+          bash -n deploy/vps-install.sh
+          if grep -q $'\r' deploy/vps-install.sh; then
+            echo "Error: deploy/vps-install.sh contains CRLF line endings" >&2
+            exit 1
+          fi
+
       - name: Typecheck
         run: npm run typecheck
 
@@ -64,10 +72,11 @@ jobs:
           cp -a dist assets guides package.json package-lock.json .npmrc LICENSE README.md release/stage/
           cp -a deploy release/stage/
           find release/stage/deploy -name '*.so' -delete
+          chmod 0755 release/stage/deploy/vps-install.sh
           if [ -f NOTICE ]; then
             cp -a NOTICE release/stage/
           fi
-          for req in dist/app/daemon.js dist/app/cli.js dist/app/narin-ops-daemon.js dist/app/runner.js deploy/narin_nondumpable.c LICENSE; do
+          for req in dist/app/daemon.js dist/app/cli.js dist/app/narin-ops-daemon.js dist/app/runner.js deploy/narin_nondumpable.c deploy/vps-install.sh LICENSE; do
             if [ ! -f "release/stage/${req}" ]; then
               echo "Error: missing required release artifact ${req}" >&2
               exit 1

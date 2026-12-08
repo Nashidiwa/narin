@@ -10,45 +10,25 @@
 
 **Prerequisites:** Linux host with `systemd` (cgroup v2), `Node.js >= 24.0.0`, `gcc`, `nftables`, `curl`, `tar`, and `sha256sum`.
 
-1. **Download and verify the release tarball:**
+1. **Preflight host environment & install `v1.0.0` automatically** using [`deploy/vps-install.sh`](./deploy/vps-install.sh):
    ```bash
    VER=v1.0.0
-   curl -fsSLO "https://github.com/Nashidiwa/Narin/releases/download/${VER}/narin-${VER}.tar.gz"
-   curl -fsSLO "https://github.com/Nashidiwa/Narin/releases/download/${VER}/SHA256SUMS.txt"
-   sha256sum -c SHA256SUMS.txt
+   curl -fsSLO "https://raw.githubusercontent.com/Nashidiwa/Narin/${VER}/deploy/vps-install.sh"
+   chmod +x vps-install.sh
+   bash ./vps-install.sh preflight
+   sudo bash ./vps-install.sh install --version "${VER}" --lang en
    ```
-2. **Unpack into `/opt/narin` and install production dependencies** (respects `.npmrc` `omit=optional`):
+   *(Use `--lang vi` for Vietnamese setup prompts. `install` downloads `narin-${VER}.tar.gz` + `SHA256SUMS.txt`, checks SHA-256, unpacks to `/opt/narin`, runs `npm ci --omit=dev`, compiles `deploy/libnarin_nondumpable.so`, runs `node /opt/narin/dist/app/cli.js setup`, executes `/etc/narin/deploy/install-systemd.sh`, and finishes with `verify`.)*
+2. **Review and load `nftables` egress isolation** (first verify `HOST_RESOLVERS_V4` & `STAGING_PROBE_PORTS` in [`deploy/nftables.conf`](./deploy/nftables.conf) match any DNS warning from `preflight`):
    ```bash
-   sudo install -d -m 0755 /opt/narin
-   sudo tar -xzf "narin-${VER}.tar.gz" -C /opt/narin
-   cd /opt/narin && sudo npm ci --omit=dev
-   ```
-3. **Compile the `PR_SET_DUMPABLE=0` preload shared object** (required by `narin.service` & `narin-ops.service`):
-   ```bash
-   sudo gcc -shared -fPIC -O2 -Wall -Wextra \
-     -o /opt/narin/deploy/libnarin_nondumpable.so \
-     /opt/narin/deploy/narin_nondumpable.c
-   ```
-4. **Run the ephemeral setup wizard** (`--lang en` or `--lang vi`) to generate `/etc/narin/narin.yaml` (`0640`), `/etc/narin/.env` (`0600`), `/etc/narin-ops/ipc.token` (`0600`), and `/etc/narin/deploy/*`:
-   ```bash
-   sudo node /opt/narin/dist/app/cli.js setup --lang en
-   ```
-   *(Review `/etc/narin/deploy/narin-ops-allowlist.json` and `/etc/narin/narin.yaml` before enabling services; see [`deploy/narin-ops-allowlist.example.json`](./deploy/narin-ops-allowlist.example.json).)*
-5. **Install `systemd` units, permissions, and `nftables` egress rules:**
-   ```bash
-   sudo sh /etc/narin/deploy/install-systemd.sh
-   # Verify HOST_RESOLVERS_V4 & STAGING_PROBE_PORTS inside /opt/narin/deploy/nftables.conf first:
    sudo install -d -m 0755 /etc/nftables.d
    sudo install -m 0644 /opt/narin/deploy/nftables.conf /etc/nftables.d/narin.conf
    sudo nft -f /etc/nftables.d/narin.conf
    ```
-6. **Verify live services, AGPL-3.0 §13 endpoints, and cgroup RSS:**
+   *(Or pass `--apply-nftables` directly to `install` once host resolvers match.)*
+3. **Re-run post-install verification anytime & tunnel the dashboard:**
    ```bash
-   systemctl status narin-ops.socket narin.service
-   systemctl show -p MemoryCurrent,MemoryPeak narin.service
-   curl -fsS http://127.0.0.1:8443/health
-   curl -fsS http://127.0.0.1:8443/source
-   curl -fsS http://127.0.0.1:8443/license
+   sudo bash /opt/narin/deploy/vps-install.sh verify
    ```
    Open the read-only companion dashboard safely via SSH tunnel: `ssh -L 8443:127.0.0.1:8443 <user>@<vps>` -> `http://127.0.0.1:8443/dashboard`.
    Full operator guides: [Quickstart (EN)](./guides/en/quickstart.md) | [Vi](./guides/vi/quickstart.md) · [Operations (EN)](./guides/en/operations.md) | [Vi](./guides/vi/operations.md) · [Security (EN)](./guides/en/security-and-taint.md) | [Vi](./guides/vi/security-and-taint.md)
