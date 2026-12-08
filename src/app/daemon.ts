@@ -143,7 +143,7 @@ import {
 } from "../slices/06-channels-scheduler-hardening/index.ts";
 
 const DEFAULT_CONFIG_PATH = "/etc/narin/narin.yaml";
-const DEFAULT_APP_VERSION = "1.0.0";
+const DEFAULT_APP_VERSION = "1.0.1";
 const DEFAULT_LOCAL_CHILD_ALLOWLIST: ChildAllowlist = [
   { command: "git", exactArgs: [["status", "--porcelain"]] }
 ];

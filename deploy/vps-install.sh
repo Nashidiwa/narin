@@ -3,7 +3,7 @@
 set -euo pipefail
 
 DEFAULT_REPO="Nashidiwa/Narin"
-DEFAULT_VERSION="v1.0.0"
+DEFAULT_VERSION="v1.0.1"
 DEFAULT_INSTALL_DIR="/opt/narin"
 DEFAULT_CONFIG_PATH="/etc/narin/narin.yaml"
 DEFAULT_PORT="8443"
@@ -58,7 +58,7 @@ Preflight / Verify options:
   --apply-nftables        Treat missing nft binary as fatal during preflight
 
 Install options:
-  --version <vX.Y.Z>      GitHub Release tag to fetch (default: v1.0.0)
+  --version <vX.Y.Z>      GitHub Release tag to fetch (default: v1.0.1)
   --tarball <path>        Use a local narin-*.tar.gz instead of downloading from GitHub
   --repo <owner/name>     GitHub repository (default: Nashidiwa/Narin)
   --install-dir <dir>     Target directory (default: /opt/narin)

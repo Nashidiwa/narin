@@ -1,6 +1,6 @@
 # narin — Sentinel Control Plane & Dual-Role MCP Hub
 
-> **License:** GNU Affero General Public License v3.0 ([AGPL-3.0](./LICENSE)) | **Release:** `v1.0.0` Complete
+> **License:** GNU Affero General Public License v3.0 ([AGPL-3.0](./LICENSE)) | **Release:** `v1.0.1` (`v1.0.0` Complete)
 
 `narin` is a 24/7 lightweight AI Control Plane and Dual-Role MCP Hub built for resource-constrained bare-metal Linux VPS hosts (`< 1 GB RAM`, `systemd` `MemoryHigh=200M`, `MemoryMax=256M`), offloading heavy coding and browser execution to an authenticated workstation `runner-client` over an outbound TLS WebSocket bridge (`/bridge/ws`).
 
@@ -10,9 +10,9 @@
 
 **Prerequisites:** Linux host with `systemd` (cgroup v2), `Node.js >= 24.0.0`, `gcc`, `nftables`, `curl`, `tar`, and `sha256sum`.
 
-1. **Preflight host environment & install `v1.0.0` automatically** using [`deploy/vps-install.sh`](./deploy/vps-install.sh):
+1. **Preflight host environment & install `v1.0.1` automatically** using [`deploy/vps-install.sh`](./deploy/vps-install.sh):
    ```bash
-   VER=v1.0.0
+   VER=v1.0.1
    curl -fsSLO "https://raw.githubusercontent.com/Nashidiwa/Narin/${VER}/deploy/vps-install.sh"
    chmod +x vps-install.sh
    bash ./vps-install.sh preflight
